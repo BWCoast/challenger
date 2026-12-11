@@ -308,6 +308,7 @@ fn is_proof_method(method: &str) -> bool {
             | "account_lines"
             | "ledger_entry"
             | "tx"
+            | "tx_set"
             | "fee"
             | "verify_witness"
     )

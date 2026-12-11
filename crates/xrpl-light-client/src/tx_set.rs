@@ -21,6 +21,8 @@ use std::future::Future;
 use std::hash::BuildHasher;
 use std::time::Duration;
 
+use serde::Serialize;
+use serde_json::{json, Value};
 use thiserror::Error;
 use xrpl_codec::{sf, STObject};
 use xrpl_crypto::{sha512_half_prefixed, HashPrefix};
@@ -56,7 +58,7 @@ impl Default for Limits {
 }
 
 /// Counters for one walk. Nodes that are rejected are counted here and never applied.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Stats {
     /// Peer rounds attempted.
     pub rounds: u32,
@@ -184,6 +186,41 @@ pub(crate) struct TxEntry {
     pub tx: Vec<u8>,
     /// Raw metadata object bytes, without the VL prefix.
     pub meta: Vec<u8>,
+}
+
+/// JSON result for the `tx_set` RPC. Blobs are uppercase hex of the raw bytes, with no VL prefix.
+/// `close_time` is the ledger close time in seconds since the Ripple epoch (2000-01-01 UTC).
+pub(crate) fn tx_set_success_json(
+    ledger_index: u32,
+    ledger_hash: &[u8; 32],
+    transaction_hash: &[u8; 32],
+    close_time: u32,
+    validated: bool,
+    entries: &[TxEntry],
+    stats: &Stats,
+) -> Value {
+    let transactions: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "index": entry.index,
+                "hash": hex::encode_upper(entry.key),
+                "tx_blob": hex::encode_upper(&entry.tx),
+                "meta_blob": hex::encode_upper(&entry.meta),
+            })
+        })
+        .collect();
+    json!({
+        "status": "success",
+        "validated": validated,
+        "ledger_index": ledger_index,
+        "ledger_hash": hex::encode_upper(ledger_hash),
+        "transaction_hash": hex::encode_upper(transaction_hash),
+        "close_time": close_time,
+        "tx_count": entries.len(),
+        "transactions": transactions,
+        "fetch": stats,
+    })
 }
 
 /// Parses a `TransactionWithMeta` leaf payload. Fails on anything other than `VL(tx) || VL(meta)`.
@@ -1019,5 +1056,42 @@ mod tests {
         assert!(txs.iter().enumerate().all(|(i, e)| e.index as usize == i));
         assert_eq!(stats.leaf_ok, txs.len() as u64);
         assert_eq!(stats.bad_node_id + stats.hash_mismatch, 0);
+    }
+
+    #[test]
+    fn tx_set_success_json_uses_uppercase_raw_blobs() {
+        let entry = TxEntry {
+            index: 3,
+            key: [0xab; 32],
+            tx: vec![0x12, 0x34],
+            meta: vec![0xde, 0xad],
+        };
+        let stats = Stats {
+            rounds: 2,
+            leaf_ok: 1,
+            ..Stats::default()
+        };
+        let value = tx_set_success_json(
+            7,
+            &[0x11; 32],
+            &[0xcd; 32],
+            850_000_000,
+            true,
+            &[entry],
+            &stats,
+        );
+        assert_eq!(value["status"], "success");
+        assert_eq!(value["validated"], true);
+        assert_eq!(value["ledger_index"], 7);
+        assert_eq!(value["ledger_hash"], "11".repeat(32));
+        assert_eq!(value["transaction_hash"], "CD".repeat(32));
+        assert_eq!(value["close_time"], 850_000_000);
+        assert_eq!(value["tx_count"], 1);
+        assert_eq!(value["transactions"][0]["index"], 3);
+        assert_eq!(value["transactions"][0]["hash"], "AB".repeat(32));
+        assert_eq!(value["transactions"][0]["tx_blob"], "1234");
+        assert_eq!(value["transactions"][0]["meta_blob"], "DEAD");
+        assert_eq!(value["fetch"]["rounds"], 2);
+        assert_eq!(value["fetch"]["leaf_ok"], 1);
     }
 }
