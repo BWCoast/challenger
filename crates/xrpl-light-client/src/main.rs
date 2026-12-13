@@ -53,6 +53,7 @@ const PROOF_FIRST_TRY: Duration = Duration::from_secs(3);
 const UNL_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 const UNL_REFRESH_JITTER_MAX_SECS: u64 = 300;
 const DEFAULT_MAX_PEERS: usize = 2;
+const DEFAULT_MESH_MAX_PEERS: usize = 6;
 const MAX_UNL_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +159,7 @@ where
     let mut unl_url: Option<String> = None;
     let mut publisher_key: Option<String> = None;
     let mut max_peers: usize = DEFAULT_MAX_PEERS;
+    let mut max_peers_explicit = false;
     let mut max_tip_age_secs: u64 = DEFAULT_MAX_TIP_AGE_SECS;
     let mut stateless_propose = false;
     let mut allow_mainnet_propose = false;
@@ -305,6 +307,7 @@ OPTIONS:
                 max_peers = v
                     .parse()
                     .map_err(|e| format!("invalid --max-peers '{v}': {e}"))?;
+                max_peers_explicit = true;
             }
             "--max-tip-age-secs" => {
                 let v = args.next().ok_or("--max-tip-age-secs requires seconds")?;
@@ -367,6 +370,10 @@ OPTIONS:
             "--stateless-propose is disabled by default on Mainnet because untrusted PRP\\0 broadcasts add ingress load to public Mainnet hubs; use --network testnet or --network devnet, or pass --allow-mainnet-propose"
                 .to_owned(),
         );
+    }
+
+    if mesh.enabled && !max_peers_explicit {
+        max_peers = DEFAULT_MESH_MAX_PEERS;
     }
 
     if peers.is_empty() {

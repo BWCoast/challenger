@@ -39,8 +39,11 @@ pub const MESH_REGISTER_URL: &str = "https://challenger.lukejudges.com/api/mesh/
 /// Interval between mesh registry heartbeats.
 const MESH_REGISTER_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Timeout for a single mesh registration HTTP POST.
-const MESH_REGISTER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Timeout for a single mesh registration HTTP POST (allows cross-region truth probe).
+const MESH_REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Short startup grace delay before first registration POST so TLS certs & peers settle.
+const MESH_REGISTER_INITIAL_DELAY: Duration = Duration::from_secs(10);
 
 /// Maximum response bytes accepted from the mesh registry.
 const MAX_MESH_REGISTER_RESP_BYTES: usize = 64 * 1024;
@@ -782,6 +785,14 @@ async fn run_mesh_registration_loop(
         ("Content-Type", "application/json"),
     ];
 
+    // Give reverse proxy TLS issuance and initial P2P/UNL sync a moment before first POST.
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown_rx) => return,
+        _ = tokio::time::sleep(MESH_REGISTER_INITIAL_DELAY) => {}
+    }
+
+    let mut was_registered = false;
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -800,15 +811,26 @@ async fn run_mesh_registration_loop(
             r = req_fut => r,
         };
         match res {
-            Ok((status, _body)) if (200..300).contains(&status) => {
+            Ok((status, body)) if (200..300).contains(&status) => {
                 metrics.record_registration(true);
-                debug!(
-                    url = %public_url,
-                    status,
-                    "registered mesh relay with challenger registry"
-                );
+                if !was_registered {
+                    was_registered = true;
+                    info!(
+                        url = %public_url,
+                        status,
+                        body = %body.chars().take(160).collect::<String>(),
+                        "registered mesh relay with challenger registry"
+                    );
+                } else {
+                    debug!(
+                        url = %public_url,
+                        status,
+                        "refreshed mesh relay registration"
+                    );
+                }
             }
             Ok((status, body)) => {
+                was_registered = false;
                 metrics.record_registration(false);
                 warn!(
                     url = %public_url,
@@ -818,6 +840,7 @@ async fn run_mesh_registration_loop(
                 );
             }
             Err(e) => {
+                was_registered = false;
                 metrics.record_registration(false);
                 warn!(
                     url = %public_url,
