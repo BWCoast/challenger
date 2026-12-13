@@ -106,8 +106,10 @@ pub struct TxReproducer {
     pub expected_meta_blob: String,
     /// Expected canonical binary `TransactionMetaData` (uppercase hex) for each committed
     /// inner transaction of an outer `Batch`, keyed by uppercase 64-char inner `tx_hash`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub expected_inner_metas: BTreeMap<String, String>,
+    /// `Some(empty)` asserts that a `Batch` committed zero inner transactions (all rolled back);
+    /// `None` skips inner-transaction checks (non-`Batch` or legacy fixtures).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_inner_metas: Option<BTreeMap<String, String>>,
     /// Expected post-state SLEs for all modified/created/deleted keys (`None` = deleted).
     #[serde(default)]
     pub expected_post_state: BTreeMap<String, Option<String>>,
@@ -224,7 +226,7 @@ pub fn eval_builtin_with_view(
     };
 
     let mut inner_metas = BTreeMap::new();
-    if !repro.expected_inner_metas.is_empty() {
+    if let Some(expected_inner) = &repro.expected_inner_metas {
         let mut candidate_ids: Vec<Hash256> = Vec::new();
         if let Some(raw_txns) = tx_obj.get_array(&sf::RAW_TRANSACTIONS) {
             for (_w, inner_tx) in raw_txns.iter() {
@@ -235,7 +237,7 @@ pub fn eval_builtin_with_view(
                 }
             }
         }
-        for k_hex in repro.expected_inner_metas.keys() {
+        for k_hex in expected_inner.keys() {
             if let Ok(id) = decode_hash256(k_hex) {
                 if !candidate_ids.contains(&id) {
                     candidate_ids.push(id);
@@ -314,8 +316,8 @@ pub fn compare_exec_response(
         }
     }
 
-    if !repro.expected_inner_metas.is_empty() {
-        for (inner_hash, exp_hex) in &repro.expected_inner_metas {
+    if let Some(expected_inner) = &repro.expected_inner_metas {
+        for (inner_hash, exp_hex) in expected_inner {
             let short = &inner_hash[..12.min(inner_hash.len())];
             match actual.inner_metas.get(inner_hash) {
                 None => {
@@ -349,7 +351,7 @@ pub fn compare_exec_response(
             }
         }
         for act_hash in actual.inner_metas.keys() {
-            if !repro.expected_inner_metas.contains_key(act_hash) {
+            if !expected_inner.contains_key(act_hash) {
                 meta_matched = false;
                 let short = &act_hash[..12.min(act_hash.len())];
                 diffs.push(format!("Unexpected inner Batch tx {short} committed"));
@@ -518,5 +520,55 @@ fn diff_json_objects(
         _ => {
             out.push(format!("  ! {prefix}: ours={actual} rippled={expected}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_flags_unexpected_inner_batch_tx_when_expected_is_empty() {
+        let repro = TxReproducer {
+            schema: PITWALL_SCHEMA_ID.to_string(),
+            label: "test#1/tx000/Batch/000000000000".to_string(),
+            network_id: None,
+            ledger_seq: 1,
+            parent_hash: "00".repeat(32),
+            parent_close_time: 0,
+            close_time_resolution: 10,
+            parent_drops: 100_000_000_000,
+            enabled_amendments: Vec::new(),
+            fees: FeeSettings::default(),
+            tx_index: 0,
+            apply_flags: 0,
+            tx_blob: String::new(),
+            pre_state: BTreeMap::new(),
+            expected_ter: "tesSUCCESS".to_string(),
+            expected_meta_blob: String::new(),
+            expected_inner_metas: Some(BTreeMap::new()),
+            expected_post_state: BTreeMap::new(),
+            provenance: None,
+        };
+        let mut inner_metas = BTreeMap::new();
+        inner_metas.insert("AA".repeat(32), "0102".to_string());
+        let actual = ExecResponse {
+            ter: "tesSUCCESS".to_string(),
+            meta_blob: String::new(),
+            inner_metas,
+            post_state: BTreeMap::new(),
+        };
+
+        let outcome = compare_exec_response(&repro, &actual).expect("compare succeeds");
+        assert!(!outcome.matched);
+        assert!(!outcome.meta_matched);
+        assert!(
+            outcome
+                .diffs
+                .iter()
+                .any(|d| d.contains("Unexpected inner Batch tx AAAAAAAAAAAA committed")),
+            "expected unexpected inner batch diff, got: {:?}",
+            outcome.diffs
+        );
     }
 }

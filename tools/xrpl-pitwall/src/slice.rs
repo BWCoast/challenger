@@ -493,16 +493,22 @@ impl PitwallReplayer {
                 }
             }
 
-            let mut expected_inner_metas: BTreeMap<String, String> = BTreeMap::new();
-            for &child_idx in &child_indices {
-                let child_tx = &cur.txs[child_idx];
-                if !child_tx.tx_hash.is_empty() {
-                    expected_inner_metas.insert(
-                        child_tx.tx_hash.to_ascii_uppercase(),
-                        child_tx.meta_blob.to_ascii_uppercase(),
-                    );
-                }
-            }
+            let expected_inner_metas: Option<BTreeMap<String, String>> =
+                if tx_type == "Batch" || !child_indices.is_empty() {
+                    let mut map = BTreeMap::new();
+                    for &child_idx in &child_indices {
+                        let child_tx = &cur.txs[child_idx];
+                        if !child_tx.tx_hash.is_empty() {
+                            map.insert(
+                                child_tx.tx_hash.to_ascii_uppercase(),
+                                child_tx.meta_blob.to_ascii_uppercase(),
+                            );
+                        }
+                    }
+                    Some(map)
+                } else {
+                    None
+                };
 
             let net_prefix = if self.opts.network_label.is_empty() {
                 "xrpl"
