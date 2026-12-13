@@ -4308,6 +4308,13 @@ fn hub_read_cache_key(
             | "account_lines"
             | "book_offers"
             | "amm_info"
+            | "ripple_path_find"
+            | "deposit_authorized"
+            | "nft_buy_offers"
+            | "nft_sell_offers"
+            | "nft_info"
+            | "channel_verify"
+            | "manifest"
             | "account_objects"
             | "account_offers"
             | "account_currencies"
@@ -4325,19 +4332,45 @@ fn hub_read_cache_key(
     if param_obj.contains_key("ledger_hash") {
         return None;
     }
+    let mut is_immutable_historical = false;
     if cmd != "account_tx" {
         if let Some(li) = param_obj.get("ledger_index") {
+            let numeric_seq = li
+                .as_u64()
+                .or_else(|| li.as_str().and_then(|s| s.parse::<u64>().ok()));
             let is_cacheable_seq = li
                 .as_str()
                 .is_some_and(|s| matches!(s, "validated" | "closed" | "current"))
-                || li.as_u64().is_some_and(|n| n > 0 && n <= u64::from(tip_seq));
+                || numeric_seq.is_some_and(|n| n > 0 && n <= u64::from(tip_seq));
             if !is_cacheable_seq {
                 return None;
             }
+            if numeric_seq.is_some_and(|n| n > 0 && n < u64::from(tip_seq)) {
+                is_immutable_historical = true;
+            }
+        }
+    } else if let Some(max_li) = param_obj
+        .get("ledger_index_max")
+        .and_then(|v| v.as_i64())
+    {
+        if max_li > 0 && (max_li as u64) < u64::from(tip_seq) {
+            is_immutable_historical = true;
         }
     }
     let canonical = serde_json::to_string(param_obj).ok()?;
-    Some(format!("{tip_seq}:{cmd}:{canonical}"))
+    if is_immutable_historical {
+        Some(format!("hist:{cmd}:{canonical}"))
+    } else {
+        Some(format!("{tip_seq}:{cmd}:{canonical}"))
+    }
+}
+
+fn is_hub_read_cache_fresh(key: &str, cached_seq: u32, ts: Instant, tip_seq: u32) -> bool {
+    if key.starts_with("hist:") {
+        ts.elapsed() < Duration::from_secs(60)
+    } else {
+        cached_seq == tip_seq && ts.elapsed() < Duration::from_secs(4)
+    }
 }
 
 fn splice_ws_cached_reply(id: &serde_json::Value, raw_result: &str) -> String {
@@ -4459,7 +4492,7 @@ async fn try_fast_ws_rpc_cache(
     let (backend, raw_result) = {
         let cache = state.hub_read_cache.read().await;
         let (cached_seq, ts, backend, raw) = cache.get(&key)?;
-        if *cached_seq != tip_seq || ts.elapsed() >= Duration::from_secs(4) {
+        if !is_hub_read_cache_fresh(&key, *cached_seq, *ts, tip_seq) {
             return None;
         }
         (*backend, Arc::clone(raw))
@@ -4483,12 +4516,16 @@ async fn store_hub_read_cache(
     // while still waking any in-flight singleflight waiters with the serialized result.
     if raw.len() <= 512 * 1024 {
         let mut cache = state.hub_read_cache.write().await;
-        if cache.len() >= 1024 {
+        if cache.len() >= 4096 {
             let now = Instant::now();
-            cache.retain(|_, (s, t, _, _)| {
-                *s == tip_seq && now.duration_since(*t) < Duration::from_secs(4)
+            cache.retain(|k, (s, t, _, _)| {
+                if k.starts_with("hist:") {
+                    now.duration_since(*t) < Duration::from_secs(60)
+                } else {
+                    *s == tip_seq && now.duration_since(*t) < Duration::from_secs(4)
+                }
             });
-            if cache.len() >= 1024 {
+            if cache.len() >= 4096 {
                 cache.clear();
             }
         }
@@ -4910,7 +4947,7 @@ async fn proxy_rippled_rpc(
         {
             let cache = state.hub_read_cache.read().await;
             if let Some((cached_seq, ts, backend, raw)) = cache.get(key) {
-                if *cached_seq == tip_seq && ts.elapsed() < Duration::from_secs(4) {
+                if is_hub_read_cache_fresh(key, *cached_seq, *ts, tip_seq) {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
                         return (
                             serde_json::json!({

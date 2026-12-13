@@ -25,10 +25,12 @@ const PACK_MAGIC: &[u8; 8] = b"CHALPACK";
 const TRAILER_BYTES: usize = 20;
 const DIR_ENTRY_BYTES: usize = 12;
 const FOOTER_BYTES: usize = (PACK_SIZE as usize) * DIR_ENTRY_BYTES + TRAILER_BYTES;
-const MAX_CACHED_FOOTERS: usize = 2048;
+const MAX_CACHED_FOOTERS: usize = 4096;
 const MAX_CACHED_LEDGERS: usize = 2048;
 const MAX_CACHED_TXS: usize = 16384;
-const MAX_CACHED_ACCT_IDX_SHARDS: usize = 128;
+const MAX_CACHED_ACCT_IDX_SHARDS: usize = 512;
+const ACCT_IDX_NEG_CACHE_TTL_SECS: u64 = 60;
+const MAX_CACHED_ACCT_IDX_NEG: usize = 4096;
 const DEFAULT_MAX_CONCURRENT_LAKEHOUSE_OPS: usize = 24;
 const MAX_SHARD_SCAN: usize = 40;
 
@@ -154,6 +156,7 @@ pub struct LakehouseReader {
     state_entry_cache: RwLock<BoundedLru<(u32, [u8; 32]), Option<Vec<u8>>>>,
     bloom_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
     acct_idx_cache: RwLock<BoundedLru<u32, Arc<Vec<u8>>>>,
+    acct_idx_neg_cache: RwLock<HashMap<u32, Instant>>,
     acct_idx_inflight: std::sync::Mutex<HashMap<u32, Vec<oneshot::Sender<Option<Arc<Vec<u8>>>>>>>,
     op_sem: Arc<Semaphore>,
     tx_global_headers: RwLock<HashMap<u8, Arc<Vec<u32>>>>,
@@ -220,7 +223,7 @@ impl LakehouseReader {
         let acct_idx_cap = std::env::var("LAKEHOUSE_ACCT_IDX_CACHE_CAP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 16 && n <= 1024)
+            .filter(|&n| n >= 16 && n <= 4096)
             .unwrap_or(MAX_CACHED_ACCT_IDX_SHARDS);
         let max_ops = std::env::var("LAKEHOUSE_MAX_CONCURRENT_OPS")
             .ok()
@@ -244,8 +247,9 @@ impl LakehouseReader {
             state_index_cache: RwLock::new(HashMap::new()),
             state_block_cache: RwLock::new(BoundedLru::new(256)),
             state_entry_cache: RwLock::new(BoundedLru::new(4096)),
-            bloom_cache: RwLock::new(BoundedLru::new(32)),
+            bloom_cache: RwLock::new(BoundedLru::new(256)),
             acct_idx_cache: RwLock::new(BoundedLru::new(acct_idx_cap)),
+            acct_idx_neg_cache: RwLock::new(HashMap::new()),
             acct_idx_inflight: std::sync::Mutex::new(HashMap::new()),
             op_sem: Arc::new(Semaphore::new(max_ops)),
             tx_global_headers: RwLock::new(HashMap::new()),
@@ -968,6 +972,14 @@ impl LakehouseReader {
                 return Some(hit);
             }
         }
+        {
+            let neg = self.acct_idx_neg_cache.read().await;
+            if let Some(ts) = neg.get(&base) {
+                if ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS {
+                    return None;
+                }
+            }
+        }
         let waiter_rx = {
             let mut inflight = self
                 .acct_idx_inflight
@@ -996,6 +1008,7 @@ impl LakehouseReader {
         let _guard = ShardGuard(&self.acct_idx_inflight, base);
 
         let key = format!("acct_idx_v3/{base:09}.roar.zst");
+        let mut is_not_found = false;
         let decoded = match self.r2_get(&key, None).await {
             Ok(Some(comp)) => tokio::task::spawn_blocking(move || {
                 zstd::decode_all(Cursor::new(&comp)).ok().map(Arc::new)
@@ -1003,13 +1016,26 @@ impl LakehouseReader {
             .await
             .ok()
             .flatten(),
-            _ => None,
+            Ok(None) => {
+                is_not_found = true;
+                None
+            }
+            Err(_) => None,
         };
         if let Some(ref raw) = decoded {
             self.acct_idx_cache
                 .write()
                 .await
                 .insert(base, Arc::clone(raw));
+        } else if is_not_found {
+            let mut neg = self.acct_idx_neg_cache.write().await;
+            if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                neg.retain(|_, ts| ts.elapsed().as_secs() < ACCT_IDX_NEG_CACHE_TTL_SECS);
+                if neg.len() >= MAX_CACHED_ACCT_IDX_NEG {
+                    neg.clear();
+                }
+            }
+            neg.insert(base, Instant::now());
         }
         if let Some(waiters) = self
             .acct_idx_inflight
