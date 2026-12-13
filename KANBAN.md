@@ -45,6 +45,23 @@
   - Impact: a client that reads only the first page (xrpl.js `client.request` does not auto-page) shows no history for an active account. The rpc.lukejudges.com page reports 23/24.
   - rippled (`src/xrpld/rpc/handlers/account/AccountTx.cpp`, `develop`): `forward` defaults to `false` (newest first). With no range, the range is the full validated span. `-1` means no bound.
   - Verify: rerun the two filters, `xrpl-pitwall parity … --filter account_tx_tip` and `--filter account_tx_sentinels`, and expect PASS.
+- [ ] **CARD-25**: `xrpl-light-client` — the `fee` RPC makes up `open_ledger_fee` and `median_fee` (always `ceil(base_fee × 1.2)`) instead of reporting the network's values
+  - Evidence (`ffdba01`, `crates/xrpl-light-client/src/wallet_ws.rs`, `handle_fee_value`):
+    - Code: `let open_fee = ((base_fee * 12) + 9) / 10).max(10)` is written to both `drops.open_ledger_fee` and `drops.median_fee`, while `levels.open_ledger_level` and `median_level` are hard-coded to `"256"`.
+    - This is the `fee` path for local RPC, wallet WS and `--join-mesh` relays (`mesh_relay.rs` → `dispatch_wallet_command`).
+  - Observed 2026-12-13, base fee 10:
+    - `challenger-light --join-mesh` relays (São Paulo, Johannesburg): `open_ledger_fee "12"`, `median_fee "12"`, levels 256.
+    - `s2.ripple.com` and `xrplcluster.com`: `open_ledger_fee "10"`, `median_fee "5000"`, `median_level "128000"`.
+    - So the reply contradicts itself: a 1.2× fee next to a 1.0× level.
+  - rippled (`src/xrpld/app/misc/detail/TxQ.cpp`, `TxQ::doRPC`, `develop`): `open_ledger_fee = toDrops(openLedgerFeeLevel, effectiveBaseFee)` and `median_fee = toDrops(medFeeLevel, baseFee)`, so drops and levels always agree.
+  - Impact:
+    - Wallets using a light relay for fee estimation overpay 20% (12 instead of 10).
+    - `median_fee` understates the real median 400× (12 vs 5000).
+    - A registry truth challenge comparing fees can reject the relay; on 2026-12-13 the mesh registry returned `relay failed RPC truth challenge (invalid_base_fee)` until its own check was relaxed.
+  - Fix: report what can be verified (`base_fee` and `minimum_fee` from `FeeSettings`). Then either:
+    - (a) take `open_ledger_fee`, `median_fee` and `levels` from a peer's `fee` reply, labelled unverified in `challenger_proof`; or
+    - (b) report `open_ledger_fee = base_fee` with `open_ledger_level "256"` and `median_fee` with `median_level`, consistently, and drop the 1.2× markup.
+  - Verify: compare `fee` from a `--join-mesh` relay with `s2.ripple.com` at the same ledger. `base_fee`, `minimum_fee` and `open_ledger_fee` should match, and each `*_fee` should equal `toDrops(*_level, base_fee)`.
 
 ### Ready
 
