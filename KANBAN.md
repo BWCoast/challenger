@@ -24,6 +24,27 @@
   - Resolution: aligned `README.md` status banner and summary to `docs/STATUS.md` (single source of truth) and `SECURITY.md`.
 - [x] **CARD-22**: docs — stale names and counts after binary rename and nodestore change
   - Resolution: updated `README.md`, `CONTRIBUTING.md`, `docs/STATUS.md`, and `SECURITY.md` to `challenger`, 14 workspace crates (+ 3 excluded), and 78 transaction types.
+- [ ] **CARD-23**: docs — no guide for joining Challenger Alphanet, and `SECURITY.md` and `docs/OPERATING.md` contradict the public beta
+  - Evidence (`ffdba01`):
+    - Nothing in `docs/` explains how to join Alphanet. `vl.alphanet.lukejudges.com` is plain JSON, not a signed validator list, so `[validator_list_sites]` cannot use it.
+    - `SECURITY.md` paragraph 1 describes live Mainnet and Alphanet operation; paragraph 2 says "Do not point it at a public network. Local tests and local clusters … are the only verification."
+    - `docs/OPERATING.md` says the binary "does not ship a WebSocket server" (`rpc.rs` serves `/` and `/ws`), that the store is a "NuDB-style `FileNodeStore`" (it is Bonneville), and that `Cargo.toml` "does not pin `rust-version`" (it is `1.89`).
+  - Done in this PR:
+    - new `docs/ALPHANET.md`: observer config, bootstrap, how to check the node is following, and how to measure (and not to measure) arrival times. Tested with two observers (Google Cloud `us-east4`, `asia-southeast1`) on 2026-12-13: `server_state: full`, 5 peers, 0 hash mismatches over 116 ledgers, `pubkey_validator: none`.
+    - `SECURITY.md` paragraph 2 reworded: keeps the no-funds and no-Mainnet-keys rules, allows non-validating nodes on public networks.
+    - The three false `OPERATING.md` intro lines corrected, and a link from the README's Alphanet section.
+  - Still open:
+    - `OPERATING.md` still describes the old layout further down (the `FileNodeStore` dashboard row at the NodeStore table, the `xrpl-validator` binary name in examples, the "local only" framing in the title paragraph).
+    - Publishing a signed validator list for Alphanet would let observers use `[validator_list_sites]` instead of a hand-copied `[validators]` block.
+- [ ] **CARD-24** ([#12](https://github.com/LJ-XRPL/challenger/issues/12)): `xrpl-light-relay` / Mesh — newest-first `account_tx` returns an empty first page with a marker
+  - Evidence: `xrpl-pitwall parity --target wss://mesh.lukejudges.com/ --ref wss://s2.ripple.com/` (built at `ffdba01`) on 2026-12-13 gives 21 PASS / 1 WARN / 2 FAIL, from Google Cloud `us-east4` and `asia-southeast1`:
+    - FAIL `account_tx_tip_20` and `account_tx_sentinels`, 12 of 12 repeats plus one more from a third network.
+    - Request `{"command":"account_tx","account":"rGRUZfeqTrwizmiT4fZdVYgEWdoac2WBQ","limit":20}` gets back `status: success`, `stitched_lakehouse: true`, `transactions: []`, and a `marker`. `s2.ripple.com` returns 20 transactions. The `-1`/`-1` sentinel form gives 0 against 5.
+    - The ranged, `forward: true`, `api_version: 2`, binary and historical-page variants all pass.
+    - The WARN (`account_info_amm`) is `s2.ripple.com` returning `internal`, not the mesh.
+  - Impact: a client that reads only the first page (xrpl.js `client.request` does not auto-page) shows no history for an active account. The rpc.lukejudges.com page reports 23/24.
+  - rippled (`src/xrpld/rpc/handlers/account/AccountTx.cpp`, `develop`): `forward` defaults to `false` (newest first). With no range, the range is the full validated span. `-1` means no bound.
+  - Verify: rerun the two filters, `xrpl-pitwall parity … --filter account_tx_tip` and `--filter account_tx_sentinels`, and expect PASS.
 
 ### Ready
 

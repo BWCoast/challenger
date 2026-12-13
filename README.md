@@ -35,6 +35,7 @@ A public, geo-distributed 5-city XRPL test network (`NetworkID: 21339`, 4/5 BFT 
 * **Public HTTP / WebSocket RPC:** `https://alphanet.lukejudges.com/rpc` / `wss://alphanet.lukejudges.com/rpc`
 * **Public Faucet (1,000 test XRP):** `POST https://faucet.alphanet.lukejudges.com/` (send `{"destination":"r..."}` or `{}` to generate and fund a fresh wallet)
 * **Live UNL & Prometheus Metrics:** [https://vl.alphanet.lukejudges.com/](https://vl.alphanet.lukejudges.com/) · [https://alphanet.lukejudges.com/metrics](https://alphanet.lukejudges.com/metrics)
+* **Join as an observer:** [docs/ALPHANET.md](docs/ALPHANET.md) (config, bootstrap, and how to check the node is following)
 
 ## Challenger Light — Zero-Trust XRPL on Your Phone or Laptop
 
