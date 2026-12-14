@@ -332,6 +332,37 @@ fn require_auth_asset(
     }
 }
 
+/// Under `fixCleanup3_5_0`, if `issuer` is an AMM pseudo-account (`sf::AMMID`),
+/// verifies that `account` is authorized for BOTH underlying AMM pool assets
+/// whenever either asset issuer has `lsfRequireAuth` (or MPT auth) enabled.
+pub(crate) fn check_amm_lpt_auth(
+    view: &dyn ReadView,
+    issuer: &AccountId,
+    account: &AccountId,
+) -> Result<TER, TxEngineError> {
+    if !view.rules().enabled(&feature_ids::FIX_CLEANUP3_5_0) || issuer == account {
+        return Ok(TER::TesSuccess);
+    }
+    let Some(sle_issuer) = read_account(view, issuer)? else {
+        return Ok(TER::TesSuccess);
+    };
+    let Some(amm_id) = sle_issuer.get_h256(&sf::AMMID) else {
+        return Ok(TER::TesSuccess);
+    };
+    let Some(sle_amm) = view.read(&Keylet::new(amm_id, LedgerEntryType::Amm))? else {
+        return Ok(TER::TesSuccess);
+    };
+    for field in [&sf::ASSET, &sf::ASSET2] {
+        if let Some(asset) = sle_amm.get_issue(field) {
+            let ter = require_auth_asset(view, &asset, account)?;
+            if !ter.is_tes_success() {
+                return Ok(TER::TecNoAuth);
+            }
+        }
+    }
+    Ok(TER::TesSuccess)
+}
+
 fn check_asset_auth_for_deposit(
     view: &dyn ReadView,
     issue: &Issue,

@@ -140,6 +140,13 @@ fn check_accept_asset(
             });
         }
     }
+    if !crate::tx::amm::check_amm_lpt_auth(view, &issuer, acct)?.is_tes_success() {
+        return Ok(if flags.contains(ApplyFlags::RETRY) {
+            TER::TerNoAuth
+        } else {
+            TER::TecNoAuth
+        });
+    }
     if let Some(line) = trust_line {
         if line.is_flag(LSF_LOW_DEEP_FREEZE) || line.is_flag(LSF_HIGH_DEEP_FREEZE) {
             return Ok(TER::TecFrozen);

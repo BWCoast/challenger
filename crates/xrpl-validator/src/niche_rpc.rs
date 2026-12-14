@@ -551,15 +551,36 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
     if view.read(&Keylet::account(&account)).ok().flatten().is_none() {
         return Err(RpcError::act_not_found("Account not found."));
     }
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(200)
+        .clamp(10, MAX_SCAN_ENTRIES as u64) as usize;
+    let marker_key = match params.get("marker").and_then(Value::as_str) {
+        Some(m) => Some(
+            m.parse::<Hash256>()
+                .map_err(|_| RpcError::invalid_params("Invalid field 'marker'."))?,
+        ),
+        None => None,
+    };
 
     let mut recv = BTreeSet::new();
     let mut send = BTreeSet::new();
     let mut scanned = 0usize;
-    let _ = dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
-        scanned += 1;
-        if scanned > MAX_AGGREGATE_SCAN_ENTRIES {
+    let mut passed_marker = marker_key.is_none();
+    let mut next_marker: Option<Hash256> = None;
+    let _ = dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
+        if !passed_marker {
+            if Some(key) == marker_key.as_ref() {
+                passed_marker = true;
+            }
+            return Ok(true);
+        }
+        if scanned >= limit {
+            next_marker = Some(*key);
             return Ok(false);
         }
+        scanned += 1;
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
             if let (Some(low_lim), Some(high_lim), Some(bal)) = (
                 sle.get_amount(&sf::LOW_LIMIT),
@@ -594,10 +615,19 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
         Ok(true)
     });
 
-    Ok(json!({
-        "receive_currencies": recv.into_iter().collect::<Vec<_>>(),
-        "send_currencies": send.into_iter().collect::<Vec<_>>(),
-    }))
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "receive_currencies".to_owned(),
+        json!(recv.into_iter().collect::<Vec<_>>()),
+    );
+    out.insert(
+        "send_currencies".to_owned(),
+        json!(send.into_iter().collect::<Vec<_>>()),
+    );
+    if let Some(m) = next_marker {
+        out.insert("marker".to_owned(), Value::String(m.to_string()));
+    }
+    Ok(Value::Object(out))
 }
 
 fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
@@ -875,13 +905,29 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(300)
-        .min(MAX_SCAN_ENTRIES as u64) as usize;
+        .clamp(10, MAX_SCAN_ENTRIES as u64) as usize;
+    let marker_key = match params.get("marker").and_then(Value::as_str) {
+        Some(m) => Some(
+            m.parse::<Hash256>()
+                .map_err(|_| RpcError::invalid_params("Invalid field 'marker'."))?,
+        ),
+        None => None,
+    };
     let mut scanned = 0usize;
-    let _ = dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
-        scanned += 1;
-        if scanned > limit {
+    let mut passed_marker = marker_key.is_none();
+    let mut next_marker: Option<Hash256> = None;
+    let _ = dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
+        if !passed_marker {
+            if Some(key) == marker_key.as_ref() {
+                passed_marker = true;
+            }
+            return Ok(true);
+        }
+        if scanned >= limit {
+            next_marker = Some(*key);
             return Ok(false);
         }
+        scanned += 1;
         if sle.get_u16(&sf::LEDGER_ENTRY_TYPE) == Some(LedgerEntryType::RippleState as u16) {
             if let (Some(low_lim), Some(high_lim), Some(bal)) = (
                 sle.get_amount(&sf::LOW_LIMIT),
@@ -917,9 +963,12 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
         Ok(true)
     });
 
-    Ok(json!({
-        "problems": problems,
-    }))
+    let mut out = serde_json::Map::new();
+    out.insert("problems".to_owned(), json!(problems));
+    if let Some(m) = next_marker {
+        out.insert("marker".to_owned(), Value::String(m.to_string()));
+    }
+    Ok(Value::Object(out))
 }
 
 fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Result<Value, RpcError> {

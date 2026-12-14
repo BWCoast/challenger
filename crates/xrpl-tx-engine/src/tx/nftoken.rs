@@ -878,6 +878,9 @@ fn check_trustline_authorized(
             return Ok(TER::TecNoAuth);
         }
     }
+    if !crate::tx::amm::check_amm_lpt_auth(view, issuer, id)?.is_tes_success() {
+        return Ok(TER::TecNoAuth);
+    }
     Ok(TER::TesSuccess)
 }
 

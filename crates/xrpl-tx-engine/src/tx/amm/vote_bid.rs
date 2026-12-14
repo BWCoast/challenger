@@ -297,6 +297,11 @@ impl Transactor for AMMBid {
         if lpt_bal.is_zero() {
             return TER::TecAmmEmpty;
         }
+        match super::check_amm_lpt_auth(ctx.view, &amm_acct, &account) {
+            Ok(ter) if ter.is_tes_success() => {}
+            Ok(ter) => return ter,
+            Err(_) => return TER::TefInternal,
+        }
         if let Some(auth) = ctx.tx.get_array(&sf::AUTH_ACCOUNTS) {
             for (_, obj) in auth.iter() {
                 let Some(a) = obj.get_account(&sf::ACCOUNT) else {

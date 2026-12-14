@@ -291,10 +291,17 @@ impl PublicKey {
         }
     }
 
-    /// Validates and wraps a 33-byte public key.
+    /// Validates and wraps a 33-byte public key (enforcing strict Ed25519 curve-point encoding
+    /// and SEC1 secp256k1 point decompression, matching `rippled 3.5.0`).
     pub fn from_bytes(bytes: [u8; 33]) -> Result<Self, CryptoError> {
         match bytes[0] {
-            0xED => Ok(Self(bytes)),
+            0xED => {
+                let raw: [u8; 32] = bytes[1..]
+                    .try_into()
+                    .map_err(|_| CryptoError::InvalidPublicKey)?;
+                EdVerifyingKey::from_bytes(&raw).map_err(|_| CryptoError::InvalidPublicKey)?;
+                Ok(Self(bytes))
+            }
             0x02 | 0x03 => {
                 K256VerifyingKey::from_sec1_bytes(&bytes)
                     .map_err(|_| CryptoError::InvalidPublicKey)?;

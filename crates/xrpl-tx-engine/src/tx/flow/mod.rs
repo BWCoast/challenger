@@ -416,6 +416,9 @@ fn check_require_auth_iou(
     let Some(issuer_sle) = read_account(view, issuer)? else {
         return Ok(true);
     };
+    if !crate::tx::amm::check_amm_lpt_auth(view, issuer, account)?.is_tes_success() {
+        return Ok(false);
+    }
     if !issuer_sle.is_flag(LSF_REQUIRE_AUTH) {
         return Ok(true);
     }
@@ -1603,5 +1606,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out_partial.ter, TER::TecPathDry);
+    }
+
+    #[test]
+    fn fix_cleanup_3_5_0_blocks_nonzero_unauth_payment_and_unauth_amm_lpt() {
+        use crate::amendments::Rules;
+        use crate::fees::FeeSettings;
+        use crate::flags::ApplyFlags;
+        use crate::helpers::create_account_root;
+        use crate::view::{OpenView, Sandbox};
+
+        let issuer = AccountId([0x10; 20]);
+        let dst = AccountId([0x20; 20]);
+        let amm_acct = AccountId([0x30; 20]);
+        let usd = Currency::from_iso("USD").unwrap();
+        let lpt_cur = Currency([0x03; 20]);
+        let amm_id = Hash256([0xBB; 32]);
+
+        let build_view = |enable_350: bool| -> OpenView {
+            let mut rules = Rules::empty();
+            if enable_350 {
+                rules.enable(feature_ids::FIX_CLEANUP3_5_0);
+            }
+            let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+            let mut iss_sle = create_account_root(issuer, 100_000_000, 1).unwrap();
+            iss_sle.set_u32(sf::FLAGS, LSF_REQUIRE_AUTH).unwrap();
+            view.raw_insert(Keylet::account(&issuer).key, &iss_sle).unwrap();
+
+            let dst_sle = create_account_root(dst, 100_000_000, 1).unwrap();
+            view.raw_insert(Keylet::account(&dst).key, &dst_sle).unwrap();
+
+            // Unauthorized trustline between issuer (low) and dst (high) with existing non-zero balance
+            // (dst already holds 5 USD -> balance stored as -5 from low/issuer perspective)
+            let mut line = STObject::new();
+            line.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::RippleState.as_u16()).unwrap();
+            line.set_amount(sf::LOW_LIMIT, STAmount::iou(0, 0, usd, issuer).unwrap()).unwrap();
+            line.set_amount(sf::HIGH_LIMIT, STAmount::iou(1000, 0, usd, dst).unwrap()).unwrap();
+            line.set_amount(sf::BALANCE, STAmount::iou(-5, 0, usd, AccountId::NO_ACCOUNT).unwrap()).unwrap();
+            line.set_u32(sf::FLAGS, 0).unwrap(); // NOT authorized!
+            view.raw_insert(Keylet::ripple_state(&issuer, &dst, &usd).key, &line).unwrap();
+
+            // AMM pseudo-account + AMM entry for (XRP, USD/issuer)
+            let mut amm_root = create_account_root(amm_acct, 100_000_000, 1).unwrap();
+            amm_root.set_h256(sf::AMMID, amm_id).unwrap();
+            view.raw_insert(Keylet::account(&amm_acct).key, &amm_root).unwrap();
+
+            let mut amm_sle = STObject::new();
+            amm_sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Amm.as_u16()).unwrap();
+            amm_sle.set_account(sf::ACCOUNT, amm_acct).unwrap();
+            amm_sle.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+            amm_sle.set_issue(sf::ASSET2, Issue::iou(usd, issuer).unwrap()).unwrap();
+            view.raw_insert(amm_id, &amm_sle).unwrap();
+            view
+        };
+
+        let deliver = STAmount::iou(10, 0, usd, issuer).unwrap();
+
+        // 1) Pre-fixCleanup3_5_0: non-zero unauthorized line can still receive from issuer,
+        //    and AMM LP token auth is not enforced.
+        let v_old = build_view(false);
+        let base_old = Sandbox::new(&v_old, ApplyFlags::NONE);
+        let mut sb_old = PaymentSandbox::new(&base_old);
+        let res_old = flow(&mut sb_old, deliver, issuer, dst, None, true, false, false, OfferCrossing::No, None, None, None).unwrap();
+        assert_eq!(res_old.ter, TER::TesSuccess);
+        assert!(check_require_auth_iou(&v_old, &Issue::iou(lpt_cur, amm_acct).unwrap(), &dst).unwrap());
+
+        // 2) Post-fixCleanup3_5_0: non-zero unauthorized line is blocked (TerNoAuth),
+        //    AND AMM LP token acquisition for unauthorized dst is blocked!
+        let v_new = build_view(true);
+        let base_new = Sandbox::new(&v_new, ApplyFlags::NONE);
+        let mut sb_new = PaymentSandbox::new(&base_new);
+        let res_new = flow(&mut sb_new, deliver, issuer, dst, None, true, false, false, OfferCrossing::No, None, None, None).unwrap();
+        assert_eq!(res_new.ter, TER::TerNoAuth);
+        assert!(!check_require_auth_iou(&v_new, &Issue::iou(lpt_cur, amm_acct).unwrap(), &dst).unwrap());
     }
 }

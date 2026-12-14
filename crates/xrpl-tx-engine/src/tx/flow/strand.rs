@@ -286,6 +286,7 @@ fn make_direct_step(
         let Some(sle_line) = view.read(&line_k)? else {
             return Ok(Err(TER::TerNoLine));
         };
+        let owed = credit_balance(view, &dst, &src, &currency)?;
         let auth_flag = if src > dst {
             LSF_HIGH_AUTH
         } else {
@@ -294,7 +295,17 @@ fn make_direct_step(
         let zero_bal = sle_line
             .get_amount(&sf::BALANCE)
             .is_some_and(|a| a.is_zero());
-        if sle_src.is_flag(LSF_REQUIRE_AUTH) && !sle_line.is_flag(auth_flag) && zero_bal {
+        let needs_auth_check = if view.rules().enabled(&feature_ids::FIX_CLEANUP3_5_0) {
+            owed.is_zero() || owed.is_negative()
+        } else {
+            zero_bal
+        };
+        if sle_src.is_flag(LSF_REQUIRE_AUTH) && !sle_line.is_flag(auth_flag) && needs_auth_check {
+            return Ok(Err(TER::TerNoAuth));
+        }
+        if (owed.is_zero() || owed.is_negative())
+            && !crate::tx::amm::check_amm_lpt_auth(view, &src, &dst)?.is_tes_success()
+        {
             return Ok(Err(TER::TerNoAuth));
         }
         if prev_step.is_some_and(Step::is_book)
@@ -307,7 +318,6 @@ fn make_direct_step(
             return Ok(Err(TER::TerNoRipple));
         }
 
-        let owed = credit_balance(view, &dst, &src, &currency)?;
         if owed.is_zero() || owed.is_negative() {
             let limit = credit_limit(view, &dst, &src, &currency)?;
             if owed.neg() >= limit {
