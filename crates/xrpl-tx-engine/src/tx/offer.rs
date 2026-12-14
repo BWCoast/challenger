@@ -18,7 +18,7 @@ use crate::flags::{
     TF_OFFER_CREATE_MASK, TF_PASSIVE, TF_SELL,
 };
 use crate::helpers::{
-    account_funds, account_reserve_apply, can_mpt_trade, divide_rate, is_global_frozen,
+    account_funds, account_reserve_read, can_mpt_trade, divide_rate, is_global_frozen,
     is_mpt_authorized, is_mpt_frozen, is_mpt_global_frozen, mpt_transfer_rate, multiply_rate,
     offer_delete, read_account, transfer_rate, FreezeHandling, QUALITY_ONE,
 };
@@ -633,7 +633,13 @@ impl Transactor for OfferCreate {
         let sle_creator = psb
             .peek(&Keylet::account(&acct))?
             .ok_or(TxEngineError::MissingField("AccountRoot"))?;
-        let reserve = account_reserve_apply(&psb, &sle_creator, 1);
+        // Mirror `rippled`'s `CreateOffer::applyGuts`: check the reserve for
+        // inserting the new offer against the post-crossing `OwnerCount` on the
+        // `Sandbox`, NOT `PaymentSandbox::owner_count_hook` (which holds the
+        // pre-crossing high-water mark so mid-flow deletions cannot free XRP to
+        // fund further crossing, but must not block creating the new offer once
+        // self-crossed/unfunded offers have been removed).
+        let reserve = account_reserve_read(&psb, &sle_creator, 1);
         if ctx.pre_fee_balance < reserve {
             if !crossed {
                 return Ok(TER::TecInsufReserveOffer);
@@ -910,5 +916,84 @@ mod tests {
             .expect("uncrossed offer should be placed");
         assert_eq!(placed.get_amount(&sf::TAKER_GETS), Some(taker_gets));
         assert_eq!(placed.get_amount(&sf::TAKER_PAYS), Some(taker_pays));
+    }
+
+    #[test]
+    fn offer_create_reserve_uses_post_self_cross_owner_count() {
+        // Reproduces mainnet#108974301/tx029 (4FFE0E48F42A): an account near its
+        // XRP reserve limit submits an OfferCreate that removes its own resting
+        // self-crossed offer(s) during flow, freeing OwnerCount slots so the new
+        // offer fits under the reserve. The reserve check must use the post-crossing
+        // OwnerCount rather than `PaymentSandbox::owner_count_hook`.
+        let fees = FeeSettings {
+            base_drops: 10,
+            reserve_base_drops: 1_000_000,
+            reserve_increment_drops: 200_000,
+            reference_fee_units: 10,
+        };
+        let mut view = OpenView::genesis(Rules::empty(), fees, false);
+        let engine = TransactionEngine::new();
+
+        let gw = AccountId([1u8; 20]);
+        let (acct_apk, _) = xrpl_crypto::Seed::from_bytes([0x55; 16])
+            .derive_account_keypair(xrpl_crypto::KeyType::Ed25519)
+            .unwrap();
+        let acct = acct_apk.account_id();
+        let acct_pk = acct_apk.0;
+        let usd = Currency::from_iso("USD").unwrap();
+
+        // Reserve for 2 owned objects = 1.4 XRP; for 3 owned objects = 1.6 XRP.
+        // Give `acct` 1.5 XRP: enough for 1 trustline + 1 resting offer (2 objects),
+        // NOT enough for 3 objects, so creating a second offer only succeeds if the
+        // self-crossed resting offer is removed before the reserve check.
+        let gw_sle = create_account_root(gw, 100_000_000, 1).unwrap();
+        view.raw_insert(Keylet::account(&gw).key, &gw_sle).unwrap();
+        let mut acct_sle = create_account_root(acct, 1_500_000, 1).unwrap();
+        acct_sle.set_u32(sf::OWNER_COUNT, 1).unwrap(); // trustline
+        view.raw_insert(Keylet::account(&acct).key, &acct_sle)
+            .unwrap();
+
+        set_trustline(
+            &mut view,
+            acct,
+            gw,
+            usd,
+            STAmount::iou(10, 0, usd, AccountId::NO_ACCOUNT).unwrap(),
+        );
+
+        // Seq 1: place resting offer selling 1000 drops for 0.0008 USD (OwnerCount -> 2).
+        let tx1 = make_offer_tx(
+            &acct_pk,
+            acct,
+            1,
+            STAmount::xrp(1000).unwrap(),
+            STAmount::iou(8, -4, usd, gw).unwrap(),
+            0,
+        );
+        let res1 = engine
+            .apply(&mut view, &tx1, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res1.ter, TER::TesSuccess);
+        assert!(view.read(&Keylet::offer(&acct, 1)).unwrap().is_some());
+
+        // Seq 2: place opposing offer selling 0.0008 USD for 1000 drops.
+        // Self-crossing deletes Seq 1 (OwnerCount 2 -> 1), so creating Seq 2
+        // requires reserve for 2 objects (1.4 XRP <= 1.49999 XRP) -> tesSUCCESS.
+        let tx2 = make_offer_tx(
+            &acct_pk,
+            acct,
+            2,
+            STAmount::iou(8, -4, usd, gw).unwrap(),
+            STAmount::xrp(1000).unwrap(),
+            0,
+        );
+        let res2 = engine
+            .apply(&mut view, &tx2, ApplyFlags::PREVERIFIED_SIG)
+            .unwrap();
+        assert_eq!(res2.ter, TER::TesSuccess);
+        assert!(view.read(&Keylet::offer(&acct, 1)).unwrap().is_none());
+        assert!(view.read(&Keylet::offer(&acct, 2)).unwrap().is_some());
+        let final_acct = view.read(&Keylet::account(&acct)).unwrap().unwrap();
+        assert_eq!(final_acct.get_u32(&sf::OWNER_COUNT), Some(2));
     }
 }
