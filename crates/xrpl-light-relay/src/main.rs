@@ -788,12 +788,25 @@ struct RejectCounters {
     global_cap: AtomicU64,
 }
 
+const RPC_LATENCY_MAX_AGE: Duration = Duration::from_secs(300);
+
+fn is_heavy_tail_cmd(cmd: &str) -> bool {
+    matches!(cmd, "ripple_path_find" | "ledger_data")
+}
+
+fn is_swr_eligible_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "book_offers" | "amm_info" | "account_lines" | "account_offers" | "account_objects"
+    )
+}
+
 struct RpcTelemetry {
     total: AtomicU64,
     errors: AtomicU64,
     methods: std::sync::Mutex<HashMap<&'static str, u64>>,
     by_method_backend: std::sync::Mutex<HashMap<(&'static str, RpcBackend), MethodBackendStats>>,
-    latencies_ms: std::sync::Mutex<VecDeque<u32>>,
+    latencies_ms: std::sync::Mutex<VecDeque<(Instant, u32)>>,
     schema_misses: std::sync::Mutex<VecDeque<SchemaMiss>>,
 }
 
@@ -901,11 +914,20 @@ impl RpcTelemetry {
                 .unwrap_or(RPC_LATENCY_BUCKETS_MS.len());
             entry.buckets[idx] += 1;
         }
-        if let Ok(mut ring) = self.latencies_ms.lock() {
-            if ring.len() >= RPC_LATENCY_WINDOW {
-                ring.pop_front();
+        if !is_heavy_tail_cmd(key) {
+            if let Ok(mut ring) = self.latencies_ms.lock() {
+                let now = Instant::now();
+                while ring
+                    .front()
+                    .is_some_and(|(ts, _)| now.duration_since(*ts) > RPC_LATENCY_MAX_AGE)
+                {
+                    ring.pop_front();
+                }
+                if ring.len() >= RPC_LATENCY_WINDOW {
+                    ring.pop_front();
+                }
+                ring.push_back((now, elapsed_ms));
             }
-            ring.push_back(elapsed_ms);
         }
     }
 
@@ -954,7 +976,16 @@ impl RpcTelemetry {
         let mut samples: Vec<u32> = self
             .latencies_ms
             .lock()
-            .map(|r| r.iter().copied().collect())
+            .map(|mut r| {
+                let now = Instant::now();
+                while r
+                    .front()
+                    .is_some_and(|(ts, _)| now.duration_since(*ts) > RPC_LATENCY_MAX_AGE)
+                {
+                    r.pop_front();
+                }
+                r.iter().map(|(_, ms)| *ms).collect()
+            })
             .unwrap_or_default();
         let (p50, p95, p99) = if samples.is_empty() {
             (None, None, None)
@@ -1047,6 +1078,7 @@ struct AppState {
     proof_cache: RwLock<HashMap<ProofKey, (Instant, TMProofPathResponse)>>,
     proof_neg_cache: RwLock<HashMap<ProofKey, (Instant, String)>>,
     hot_state_keys: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
+    hot_hub_rpcs: std::sync::Mutex<HashMap<String, (Instant, u32, String, serde_json::Value)>>,
     recent_tx_hashes: Mutex<HashMap<Hash256, Instant>>,
     banned_ips: Mutex<HashMap<IpAddr, Instant>>,
     proof_rr: AtomicUsize,
@@ -1427,6 +1459,21 @@ impl AppState {
                     keys_to_warm.push(k);
                 }
             }
+            let mut hub_rpcs_to_warm: Vec<(String, serde_json::Value)> = Vec::new();
+            if self.config.has_own_rpc_hub {
+                if let Ok(mut hot_rpc) = self.hot_hub_rpcs.lock() {
+                    let now = Instant::now();
+                    hot_rpc.retain(|_, (ts, _, _, _)| now.duration_since(*ts) <= Duration::from_secs(90));
+                    let mut ranked: Vec<(u32, String, serde_json::Value)> = hot_rpc
+                        .values()
+                        .map(|(_, c, cmd, req)| (*c, cmd.clone(), req.clone()))
+                        .collect();
+                    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, cmd, req) in ranked.into_iter().take(16) {
+                        hub_rpcs_to_warm.push((cmd, req));
+                    }
+                }
+            }
             tokio::spawn(async move {
                 for (i, k) in keys_to_warm.into_iter().enumerate() {
                     let st2 = Arc::clone(&st);
@@ -1441,6 +1488,12 @@ impl AppState {
                             "state".to_owned(),
                         )
                         .await;
+                    });
+                }
+                for (cmd, req) in hub_rpcs_to_warm {
+                    let st2 = Arc::clone(&st);
+                    tokio::spawn(async move {
+                        let _ = proxy_rippled_rpc(&st2, &cmd, &req, &serde_json::Value::Null).await;
                     });
                 }
             });
@@ -1641,6 +1694,7 @@ async fn main() {
         proof_cache: RwLock::new(HashMap::new()),
         proof_neg_cache: RwLock::new(HashMap::new()),
         hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+        hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
         recent_tx_hashes: Mutex::new(HashMap::new()),
         banned_ips: Mutex::new(HashMap::new()),
         proof_rr: AtomicUsize::new(0),
@@ -4458,6 +4512,36 @@ async fn refresh_cheap_rpc_snapshot(state: &Arc<AppState>) -> Option<CheapRpcSna
 
 /// Zero-copy fast path for WS RPCs hitting either the cheap-RPC snapshot cache or the
 /// per-ledger pre-serialized hub/lakehouse cache.
+fn record_hot_hub_rpc(
+    state: &AppState,
+    cmd: &str,
+    param_obj: &serde_json::Map<String, serde_json::Value>,
+    ws_req: &serde_json::Value,
+) {
+    if !is_swr_eligible_cmd(cmd) {
+        return;
+    }
+    let Ok(canonical) = serde_json::to_string(param_obj) else {
+        return;
+    };
+    let hot_key = format!("{cmd}:{canonical}");
+    if let Ok(mut map) = state.hot_hub_rpcs.lock() {
+        let now = Instant::now();
+        if map.len() >= 256 {
+            map.retain(|_, (ts, _, _, _)| now.duration_since(*ts) <= Duration::from_secs(90));
+            if map.len() >= 256 {
+                map.clear();
+            }
+        }
+        map.entry(hot_key)
+            .and_modify(|(ts, cnt, _, _)| {
+                *ts = now;
+                *cnt = cnt.saturating_add(1);
+            })
+            .or_insert_with(|| (now, 1, cmd.to_owned(), ws_req.clone()));
+    }
+}
+
 async fn try_fast_ws_rpc_cache(
     state: &Arc<AppState>,
     cmd: &str,
@@ -4489,16 +4573,55 @@ async fn try_fast_ws_rpc_cache(
     }
     let param_obj = sanitize_forwarded_rpc_params(ws_req);
     let key = hub_read_cache_key(cmd, &param_obj, tip_seq)?;
-    let (backend, raw_result) = {
+    if let Some((backend, raw_result)) = {
         let cache = state.hub_read_cache.read().await;
-        let (cached_seq, ts, backend, raw) = cache.get(&key)?;
-        if !is_hub_read_cache_fresh(&key, *cached_seq, *ts, tip_seq) {
-            return None;
+        cache.get(&key).and_then(|(cached_seq, ts, backend, raw)| {
+            if is_hub_read_cache_fresh(&key, *cached_seq, *ts, tip_seq) {
+                Some((*backend, Arc::clone(raw)))
+            } else {
+                None
+            }
+        })
+    } {
+        record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
+        let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
+        return Some((splice_ws_cached_reply(id, &raw_result), backend));
+    }
+    // Stale-While-Revalidate (1 ledger, <=6s): serve previous validated ledger's cached
+    // book_offers / amm_info / account_lines in <1ms while refreshing asynchronously.
+    if is_swr_eligible_cmd(cmd) && !key.starts_with("hist:") && tip_seq > 1 {
+        if let Some(prev_key) = hub_read_cache_key(cmd, &param_obj, tip_seq - 1) {
+            let swr_hit = {
+                let cache = state.hub_read_cache.read().await;
+                cache.get(&prev_key).and_then(|(cached_seq, ts, backend, raw)| {
+                    if *cached_seq == tip_seq - 1 && ts.elapsed() < Duration::from_secs(6) {
+                        Some((*backend, Arc::clone(raw)))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((backend, raw_result)) = swr_hit {
+                record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
+                let already_inflight = state
+                    .hub_read_inflight
+                    .lock()
+                    .ok()
+                    .is_some_and(|m| m.contains_key(&key));
+                if !already_inflight {
+                    let st = Arc::clone(state);
+                    let cmd_owned = cmd.to_owned();
+                    let req_owned = ws_req.clone();
+                    tokio::spawn(async move {
+                        let _ = proxy_rippled_rpc(&st, &cmd_owned, &req_owned, &serde_json::Value::Null).await;
+                    });
+                }
+                let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
+                return Some((splice_ws_cached_reply(id, &raw_result), backend));
+            }
         }
-        (*backend, Arc::clone(raw))
-    };
-    let id = ws_req.get("id").unwrap_or(&serde_json::Value::Null);
-    Some((splice_ws_cached_reply(id, &raw_result), backend))
+    }
+    None
 }
 
 async fn store_hub_read_cache(
@@ -4522,7 +4645,7 @@ async fn store_hub_read_cache(
                 if k.starts_with("hist:") {
                     now.duration_since(*t) < Duration::from_secs(60)
                 } else {
-                    *s == tip_seq && now.duration_since(*t) < Duration::from_secs(4)
+                    *s >= tip_seq.saturating_sub(1) && now.duration_since(*t) < Duration::from_secs(6)
                 }
             });
             if cache.len() >= 4096 {
@@ -4939,6 +5062,7 @@ async fn proxy_rippled_rpc(
     }
 
     let param_obj = sanitize_forwarded_rpc_params(ws_req);
+    record_hot_hub_rpc(state, cmd, &param_obj, ws_req);
     let hub_cache_key = hub_read_cache_key(cmd, &param_obj, tip_seq);
     let mut is_singleflight_leader = false;
     let mut _hub_inflight_guard: Option<HubInflightGuard<'_>> = None;
@@ -5123,6 +5247,7 @@ async fn proxy_rippled_rpc(
     }
 
     let is_heavy_state_dump = cmd == "ledger_data"
+        || cmd == "ripple_path_find"
         || (cmd == "ledger"
             && (ws_req.get("transactions").and_then(|v| v.as_bool()) == Some(true)
                 || ws_req.get("expand").and_then(|v| v.as_bool()) == Some(true)));
@@ -6444,6 +6569,7 @@ mod tests {
             proof_cache: RwLock::new(HashMap::new()),
             proof_neg_cache: RwLock::new(HashMap::new()),
             hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+        hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
             recent_tx_hashes: Mutex::new(HashMap::new()),
             banned_ips: Mutex::new(HashMap::new()),
             proof_rr: AtomicUsize::new(0),
@@ -6671,5 +6797,26 @@ mod tests {
         assert_ne!(ip0, LOADTEST_SYNTHETIC_IP);
         assert_eq!(ip0, IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 1, 1)));
         assert_eq!(ip1, IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 1, 2)));
+    }
+
+    #[test]
+    fn rpc_telemetry_excludes_heavy_tail_cmds_from_health_p95() {
+        let t = RpcTelemetry::new();
+        for _ in 0..20 {
+            t.record("book_offers", true, 4);
+        }
+        t.record("ripple_path_find", false, 17_345);
+        t.record("ledger_data", true, 12_000);
+        let snap = t.snapshot();
+        assert_eq!(snap["total"], 22);
+        assert_eq!(snap["methods"]["ripple_path_find"], 1);
+        assert_eq!(snap["methods"]["ledger_data"], 1);
+        assert_eq!(snap["p95_ms"], 4);
+        assert_eq!(snap["p99_ms"], 4);
+        assert!(is_swr_eligible_cmd("book_offers"));
+        assert!(is_swr_eligible_cmd("amm_info"));
+        assert!(is_swr_eligible_cmd("account_lines"));
+        assert!(!is_swr_eligible_cmd("submit"));
+        assert!(!is_swr_eligible_cmd("ripple_path_find"));
     }
 }
