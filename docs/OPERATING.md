@@ -4,7 +4,7 @@ This guide is for running a **local** single node or a **local** cluster of the 
 
 Verified against unit tests, `rippled`-derived vectors, multi-validator clusters, live XRPL Devnet, and live XRPL Mainnet peering & differential execution (`xrpl-pitwall`). No external security audit has been performed yet; see [STATUS.md](STATUS.md) before using production validator keys.
 
-The binary does not speak to a public UNL, does not ship a WebSocket server, and does not authenticate its HTTP port. See [Security](#security).
+The HTTP port serves JSON-RPC and WebSocket (`/` and `/ws`) and does not authenticate clients. See [Security](#security). To follow the public test network, see [ALPHANET.md](ALPHANET.md).
 
 Configuration keys and CLI flags are specified in [CONFIGURATION.md](CONFIGURATION.md). HTTP routes and JSON-RPC methods are specified in [API.md](API.md).
 
@@ -14,7 +14,7 @@ Configuration keys and CLI flags are specified in [CONFIGURATION.md](CONFIGURATI
 
 - a P2P overlay listener (plain TCP, TLS 1.2/1.3, or inbound auto-detect)
 - an optional HTTP/1.1 listener that serves JSON-RPC, a telemetry dashboard, and Prometheus text
-- a NuDB-style `FileNodeStore` under `db/nudb` (`nodes.log`, `nodes.idx`, plus `validated.dat`)
+- a Bonneville state store (`[node_db] type=bonneville`) at the `[node_db]` path, which `init` sets to `db/nudb` (`objects-*.log`, `txs-*.log`, `journal.log`, `checkpoint.bin`, plus `validated.dat`)
 
 There is no daemon mode. The process stays in the foreground until `SIGINT` or `SIGTERM`, then flushes the store.
 
@@ -22,7 +22,7 @@ There is no daemon mode. The process stays in the foreground until `SIGINT` or `
 
 | Requirement | Needed for | Notes |
 |---|---|---|
-| Stable Rust toolchain, `cargo` on `PATH` | Building | Workspace edition is 2021. `Cargo.toml` does not pin `rust-version`. |
+| Stable Rust toolchain, `cargo` on `PATH` | Building | Workspace edition is 2021. `Cargo.toml` sets `rust-version = "1.89"`. |
 | A C toolchain / linker that `cargo` can use | Building | Whatever your Rust install already uses. |
 | `bash` | `scripts/one-click-validator.sh` | The script uses `set -euo pipefail`. |
 | `python3` | End-to-end suite only | Not required to build or run a node. The suite is `e2e/run_e2e.py`. Its README also expects a host `cryptography` module. |
