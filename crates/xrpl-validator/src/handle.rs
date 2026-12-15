@@ -92,7 +92,7 @@ pub(crate) fn build_published_tip(ledger_mgr: &LedgerManager) -> Arc<PublishedTi
     let (lcl_seq, lcl_hash) = ledger_mgr.lcl();
     let (durable_seq, durable_hash) = ledger_mgr.durable_validated();
     let recent_validated: Arc<[(u32, Hash256)]> = ledger_mgr
-        .recent_validated_window(512)
+        .recent_validated_window(1024)
         .into_boxed_slice()
         .into();
 

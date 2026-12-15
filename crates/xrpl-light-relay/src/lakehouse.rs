@@ -1092,15 +1092,23 @@ impl LakehouseReader {
                 "lakehouse": true,
             })));
         }
-        let hi_base = (hi / PACK_SIZE) * PACK_SIZE;
+        // Never query the still-open tip 1,000-ledger pack in R2/CDN: `challenger-archive` only
+        // flushes a pack after `base + PACK_SIZE - 1` closes, so querying `open_pack_base` early
+        // both wastes an R2 RTT and can poison public CDN 404 caches for community relays.
+        let open_pack_base = (q.tip_seq / PACK_SIZE) * PACK_SIZE;
+        let max_archived_base = open_pack_base.saturating_sub(PACK_SIZE);
+        let hi_base = ((hi / PACK_SIZE) * PACK_SIZE).min(max_archived_base);
         let lo_base = (lo / PACK_SIZE) * PACK_SIZE;
 
         let mut txs_out: Vec<Value> = Vec::new();
         let mut next_marker: Option<(u32, u32)> = None;
         let mut base = if q.forward { lo_base } else { hi_base };
         let mut scanned = 0usize;
+        let mut bloom_skips = 0usize;
         let mut exhausted_range = false;
         const BATCH: usize = 8;
+        const BLOOM_WINDOW: u32 = 1_000_000;
+        const MAX_BLOOM_SKIPS: usize = 160;
 
         'outer: while scanned < MAX_SHARD_SCAN
             && if q.forward {
@@ -1109,9 +1117,43 @@ impl LakehouseReader {
                 base >= lo_base
             }
         {
+            // Fast-skip completed 1,000,000-ledger windows proven empty by `CHALBLOOM v1` (~1us)
+            // so dormant accounts (>40k ledgers old) still return transactions on page 1 instead
+            // of an empty page + marker.
+            if bloom_skips < MAX_BLOOM_SKIPS {
+                let win_base = (base / BLOOM_WINDOW) * BLOOM_WINDOW;
+                if win_base.saturating_add(BLOOM_WINDOW) <= open_pack_base {
+                    if let Some(bits) = self.get_bloom(win_base).await {
+                        if !Self::bloom_bits_contain(&bits, &acct_bytes) {
+                            bloom_skips += 1;
+                            if q.forward {
+                                match win_base.checked_add(BLOOM_WINDOW) {
+                                    Some(next_b) => {
+                                        base = next_b;
+                                        continue 'outer;
+                                    }
+                                    None => {
+                                        exhausted_range = true;
+                                        break 'outer;
+                                    }
+                                }
+                            } else if win_base < PACK_SIZE {
+                                exhausted_range = true;
+                                break 'outer;
+                            } else {
+                                base = win_base - PACK_SIZE;
+                                continue 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut batch_bases = Vec::with_capacity(BATCH);
+            let cur_win = (base / BLOOM_WINDOW) * BLOOM_WINDOW;
             for _ in 0..BATCH {
                 if scanned >= MAX_SHARD_SCAN
+                    || (base / BLOOM_WINDOW) * BLOOM_WINDOW != cur_win
                     || if q.forward {
                         base > hi_base
                     } else {

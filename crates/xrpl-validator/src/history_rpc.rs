@@ -1317,10 +1317,10 @@ fn parse_account_tx_params(
         }
     };
     let end = bound("ledger_index_max", latest)?;
-    let start = bound("ledger_index_min", oldest.max(end.saturating_sub(255)))?;
-    if start > end || end - start >= 256 {
+    let start = bound("ledger_index_min", oldest.max(end.saturating_sub(1023)))?;
+    if start > end || end - start >= 1024 {
         return Err(RpcError::invalid_params(
-            "account_tx requires a range of at most 256 ledgers",
+            "account_tx requires a range of at most 1024 ledgers",
         ));
     }
     let marker = if let Some(m) = params.get("marker") {
@@ -1605,7 +1605,7 @@ pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<V
     if oldest == 0 {
         return Err(RpcError::txn_not_found("Transaction not found."));
     }
-    let scan_min = oldest.max(latest.saturating_sub(511));
+    let scan_min = oldest.max(latest.saturating_sub(1023));
     for seq in (scan_min..=latest).rev() {
         let Some((header, tx_map)) = manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)? else {
             continue;
