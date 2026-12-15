@@ -3,7 +3,7 @@
 A Rust implementation of the XRP Ledger validator server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, the Bonneville flat-state engine, the Pitwall differential execution oracle, and the `challenger` validator binary that ties them together.
 
 > **Status: public beta (not yet externally audited).**
-> Continuously verified in live operation: shadowing XRPL Mainnet (154k+ consecutive validated ledgers) with Pitwall differential replay, serving the 5-region global Mainnet Light Mesh (`wss://mesh.lukejudges.com`, 131k+ RPC/s), and running live 5-city mixed-client BFT consensus on **[Challenger Alphanet](https://alphanet.lukejudges.com/)** (4 Rust + 1 C++ `rippled` validator), alongside 136 E2E tests and 62 [`xrpl-pitwall`](tools/xrpl-pitwall/README.md) golden fixtures. See [SECURITY.md](SECURITY.md), [docs/STATUS.md](docs/STATUS.md), and [`challenger-example.cfg`](challenger-example.cfg).
+> Continuously verified in live operation: shadowing XRPL Mainnet (154k+ consecutive validated ledgers) with Pitwall differential replay, serving the 5-region global Mainnet Light Mesh (`wss://mesh.lukejudges.com`, 131k+ RPC/s), and running live 5-city mixed-client BFT consensus on **[Challenger Alphanet](https://alphanet.lukejudges.com/)** (4 Rust + 1 C++ `rippled` validator), alongside 136 E2E tests, 62 [`xrpl-pitwall`](tools/xrpl-pitwall/README.md) golden fixtures, and the **[`xrpl-formal`](crates/xrpl-formal/README.md)** formal verification suite (Kani symbolic proofs, TLA+ consensus models, and Miri UB checks). See [SECURITY.md](SECURITY.md), [docs/STATUS.md](docs/STATUS.md), and [`challenger-example.cfg`](challenger-example.cfg).
 
 ## Try it
 
@@ -108,6 +108,7 @@ Full timing details: [challenger.lukejudges.com/benchmarks](https://challenger.l
 | [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI Swift (iOS) and Kotlin (Android) bindings around `xrpl-light-core` |
 | [`xrpl-mcp`](crates/xrpl-mcp) | Native Rust MCP (`2025-03-26`) & OpenAPI 3.1 server with in-process simulation and Mainnet-fork sandboxes |
 | [`challenger-archive`](crates/challenger-archive) | **Challenger Lakehouse**: zero-trust full-history XRPL R2 packer (`CHALPACK v3`, `zstd` + dict, 20 KB HTTP Range reads, tx & account indexes) |
+| [`xrpl-formal`](crates/xrpl-formal) | **Formal Verification Suite**: Kani symbolic proofs (codec, consensus, SHAMap, fees, keylets), TLA+ / TLC consensus models (4.58M+ states), and Miri UB verification ([`PROOFS.md`](crates/xrpl-formal/PROOFS.md)) |
 
 ```text
                     xrpl-validator
