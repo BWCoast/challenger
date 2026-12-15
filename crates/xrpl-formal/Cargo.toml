@@ -1,0 +1,19 @@
+[package]
+name = "xrpl-formal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Formal verification suite (Kani symbolic proofs, TLA+ consensus models, Miri UB checks) for Challenger XRPL node"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[dependencies]
+# Force pure-Rust software SHA-256/SHA-512 (disabling sha2-asm C FFI) so Miri and Kani
+# can symbolically verify and interpret cryptographic/SHAMap/Keylet paths without FFI stubs.
+sha2 = { version = "0.10", features = ["force-soft"] }
+xrpl-crypto = { path = "../xrpl-crypto" }
+xrpl-codec = { path = "../xrpl-codec" }
+xrpl-shamap = { path = "../xrpl-shamap" }
+xrpl-consensus = { path = "../xrpl-consensus" }
+xrpl-tx-engine = { path = "../xrpl-tx-engine" }

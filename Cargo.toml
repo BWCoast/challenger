@@ -20,7 +20,7 @@ members = [
     "tools/xrpl-pitwall",
     "tools/xrpl-decider-xrpld",
 ]
-exclude = ["bench", "crates/xrpl-light-wasm", "crates/xrpl-light-ffi"]
+exclude = ["bench", "crates/xrpl-light-wasm", "crates/xrpl-light-ffi", "crates/xrpl-formal"]
 
 [workspace.package]
 version = "0.1.0"
