@@ -831,8 +831,10 @@ macro_rules! define_private_key_wrapper {
 
             /// Decodes a Base58Check private key token.
             pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
-                let bytes = decode_base58_token(encoded, $token)?;
-                Self::from_slice(&bytes)
+                let mut bytes = decode_base58_token(encoded, $token)?;
+                let res = Self::from_slice(&bytes);
+                zeroize_bytes(&mut bytes);
+                res
             }
 
             /// Encodes this private key as a Base58Check token.
@@ -976,16 +978,19 @@ impl Seed {
     /// Derives a 16-byte seed from a passphrase (`sha512_half(passphrase)[..16]`).
     #[must_use]
     pub fn from_passphrase(passphrase: &str) -> Self {
-        let hash = sha512_half(passphrase.as_bytes());
+        let mut hash = sha512_half(passphrase.as_bytes());
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(&hash[..16]);
+        zeroize_bytes(&mut hash);
         Self(bytes)
     }
 
     /// Decodes a Base58Check `FamilySeed` (`s...`) string.
     pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
-        let bytes = decode_base58_token(encoded, TokenType::FamilySeed)?;
-        Self::from_slice(&bytes)
+        let mut bytes = decode_base58_token(encoded, TokenType::FamilySeed)?;
+        let res = Self::from_slice(&bytes);
+        zeroize_bytes(&mut bytes);
+        res
     }
 
     /// Encodes this seed as a Base58Check `FamilySeed` (`s...`) string.
@@ -1055,17 +1060,18 @@ impl Seed {
                 let generator = root_sk.derive_public_key(KeyType::Secp256k1)?;
                 let mut tweak_bytes = calculate_tweak(generator.as_bytes(), ordinal)?;
 
-                let root_k256 = K256SecretKey::from_slice(root_sk.as_bytes())
-                    .map_err(|_| CryptoError::KeyDerivationFailed)?;
+                let root_k256_res = K256SecretKey::from_slice(root_sk.as_bytes());
                 let tweak_k256_res = K256SecretKey::from_slice(&tweak_bytes);
                 zeroize_bytes(&mut tweak_bytes);
+                let root_k256 = root_k256_res.map_err(|_| CryptoError::KeyDerivationFailed)?;
                 let tweak_k256 = tweak_k256_res.map_err(|_| CryptoError::KeyDerivationFailed)?;
 
                 let root_scalar = root_k256.to_nonzero_scalar();
                 let tweak_scalar = tweak_k256.to_nonzero_scalar();
-                let sum_scalar: Scalar = *root_scalar.as_ref() + *tweak_scalar.as_ref();
-                let sum_nz = Option::<NonZeroScalar>::from(NonZeroScalar::new(sum_scalar))
-                    .ok_or(CryptoError::KeyDerivationFailed)?;
+                let mut sum_scalar: Scalar = *root_scalar.as_ref() + *tweak_scalar.as_ref();
+                let sum_nz_opt = Option::<NonZeroScalar>::from(NonZeroScalar::new(sum_scalar));
+                k256::elliptic_curve::zeroize::Zeroize::zeroize(&mut sum_scalar);
+                let sum_nz = sum_nz_opt.ok_or(CryptoError::KeyDerivationFailed)?;
 
                 let mut raw_sk: [u8; 32] = sum_nz.to_bytes().into();
                 let sk = SecretKey::from_bytes(raw_sk);

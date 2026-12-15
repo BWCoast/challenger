@@ -3242,7 +3242,6 @@ async fn run_peer_connector(
                     }
                 }
             }
-            () = tokio::time::sleep(delay) => {}
         }
     }
 }

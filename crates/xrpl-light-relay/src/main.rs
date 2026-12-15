@@ -1070,7 +1070,7 @@ struct AppState {
     config: CliConfig,
     overlay: OverlayHandle,
     broadcast_tx: broadcast::Sender<BroadcastItem>,
-    pending_proofs: std::sync::Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
+    pending_proofs: std::sync::Mutex<HashMap<ProofKey, (u64, Vec<oneshot::Sender<TMProofPathResponse>>)>>,
     cookie_to_proof: std::sync::Mutex<HashMap<u32, (ProofKey, bool, Instant)>>,
     peer_model: std::sync::Mutex<PeerDecisionModel>,
     next_cookie: AtomicU64,
@@ -2475,7 +2475,7 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                                 if is_usable && cache_verdict == Some(true) {
                                     state.put_cached_proof(proof_key, resp.clone()).await;
                                 }
-                                if let Some(waiters) = state
+                                if let Some((_, waiters)) = state
                                     .pending_proofs
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -2765,14 +2765,18 @@ async fn metrics_handler(
     use std::fmt::Write as _;
 
     // Allow internal/private/Tailscale/loopback scrapers, or authenticated edge secret.
+    // Always enforce the internal-IP / forwarded-header check even when `edge_secret` is unset
+    // so `/metrics` never fails open to the public internet.
     let edge_ok = state.config.edge_secret.as_deref().is_some_and(|secret| {
         headers
-            .get("x-challenger-edge")
+            .get("x-challenger-edge-key")
+            .or_else(|| headers.get("x-challenger-edge"))
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|got| got == secret)
+            .is_some_and(|got| ct_eq(got.trim().as_bytes(), secret.as_bytes()))
     });
-    let forwarded_public = headers.contains_key("cf-connecting-ip") || headers.contains_key("x-forwarded-for");
-    if state.config.edge_secret.is_some() && !edge_ok && (forwarded_public || !is_internal_metrics_ip(addr.ip())) {
+    let forwarded_public =
+        headers.contains_key("cf-connecting-ip") || headers.contains_key("x-forwarded-for");
+    if !edge_ok && (forwarded_public || !is_internal_metrics_ip(addr.ip())) {
         return (StatusCode::FORBIDDEN, "metrics access denied").into_response();
     }
 
@@ -3320,9 +3324,10 @@ fn parse_client_hash_bucket(headers: &HeaderMap) -> Option<IpAddr> {
 }
 
 /// Extracts the normalized client IP, reading `X-Challenger-Client-Hash` (privacy-preserving
-/// daily-salted bucket from the Edge Worker) or `CF-Connecting-IP` ONLY when `--trust-cf-headers`
-/// is enabled AND the peer socket is loopback, RFC1918/Docker bridge, or Tailscale CGNAT/ULA.
-/// Never falls back to spoofable `X-Forwarded-For`.
+/// daily-salted bucket from the Edge Worker on community relays) or `CF-Connecting-IP` ONLY when
+/// `--trust-cf-headers` is enabled AND the peer socket is loopback, RFC1918/Docker bridge, or
+/// Tailscale CGNAT/ULA. On core relays with `CHALLENGER_EDGE_SECRET`, `extract_client_ip_with_edge`
+/// strictly requires `X-Challenger-Edge-Key` before trusting `X-Challenger-Client-Hash`.
 fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr, trust_cf_headers: bool) -> IpAddr {
     if trust_cf_headers && is_trusted_proxy_ip(peer_ip) {
         if let Some(bucket) = parse_client_hash_bucket(headers) {
@@ -5884,9 +5889,12 @@ async fn handle_proof_request(
 
     // RAII guard ensures cancellation (e.g. client disconnect mid-await) never leaks
     // `pending_proofs` or `cookie_to_proof` entries or poisons singleflight coalescing.
+    // The generation token prevents a late-cancelling leader from removing a newer entry
+    // for the same `proof_key` (`PPV-02`).
     struct ProofInflightGuard {
         state: Arc<AppState>,
         proof_key: ProofKey,
+        generation: u64,
         cookie: Option<u32>,
         active: bool,
     }
@@ -5900,26 +5908,33 @@ async fn handle_proof_request(
                     .remove(&c);
             }
             if self.active {
-                self.state
+                let mut pending = self
+                    .state
                     .pending_proofs
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&self.proof_key);
+                    .unwrap_or_else(|e| e.into_inner());
+                if pending.get(&self.proof_key).is_some_and(|(gen_id, _)| *gen_id == self.generation) {
+                    pending.remove(&self.proof_key);
+                }
             }
         }
     }
 
     // 2. Coalesce concurrent identical requests so only the first caller hits a hub.
     let (tx, mut rx) = oneshot::channel();
-    let is_first = {
+    let (is_first, generation) = {
         let mut pending = state
             .pending_proofs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = pending.entry(proof_key).or_default();
-        let first = entry.is_empty();
-        entry.push(tx);
-        first
+        let entry = pending.entry(proof_key).or_insert_with(|| {
+            let gen_id = state.next_cookie.fetch_add(1, Ordering::Relaxed);
+            (gen_id, Vec::new())
+        });
+        let first = entry.1.is_empty();
+        let gen_id = entry.0;
+        entry.1.push(tx);
+        (first, gen_id)
     };
 
     if !is_first {
@@ -5937,6 +5952,7 @@ async fn handle_proof_request(
     let mut inflight_guard = ProofInflightGuard {
         state: Arc::clone(state),
         proof_key,
+        generation,
         cookie: None,
         active: true,
     };

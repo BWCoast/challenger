@@ -149,7 +149,10 @@ impl PqSecretKey {
         prefix: HashPrefix,
         chunks: &[&[u8]],
     ) -> Result<Signature, CryptoError> {
-        let sk = FipsPrivateKey::try_from_bytes(*self.0).map_err(|_| CryptoError::InvalidSecretKey)?;
+        let mut sk_copy = *self.0;
+        let sk_res = FipsPrivateKey::try_from_bytes(sk_copy);
+        zeroize_bytes(&mut sk_copy);
+        let sk = sk_res.map_err(|_| CryptoError::InvalidSecretKey)?;
         let msg = concat_prefixed(prefix, chunks);
         let sig = sk
             .try_sign_with_seed(&[0u8; 32], &msg, ML_DSA_CTX)
@@ -177,15 +180,17 @@ impl PqKeyPair {
     }
 
     /// Deterministically derives an `ML-DSA-44` keypair from a 32-byte seed (`FIPS 204 KeyGen_internal`).
-    pub fn from_seed(seed: [u8; 32]) -> Result<Self, CryptoError> {
+    pub fn from_seed(mut seed: [u8; 32]) -> Result<Self, CryptoError> {
         let (pk, sk) = fips204::ml_dsa_44::KG::keygen_from_seed(&seed);
+        zeroize_bytes(&mut seed);
         let pk_raw = pk.into_bytes();
-        let sk_raw = sk.into_bytes();
+        let mut sk_raw = sk.into_bytes();
         let mut wire = Box::new([0u8; ML_DSA_44_PK_WIRE_LEN]);
         wire[0] = ML_DSA_44_PREFIX;
         wire[1..].copy_from_slice(&pk_raw);
         let mut sk_box = Box::new([0u8; ML_DSA_44_SK_LEN]);
         sk_box.copy_from_slice(&sk_raw);
+        zeroize_bytes(&mut sk_raw);
         Ok(Self {
             public: PqPublicKey(wire),
             secret: PqSecretKey(sk_box),

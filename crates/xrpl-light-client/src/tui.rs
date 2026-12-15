@@ -155,7 +155,8 @@ pub fn load_or_create_auth_token_at(path: &Path) -> String {
         }
     }
     let mut raw = [0u8; 32];
-    let _ = openssl::rand::rand_bytes(&mut raw);
+    openssl::rand::rand_bytes(&mut raw)
+        .expect("CSPRNG failure generating light-client auth_token");
     let token = hex::encode(raw);
     write_secret_file(path, &token);
     token
@@ -186,7 +187,8 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity 
         })
         .unwrap_or_else(|| {
             let mut raw = [0u8; 8];
-            let _ = openssl::rand::rand_bytes(&mut raw);
+            openssl::rand::rand_bytes(&mut raw)
+                .expect("CSPRNG failure generating light-client node_id");
             let node_id = hex::encode(raw);
             let callsign = generate_callsign(&node_id);
             NodeIdentity {
@@ -210,7 +212,8 @@ pub fn load_or_create_identity(override_callsign: Option<&str>) -> NodeIdentity 
         }
         None => {
             let mut raw = [0u8; 32];
-            let _ = openssl::rand::rand_bytes(&mut raw);
+            openssl::rand::rand_bytes(&mut raw)
+                .expect("CSPRNG failure generating ephemeral auth_token");
             hex::encode(raw)
         }
     };

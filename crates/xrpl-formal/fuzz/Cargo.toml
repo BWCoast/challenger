@@ -1,0 +1,38 @@
+[package]
+name = "xrpl-formal-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+xrpl-codec = { path = "../../xrpl-codec" }
+xrpl-overlay = { path = "../../xrpl-overlay" }
+xrpl-shamap = { path = "../../xrpl-shamap" }
+xrpl-light-core = { path = "../../xrpl-light-core" }
+challenger-archive = { path = "../../challenger-archive" }
+
+[[bin]]
+name = "fuzz_codec"
+path = "fuzz_targets/fuzz_codec.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_overlay"
+path = "fuzz_targets/fuzz_overlay.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_shamap"
+path = "fuzz_targets/fuzz_shamap.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_archive"
+path = "fuzz_targets/fuzz_archive.rs"
+doc = false

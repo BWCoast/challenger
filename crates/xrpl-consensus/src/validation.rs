@@ -106,6 +106,26 @@ impl SeqEnforcer {
         }
     }
 
+    /// Returns `true` if `seq` is strictly greater than the local watermark (never expires).
+    /// Used for the local validator's anti-double-sign guard (`XRPLConsensus.tla: NoHonestEquivocation`).
+    #[must_use]
+    pub const fn can_advance_monotonic(&self, seq: u32) -> bool {
+        seq > self.largest
+    }
+
+    /// Monotonically advances the watermark to `seq` at `now_s` without any time-based reset.
+    /// Guarantees a local validator can never double-sign a previously validated sequence even
+    /// after a stall longer than `validation_set_expires_s`.
+    pub fn try_advance_monotonic(&mut self, now_s: u32, seq: u32) -> bool {
+        if seq <= self.largest {
+            return false;
+        }
+        self.largest = seq;
+        self.when_s = now_s;
+        self.initialized = true;
+        true
+    }
+
     /// Attempts to advance the sequence watermark to `seq` at `now_s`.
     ///
     /// Resets the watermark if `now_s > when_s + expires_s`. Returns `false` if
@@ -452,7 +472,7 @@ impl ValidationTracker {
     #[must_use]
     pub fn quorum(&self) -> usize {
         if let Some(q) = self.quorum_override {
-            return q;
+            return q.max(1);
         }
         let total = self.trusted_unl.len();
         let disabled = self
@@ -526,18 +546,17 @@ impl ValidationTracker {
         self.local_seq_enforcer.seed(seq, sign_time_s);
     }
 
-    /// Returns `true` if `can_validate_seq` would accept `seq` at `now_s` without advancing
-    /// the local sequence enforcer.
+    /// Returns `true` if `can_validate_seq` would accept `seq` without advancing
+    /// the local sequence enforcer. Never expires so a stalled validator cannot double-sign.
     #[must_use]
-    pub const fn would_allow_validate_seq(&self, now_s: u32, seq: u32) -> bool {
-        self.local_seq_enforcer
-            .can_advance(now_s, seq, self.parms.validation_set_expires_s)
+    pub const fn would_allow_validate_seq(&self, _now_s: u32, seq: u32) -> bool {
+        self.local_seq_enforcer.can_advance_monotonic(seq)
     }
 
     /// Checks whether the local node may sign a validation for `seq` at `now_s`.
+    /// Never resets on timeout so `NoHonestEquivocation` holds across arbitrary stalls.
     pub fn can_validate_seq(&mut self, now_s: u32, seq: u32) -> bool {
-        self.local_seq_enforcer
-            .try_advance(now_s, seq, self.parms.validation_set_expires_s)
+        self.local_seq_enforcer.try_advance_monotonic(now_s, seq)
     }
 
     /// Registers a known closed [`LedgerHeader`] and promotes any acquiring validations

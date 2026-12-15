@@ -559,15 +559,19 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
         if tr.var(256)? != p.count as usize {
             return Err("tx page ledger count mismatch".into());
         }
-        let mut rows = Vec::with_capacity(p.count as usize);
-        let mut flat = Vec::with_capacity(p.tx_count as usize);
-        for seq in p.first..p.first + p.count {
+        let mut rows = Vec::with_capacity((p.count as usize).min(256));
+        let mut flat = Vec::with_capacity((p.tx_count as usize).min(4096));
+        let end_seq = p
+            .first
+            .checked_add(p.count)
+            .ok_or_else(|| "tx page seq range overflow".to_string())?;
+        for seq in p.first..end_seq {
             if tr.little(4)? as u32 != seq {
                 return Err("tx page seq mismatch".into());
             }
             let hdr = tr.bytes()?.to_vec();
             let tc = tr.var(1_000_000)?;
-            let mut txs = Vec::with_capacity(tc);
+            let mut txs = Vec::with_capacity(tc.min(4096));
             for _ in 0..tc {
                 let tx = tr.bytes()?.to_vec();
                 flat.push(tx.clone());
@@ -586,19 +590,19 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
         return Err("invalid XHD2 dictionary magic".into());
     }
     let hc = dr.var(65536)?;
-    let mut headers: Vec<Vec<u8>> = Vec::with_capacity(hc);
+    let mut headers: Vec<Vec<u8>> = Vec::with_capacity(hc.min(4096));
     for _ in 0..hc {
         headers.push(dr.bytes()?.to_vec());
     }
     let vc = dr.var(ITEMS_MAX)?;
-    let mut values: Vec<usize> = Vec::with_capacity(vc);
+    let mut values: Vec<usize> = Vec::with_capacity(vc.min(4096));
     for _ in 0..vc {
         values.push(dr.pos);
         dr.bytes()?;
     }
     let idc = dr.var(ITEMS_MAX)?;
-    let mut hash_modes: Vec<u8> = Vec::with_capacity(idc);
-    let mut hash_offs: Vec<usize> = Vec::with_capacity(idc);
+    let mut hash_modes: Vec<u8> = Vec::with_capacity(idc.min(4096));
+    let mut hash_offs: Vec<usize> = Vec::with_capacity(idc.min(4096));
     for _ in 0..idc {
         let mode = dr.byte()?;
         if mode > 10 { return Err("bad hash recipe".into()); }
@@ -612,7 +616,7 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
         }
     }
     let ac = dr.var(ITEMS_MAX)?;
-    let mut atom_offs: Vec<usize> = Vec::with_capacity(ac);
+    let mut atom_offs: Vec<usize> = Vec::with_capacity(ac.min(4096));
     for _ in 0..ac {
         atom_offs.push(dr.pos);
         let _hdr = dr.var(headers.len())?;
@@ -626,10 +630,10 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
         }
     }
     let sc = dr.var(ITEMS_MAX)?;
-    let mut shapes: Vec<Vec<usize>> = Vec::with_capacity(sc);
+    let mut shapes: Vec<Vec<usize>> = Vec::with_capacity(sc.min(4096));
     for _ in 0..sc {
         let sz = dr.var(65536)?;
-        let mut sh = Vec::with_capacity(sz);
+        let mut sh = Vec::with_capacity(sz.min(4096));
         for _ in 0..sz {
             sh.push(dr.var(headers.len())?);
         }
