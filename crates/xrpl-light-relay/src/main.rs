@@ -61,8 +61,10 @@ const DEVNET_PEERS: &[&str] = &["s.devnet.rippletest.net:51235"];
 const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
 const PROOF_HEDGE_DELAY: Duration = Duration::from_millis(60);
 const PROOF_FIRST_TRY_TIMEOUT: Duration = Duration::from_millis(350);
-const PROOF_CACHE_TTL: Duration = Duration::from_secs(90);
-const PROOF_CACHE_CAPACITY: usize = 16_384;
+// Closed-ledger Merkle proofs are cryptographically immutable; a 10-minute bounded cache
+// significantly improves proof cache hit rates and reduces upstream P2P proof load.
+const PROOF_CACHE_TTL: Duration = Duration::from_secs(600);
+const PROOF_CACHE_CAPACITY: usize = 32_768;
 const FEE_SETTINGS_KEYLET_HEX: &str =
     "4BC50C9B0D8515D3EAAE1E74B29A95804346C491EE1A95BF25E4AAB854A6A651";
 const MAX_PROOF_NODES: usize = 64;

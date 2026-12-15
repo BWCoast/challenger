@@ -1248,6 +1248,62 @@ pub(crate) fn try_book_offers_raw_cached(
 // Transaction history: account_tx, tx_lookup, ledger(transactions: true)
 // ---------------------------------------------------------------------------
 
+fn collect_affected_accounts(meta: &STObject, out: &mut HashSet<AccountId>) {
+    for (kind, node) in meta
+        .get_array(&sf::AFFECTED_NODES)
+        .into_iter()
+        .flat_map(|arr| arr.iter())
+    {
+        let field = if *kind == sf::CREATED_NODE {
+            sf::NEW_FIELDS
+        } else {
+            sf::FINAL_FIELDS
+        };
+        if let Some(fields) = node.get_object(&field) {
+            for (field, value) in fields.iter() {
+                match value {
+                    STValue::Account(Some(id)) => {
+                        out.insert(*id);
+                    }
+                    STValue::Amount(STAmount::Iou { issuer, .. })
+                        if [
+                            sf::LOW_LIMIT,
+                            sf::HIGH_LIMIT,
+                            sf::TAKER_PAYS,
+                            sf::TAKER_GETS,
+                        ]
+                        .contains(field) =>
+                    {
+                        out.insert(*issuer);
+                    }
+                    STValue::Hash192(id) if *field == sf::MPTOKEN_ISSUANCE_ID => {
+                        let mut raw = [0u8; 20];
+                        raw.copy_from_slice(&id.as_bytes()[4..]);
+                        out.insert(AccountId(raw));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn extract_affected_accounts_from_tx_map(tx_map: &SHAMap) -> Vec<AccountId> {
+    let mut out = HashSet::new();
+    for (_key, mut bytes) in tx_map.iter() {
+        if read_vl(&mut bytes).is_err() {
+            continue;
+        }
+        let Ok(raw) = read_vl(&mut bytes) else {
+            continue;
+        };
+        if let Ok(meta) = deserialize(raw) {
+            collect_affected_accounts(&meta, &mut out);
+        }
+    }
+    out.into_iter().collect()
+}
+
 fn affects(meta: &STObject, account: AccountId) -> bool {
     meta.get_array(&sf::AFFECTED_NODES)
         .into_iter()
@@ -1481,13 +1537,36 @@ pub(crate) fn account_tx_from_store(
         let ledger_hash = *seq_to_hash
             .get(&seq)
             .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
+        // O(1) in-RAM skip for any ledger in the 1,024-ledger inverted account index that
+        // did not affect `p.account` (0 disk reads, 0 SHAMap / tx deserializations).
+        if cache.ledger_may_touch_account(&ledger_hash, &p.account) == Some(false) {
+            return Ok(());
+        }
         let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
+            cache.ensure_accounts_indexed(ledger_hash, &entry.tx_map);
+            if cache.ledger_may_touch_account(&ledger_hash, &p.account) == Some(false) {
+                return Ok(());
+            }
             entry
         } else {
             let (header, tx_map) = load_ledger_header_and_tx_map(store, &ledger_hash.0)
                 .map_err(syntax)?
                 .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
-            cache.insert(ledger_hash, header, tx_map)
+            let touched = cache.index_accounts_for_ledger(ledger_hash, &tx_map, &p.account);
+            // Only insert into the 128-entry full `tx_map` cache if near the tip or touched,
+            // avoiding FIFO cache thrashing during 1,024-ledger account_tx cold-warms.
+            if p.end.saturating_sub(seq) < RECENT_TX_CACHE_CAP as u32 {
+                let entry = cache.insert(ledger_hash, header, tx_map);
+                if !touched {
+                    return Ok(());
+                }
+                entry
+            } else {
+                if !touched {
+                    return Ok(());
+                }
+                return visit(&header, &tx_map);
+            }
         };
         visit(&cached.header, &cached.tx_map)
     })
@@ -1668,6 +1747,7 @@ pub(crate) fn try_ledger_header_from_tip(
 }
 
 const RECENT_TX_CACHE_CAP: usize = 128;
+const RECENT_ACCOUNT_INDEX_CAP: usize = 1024;
 
 struct CachedTxLedger {
     header: LedgerHeader,
@@ -1679,11 +1759,17 @@ struct RecentTxCacheInner {
     ledgers: HashMap<Hash256, Arc<CachedTxLedger>>,
     order: VecDeque<Hash256>,
     tx_index: HashMap<[u8; 32], Hash256>,
+    /// Lightweight 1,024-ledger inverted index (`AccountId -> set of ledger_hashes`)
+    /// so `account_tx_from_store` skips untouched ledgers in O(1) RAM without disk I/O.
+    indexed_ledgers: HashSet<Hash256>,
+    indexed_order: VecDeque<(Hash256, Vec<AccountId>)>,
+    account_ledgers: HashMap<AccountId, HashSet<Hash256>>,
 }
 
-/// Bounded read-through cache of recent validated `(LedgerHeader, tx_map)` pairs and an
-/// O(1) `tx_hash -> ledger_hash` index so `tx` and `ledger(transactions: true)` serve
-/// concurrently in RAM without scanning `txs.log` or hopping to `spawn_blocking` on hits.
+/// Bounded read-through cache of recent validated `(LedgerHeader, tx_map)` pairs, an
+/// O(1) `tx_hash -> ledger_hash` index, and a 1,024-ledger `AccountId -> ledger_hashes`
+/// inverted index so `tx`, `account_tx`, and `ledger(transactions: true)` serve
+/// concurrently in RAM without scanning `txs.log` on hits.
 pub(crate) struct RecentTxCache {
     inner: RwLock<RecentTxCacheInner>,
 }
@@ -1701,6 +1787,9 @@ impl Default for RecentTxCache {
                 ledgers: HashMap::new(),
                 order: VecDeque::new(),
                 tx_index: HashMap::new(),
+                indexed_ledgers: HashSet::new(),
+                indexed_order: VecDeque::new(),
+                account_ledgers: HashMap::new(),
             }),
         }
     }
@@ -1715,6 +1804,73 @@ impl RecentTxCache {
         let guard = self.inner.read().ok()?;
         let lgr_hash = guard.tx_index.get(tx_hash)?;
         guard.ledgers.get(lgr_hash).cloned()
+    }
+
+    /// Returns `Some(true)` if `ledger_hash` is indexed and touched `account`,
+    /// `Some(false)` if indexed and definitely did NOT touch `account`, or `None` if unindexed.
+    fn ledger_may_touch_account(&self, ledger_hash: &Hash256, account: &AccountId) -> Option<bool> {
+        let guard = self.inner.read().ok()?;
+        if !guard.indexed_ledgers.contains(ledger_hash) {
+            return None;
+        }
+        Some(
+            guard
+                .account_ledgers
+                .get(account)
+                .is_some_and(|set| set.contains(ledger_hash)),
+        )
+    }
+
+    fn ensure_accounts_indexed(&self, ledger_hash: Hash256, tx_map: &SHAMap) {
+        if let Ok(guard) = self.inner.read() {
+            if guard.indexed_ledgers.contains(&ledger_hash) {
+                return;
+            }
+        }
+        let accounts = extract_affected_accounts_from_tx_map(tx_map);
+        self.insert_account_index(ledger_hash, accounts);
+    }
+
+    fn index_accounts_for_ledger(
+        &self,
+        ledger_hash: Hash256,
+        tx_map: &SHAMap,
+        query_account: &AccountId,
+    ) -> bool {
+        let accounts = extract_affected_accounts_from_tx_map(tx_map);
+        let touched = accounts.contains(query_account);
+        self.insert_account_index(ledger_hash, accounts);
+        touched
+    }
+
+    fn insert_account_index(&self, ledger_hash: Hash256, accounts: Vec<AccountId>) {
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        if !guard.indexed_ledgers.insert(ledger_hash) {
+            return;
+        }
+        while guard.indexed_order.len() >= RECENT_ACCOUNT_INDEX_CAP {
+            if let Some((old_hash, old_accts)) = guard.indexed_order.pop_front() {
+                guard.indexed_ledgers.remove(&old_hash);
+                for acct in old_accts {
+                    if let Some(set) = guard.account_ledgers.get_mut(&acct) {
+                        set.remove(&old_hash);
+                        if set.is_empty() {
+                            guard.account_ledgers.remove(&acct);
+                        }
+                    }
+                }
+            }
+        }
+        for &acct in &accounts {
+            guard
+                .account_ledgers
+                .entry(acct)
+                .or_default()
+                .insert(ledger_hash);
+        }
+        guard.indexed_order.push_back((ledger_hash, accounts));
     }
 
     fn insert(
