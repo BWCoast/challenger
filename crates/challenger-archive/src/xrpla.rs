@@ -331,7 +331,7 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
         let count = c.var(SECTION_MAX)?;
         let mut q = Reader::new(c.bytes()?);
         c.end()?;
-        let mut vals: Vec<Vec<u8>> = Vec::with_capacity(count);
+        let mut vals: Vec<Vec<u8>> = Vec::with_capacity(count.min(4096));
         let take_val = |qr: &mut Reader<'_>| -> Result<Vec<u8>, String> {
             let s = if width > 0 { qr.take(width)? } else { qr.bytes()? };
             Ok(s.to_vec())
@@ -344,7 +344,7 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
             }
             1 => {
                 let dn = q.var(count)?;
-                let mut dict = Vec::with_capacity(dn);
+                let mut dict = Vec::with_capacity(dn.min(4096));
                 for _ in 0..dn {
                     dict.push(take_val(&mut q)?);
                 }
@@ -486,26 +486,55 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
         pages.push(PageMeta { first: p_first, count: p_count, tx_first, tx_count });
     }
 
-    let mut start = r.pos + (2 * n + 1) * 40;
-    let mut sections = Vec::with_capacity(2 * n + 1);
-    for _ in 0..(2 * n + 1) {
+    let section_count = 2usize
+        .checked_mul(n)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| "XRPH section count overflow".to_string())?;
+    let dir_bytes = section_count
+        .checked_mul(40)
+        .ok_or_else(|| "XRPH section directory overflow".to_string())?;
+    let mut start = r
+        .pos
+        .checked_add(dir_bytes)
+        .ok_or_else(|| "XRPH section start overflow".to_string())?;
+    let mut sections = Vec::with_capacity(section_count.min(4096));
+    for _ in 0..section_count {
         let size = r.little(4)? as usize;
         let length = r.little(4)? as usize;
+        if size > SECTION_MAX {
+            return Err(format!("XRPH section size {size} exceeds SECTION_MAX"));
+        }
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| "XRPH section range overflow".to_string())?;
+        if end > data.len() {
+            return Err("XRPH section range out of bounds".into());
+        }
         let mut digest = [0u8; 32];
         digest.copy_from_slice(r.take(32)?);
         sections.push(SectionMeta { offset: start, length, size, digest });
-        start += length;
+        start = end;
     }
 
     let decompress_section = |idx: usize| -> Result<Vec<u8>, String> {
-        let s = &sections[idx];
-        let frame = &data[s.offset..s.offset + s.length];
+        let s = sections
+            .get(idx)
+            .ok_or_else(|| format!("XRPH section {idx} out of bounds"))?;
+        let end = s
+            .offset
+            .checked_add(s.length)
+            .ok_or_else(|| format!("XRPH section {idx} range overflow"))?;
+        let frame = data
+            .get(s.offset..end)
+            .ok_or_else(|| format!("XRPH section {idx} slice out of bounds"))?;
         if sha256(frame) != s.digest {
             return Err(format!("XRPH section {idx} sha256 mismatch"));
         }
-        let mut dec = zstd::stream::Decoder::new(frame).map_err(|e| e.to_string())?;
-        let mut raw = Vec::with_capacity(s.size);
-        dec.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        let dec = zstd::stream::Decoder::new(frame).map_err(|e| e.to_string())?;
+        let mut raw = Vec::with_capacity(s.size.min(65_536));
+        dec.take((s.size as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| e.to_string())?;
         if raw.len() != s.size {
             return Err(format!("XRPH section {idx} size mismatch"));
         }
@@ -626,24 +655,38 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
 
     impl<'a> DictCtx<'a> {
         fn val(&self, i: usize) -> Result<&'a [u8], String> {
-            let mut r = Reader::at(self.dict_raw, self.values[i]);
+            let &off = self.values.get(i).ok_or("dict value index oob")?;
+            let mut r = Reader::at(self.dict_raw, off);
             r.bytes()
         }
         fn identity(&mut self, i: usize, depth: u8) -> Result<[u8; 32], String> {
             if depth > 2 { return Err("hash recipe depth".into()); }
-            if let Some(m) = self.hash_memo[i] {
+            if let Some(&Some(m)) = self.hash_memo.get(i) {
                 return Ok(m);
             }
-            let mode = self.hash_modes[i];
-            let off = self.hash_offs[i];
+            if i >= self.hash_memo.len() {
+                return Err("hash recipe index oob".into());
+            }
+            let &mode = self.hash_modes.get(i).ok_or("hash mode index oob")?;
+            let &off = self.hash_offs.get(i).ok_or("hash offset index oob")?;
             if mode == 0 {
+                let end = off.checked_add(32).ok_or("hash raw offset overflow")?;
+                let slice = self
+                    .dict_raw
+                    .get(off..end)
+                    .ok_or("hash raw slice oob")?;
                 let mut out = [0u8; 32];
-                out.copy_from_slice(&self.dict_raw[off..off + 32]);
+                out.copy_from_slice(slice);
                 self.hash_memo[i] = Some(out);
                 return Ok(out);
             }
             let mut ar = Reader::at(self.dict_raw, off);
-            let nargs = RECIPE_ARGS[mode as usize];
+            let &nargs = RECIPE_ARGS
+                .get(mode as usize)
+                .ok_or("bad recipe mode")?;
+            if nargs > 6 {
+                return Err("recipe nargs overflow".into());
+            }
             let mut args = [0usize; 6];
             for j in 0..nargs {
                 args[j] = ar.var(ITEMS_MAX)?;
@@ -658,7 +701,11 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
                     input.extend_from_slice(b"\0B");
                     for j in 0..4 { input.extend_from_slice(self.val(args[j])?); }
                     let mut out = sha512_half(&input);
-                    out[24..32].copy_from_slice(self.val(args[4])?);
+                    let tail = self.val(args[4])?;
+                    if tail.len() != 8 {
+                        return Err("hash recipe 8 tail len != 8".into());
+                    }
+                    out[24..32].copy_from_slice(tail);
                     out
                 }
                 9 => {
@@ -670,20 +717,41 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
                     sha512_half(&input)
                 }
                 10 => {
-                    let idx_in_seg = args[0] as u32;
+                    let idx_in_seg = u32::try_from(args[0])
+                        .map_err(|_| "ledger hash recipe idx overflow".to_string())?;
                     if idx_in_seg >= self.count { return Err("ledger hash recipe oob".into()); }
-                    let seq = self.first + idx_in_seg;
-                    let pi = (idx_in_seg / self.pages[0].count) as usize;
-                    let row = &self.tx_pages[pi].rows[(seq - self.pages[pi].first) as usize];
+                    let first_page_count = self
+                        .pages
+                        .first()
+                        .map(|p| p.count)
+                        .filter(|&c| c > 0)
+                        .ok_or("XRPH page count is zero")?;
+                    let seq = self
+                        .first
+                        .checked_add(idx_in_seg)
+                        .ok_or("ledger hash recipe seq overflow")?;
+                    let pi = (idx_in_seg / first_page_count) as usize;
+                    let page = self.pages.get(pi).ok_or("ledger hash recipe page oob")?;
+                    let tx_page = self.tx_pages.get(pi).ok_or("ledger hash recipe tx_page oob")?;
+                    let row_idx = seq
+                        .checked_sub(page.first)
+                        .ok_or("ledger hash recipe row underflow")? as usize;
+                    let row = tx_page.rows.get(row_idx).ok_or("ledger hash recipe row oob")?;
                     let mut input = Vec::with_capacity(4 + row.header.len());
                     input.extend_from_slice(b"LWR\0");
                     input.extend_from_slice(&row.header);
                     sha512_half(&input)
                 }
                 1 => {
-                    let t = args[0] as u32;
+                    let t = u32::try_from(args[0])
+                        .map_err(|_| "tx hash recipe idx overflow".to_string())?;
                     let pi = self.pages.partition_point(|p| p.tx_first <= t).saturating_sub(1);
-                    let tx_bytes = &self.tx_pages[pi].flat[(t - self.pages[pi].tx_first) as usize];
+                    let page = self.pages.get(pi).ok_or("tx hash recipe page oob")?;
+                    let tx_page = self.tx_pages.get(pi).ok_or("tx hash recipe tx_page oob")?;
+                    let flat_idx = t
+                        .checked_sub(page.tx_first)
+                        .ok_or("tx hash recipe flat underflow")? as usize;
+                    let tx_bytes = tx_page.flat.get(flat_idx).ok_or("tx hash recipe flat oob")?;
                     let mut input = Vec::with_capacity(4 + tx_bytes.len());
                     input.extend_from_slice(b"TXN\0");
                     input.extend_from_slice(tx_bytes);
@@ -705,13 +773,18 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
             Ok(res)
         }
         fn atom(&mut self, i: usize) -> Result<Vec<u8>, String> {
-            if let Some(m) = &self.atom_memo[i] {
+            if let Some(Some(m)) = self.atom_memo.get(i) {
                 return Ok(m.clone());
             }
-            let mut ar = Reader::at(self.dict_raw, self.atom_offs[i]);
+            let &off = self.atom_offs.get(i).ok_or("atom index oob")?;
+            let mut ar = Reader::at(self.dict_raw, off);
             let hdr_idx = ar.var(self.headers.len())?;
             let kind = ar.var(4)?;
-            let mut out = self.headers[hdr_idx].clone();
+            let mut out = self
+                .headers
+                .get(hdr_idx)
+                .ok_or("atom header index oob")?
+                .clone();
             match kind {
                 0 => out.extend_from_slice(self.val(ar.var(ITEMS_MAX)?)?),
                 1 => {

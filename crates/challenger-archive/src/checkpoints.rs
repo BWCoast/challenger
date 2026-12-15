@@ -255,22 +255,45 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
     if &blob[t_off..t_off + 8] != STATE_MAGIC {
         return Err("invalid CHALSTATE magic".into());
     }
-    let entry_count = u64::from_le_bytes(blob[t_off + 16..t_off + 24].try_into().unwrap()) as usize;
-    let index_offset = u64::from_le_bytes(blob[t_off + 24..t_off + 32].try_into().unwrap()) as usize;
+    let entry_count = usize::try_from(u64::from_le_bytes(
+        blob[t_off + 16..t_off + 24].try_into().unwrap(),
+    ))
+    .map_err(|_| "CHALSTATE entry_count overflow".to_string())?;
+    let index_offset = usize::try_from(u64::from_le_bytes(
+        blob[t_off + 24..t_off + 32].try_into().unwrap(),
+    ))
+    .map_err(|_| "CHALSTATE index_offset overflow".to_string())?;
     let block_count = u32::from_le_bytes(blob[t_off + 32..t_off + 36].try_into().unwrap()) as usize;
 
-    let mut ranges = Vec::with_capacity(block_count);
+    let index_bytes = block_count
+        .checked_mul(44)
+        .ok_or_else(|| "CHALSTATE index size overflow".to_string())?;
+    let index_end = index_offset
+        .checked_add(index_bytes)
+        .ok_or_else(|| "CHALSTATE index range overflow".to_string())?;
+    if index_end > t_off {
+        return Err("CHALSTATE index out of bounds".into());
+    }
+
+    let mut ranges = Vec::with_capacity(block_count.min(65_536));
     for i in 0..block_count {
         let p = index_offset + i * 44;
-        let off = u64::from_le_bytes(blob[p + 32..p + 40].try_into().unwrap()) as usize;
+        let off = usize::try_from(u64::from_le_bytes(blob[p + 32..p + 40].try_into().unwrap()))
+            .map_err(|_| "CHALSTATE block offset overflow".to_string())?;
         let len = u32::from_le_bytes(blob[p + 40..p + 44].try_into().unwrap()) as usize;
-        ranges.push((off, len));
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| "CHALSTATE block range overflow".to_string())?;
+        if end > t_off {
+            return Err("CHALSTATE block range out of bounds".into());
+        }
+        ranges.push((off, end));
     }
 
     let decoded_blocks: Result<Vec<Vec<([u8; 32], Vec<u8>)>>, String> = ranges
         .par_iter()
-        .map(|&(off, len)| {
-            let raw = zstd::bulk::decompress(&blob[off..off + len], 32 * 1024 * 1024)
+        .map(|&(off, end)| {
+            let raw = zstd::bulk::decompress(&blob[off..end], 32 * 1024 * 1024)
                 .map_err(|e| format!("zstd resume block: {e}"))?;
             let mut items = Vec::with_capacity(STATE_BLOCK_ENTRIES);
             let mut p = 0usize;
@@ -279,7 +302,7 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
                 k.copy_from_slice(&raw[p..p + 32]);
                 let vlen = u32::from_le_bytes(raw[p + 32..p + 36].try_into().unwrap()) as usize;
                 p += 36;
-                if p + vlen > raw.len() {
+                if vlen > raw.len().saturating_sub(p) {
                     break;
                 }
                 items.push((k, raw[p..p + vlen].to_vec()));
@@ -289,7 +312,7 @@ fn decode_chalstate_all(blob: &[u8]) -> Result<HashMap<[u8; 32], Vec<u8>>, Strin
         })
         .collect();
 
-    let mut map = HashMap::with_capacity(entry_count.max(1024));
+    let mut map = HashMap::with_capacity(entry_count.clamp(1024, 1_048_576));
     for blk in decoded_blocks? {
         for (k, v) in blk {
             map.insert(k, v);
@@ -367,18 +390,26 @@ fn decode_cpack_to_ops(pack: &[u8], dict: &[u8]) -> Result<Vec<(u32, Vec<StateOp
         return Err("invalid CHALPACK magic".into());
     }
     let count = u32::from_le_bytes(pack[t_off + 16..t_off + 20].try_into().unwrap()) as usize;
-    let dir_bytes = count * DIR_ENTRY_BYTES;
+    let dir_bytes = count
+        .checked_mul(DIR_ENTRY_BYTES)
+        .ok_or_else(|| "CHALPACK directory size overflow".to_string())?;
     if t_off < dir_bytes {
         return Err("CHALPACK directory truncated".into());
     }
     let dir_start = t_off - dir_bytes;
-    let mut slices: Vec<&[u8]> = Vec::with_capacity(count);
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(count.min(65_536));
     for i in 0..count {
         let p = dir_start + i * DIR_ENTRY_BYTES;
-        let off = u64::from_le_bytes(pack[p..p + 8].try_into().unwrap()) as usize;
+        let Ok(off) = usize::try_from(u64::from_le_bytes(pack[p..p + 8].try_into().unwrap())) else {
+            continue;
+        };
         let len = u32::from_le_bytes(pack[p + 8..p + 12].try_into().unwrap()) as usize;
-        if len > 0 && off + len <= dir_start {
-            slices.push(&pack[off..off + len]);
+        if len > 0 {
+            if let Some(end) = off.checked_add(len) {
+                if end <= dir_start {
+                    slices.push(&pack[off..end]);
+                }
+            }
         }
     }
 

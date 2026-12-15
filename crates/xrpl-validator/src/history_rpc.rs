@@ -1445,11 +1445,11 @@ pub(crate) fn account_tx(manager: &mut LedgerManager, params: &Value) -> Result<
         ));
     }
     account_tx_scan(&p, |seq, visit| {
-        let snap = manager
-            .get_snapshot_by_seq(seq)
+        let (header, tx_map) = manager
+            .get_header_and_tx_map_by_seq(seq)
             .map_err(syntax)?
             .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
-        visit(&snap.header, &snap.tx_map)
+        visit(&header, &tx_map)
     })
 }
 
@@ -1607,11 +1607,11 @@ pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<V
     }
     let scan_min = oldest.max(latest.saturating_sub(511));
     for seq in (scan_min..=latest).rev() {
-        let Some(snap) = manager.get_snapshot_by_seq(seq).map_err(syntax)? else {
+        let Some((header, tx_map)) = manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)? else {
             continue;
         };
-        if let Some(bytes) = snap.tx_map.get(&tx_hash.0) {
-            return format_tx_entry(&snap.header, &tx_hash, bytes, binary);
+        if let Some(bytes) = tx_map.get(&tx_hash.0) {
+            return format_tx_entry(&header, &tx_hash, bytes, binary);
         }
     }
     Err(RpcError::txn_not_found("Transaction not found."))

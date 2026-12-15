@@ -1070,8 +1070,8 @@ struct AppState {
     config: CliConfig,
     overlay: OverlayHandle,
     broadcast_tx: broadcast::Sender<BroadcastItem>,
-    pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
-    cookie_to_proof: Mutex<HashMap<u32, (ProofKey, bool, Instant)>>,
+    pending_proofs: std::sync::Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
+    cookie_to_proof: std::sync::Mutex<HashMap<u32, (ProofKey, bool, Instant)>>,
     peer_model: std::sync::Mutex<PeerDecisionModel>,
     next_cookie: AtomicU64,
     cookie_secret: u32,
@@ -1209,7 +1209,14 @@ impl AppState {
 
     fn next_unpredictable_cookie(&self) -> u32 {
         let mut rnd_bytes = [0u8; 4];
-        let _ = openssl::rand::rand_bytes(&mut rnd_bytes);
+        if let Err(err) = openssl::rand::rand_bytes(&mut rnd_bytes) {
+            tracing::warn!(%err, "openssl rand_bytes failed for proof cookie; falling back to clock entropy");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            rnd_bytes = nanos.to_ne_bytes();
+        }
         let rnd = u32::from_ne_bytes(rnd_bytes);
         let seq = self.next_cookie.fetch_add(1, Ordering::Relaxed) as u32;
         let mixed = rnd ^ seq.wrapping_mul(0x9e37_79b9) ^ self.cookie_secret;
@@ -1679,15 +1686,16 @@ async fn main() {
         LightVerifier::new(&config.publisher_key).expect("invalid pinned UNL publisher key");
 
     let mut secret_bytes = [0u8; 4];
-    let _ = openssl::rand::rand_bytes(&mut secret_bytes);
+    openssl::rand::rand_bytes(&mut secret_bytes)
+        .expect("CSPRNG failure generating relay cookie secret");
     let cookie_secret = u32::from_ne_bytes(secret_bytes);
 
     let state = Arc::new(AppState {
         config: config.clone(),
         overlay: overlay.clone(),
         broadcast_tx,
-        pending_proofs: Mutex::new(HashMap::new()),
-        cookie_to_proof: Mutex::new(HashMap::new()),
+        pending_proofs: std::sync::Mutex::new(HashMap::new()),
+        cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
         peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
         next_cookie: AtomicU64::new(1),
         cookie_secret,
@@ -2410,10 +2418,24 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                             if u64::from(cookie) != u64::from(cookie64) {
                                 continue;
                             }
-                            let entry = state.cookie_to_proof.lock().await.get(&cookie).copied();
+                            let entry = state
+                                .cookie_to_proof
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&cookie)
+                                .copied();
                             if let Some((proof_key, has_fallback, sent_at)) = entry {
-                                if !state.pending_proofs.lock().await.contains_key(&proof_key) {
-                                    state.cookie_to_proof.lock().await.remove(&cookie);
+                                if !state
+                                    .pending_proofs
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .contains_key(&proof_key)
+                                {
+                                    state
+                                        .cookie_to_proof
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&cookie);
                                     continue;
                                 }
                                 let mut resp = ledger_data_to_proof_response(proof_key, data);
@@ -2437,7 +2459,11 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                                     }
                                     continue;
                                 }
-                                state.cookie_to_proof.lock().await.remove(&cookie);
+                                state
+                                    .cookie_to_proof
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&cookie);
                                 if let Ok(mut pm) = state.peer_model.lock() {
                                     pm.record_reply(
                                         peer_id,
@@ -2449,8 +2475,11 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                                 if is_usable && cache_verdict == Some(true) {
                                     state.put_cached_proof(proof_key, resp.clone()).await;
                                 }
-                                if let Some(waiters) =
-                                    state.pending_proofs.lock().await.remove(&proof_key)
+                                if let Some(waiters) = state
+                                    .pending_proofs
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&proof_key)
                                 {
                                     for tx in waiters {
                                         let _ = tx.send(resp.clone());
@@ -2899,7 +2928,9 @@ async fn metrics_handler(
         let _ = writeln!(out, "challenger_lakehouse_r2_duration_ms_count {cum}");
     }
 
-    let (rss, fds) = read_process_rss_and_fds();
+    let (rss, fds) = tokio::task::spawn_blocking(read_process_rss_and_fds)
+        .await
+        .unwrap_or((None, None));
     if let Some(rss_bytes) = rss {
         let _ = writeln!(out, "# HELP challenger_process_resident_memory_bytes Process resident set size in bytes");
         let _ = writeln!(out, "# TYPE challenger_process_resident_memory_bytes gauge");
@@ -5851,10 +5882,40 @@ async fn handle_proof_request(
         return make_err("relay has no connected XRPL peers yet".to_owned());
     }
 
+    // RAII guard ensures cancellation (e.g. client disconnect mid-await) never leaks
+    // `pending_proofs` or `cookie_to_proof` entries or poisons singleflight coalescing.
+    struct ProofInflightGuard {
+        state: Arc<AppState>,
+        proof_key: ProofKey,
+        cookie: Option<u32>,
+        active: bool,
+    }
+    impl Drop for ProofInflightGuard {
+        fn drop(&mut self) {
+            if let Some(c) = self.cookie.take() {
+                self.state
+                    .cookie_to_proof
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&c);
+            }
+            if self.active {
+                self.state
+                    .pending_proofs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.proof_key);
+            }
+        }
+    }
+
     // 2. Coalesce concurrent identical requests so only the first caller hits a hub.
     let (tx, mut rx) = oneshot::channel();
     let is_first = {
-        let mut pending = state.pending_proofs.lock().await;
+        let mut pending = state
+            .pending_proofs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let entry = pending.entry(proof_key).or_default();
         let first = entry.is_empty();
         entry.push(tx);
@@ -5873,20 +5934,24 @@ async fn handle_proof_request(
         };
     }
 
+    let mut inflight_guard = ProofInflightGuard {
+        state: Arc::clone(state),
+        proof_key,
+        cookie: None,
+        active: true,
+    };
+
     // 3. Only the upstream-sending request acquires per-IP inflight, global inflight, and
-    //    charges the global proof budget. Release pending_proofs if any limit is hit.
+    //    charges the global proof budget. Drop guard releases pending_proofs if any limit is hit.
     let Some(_per_ip_permit) = state.try_acquire_per_ip_inflight(client_ip) else {
-        state.pending_proofs.lock().await.remove(&proof_key);
         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
         return make_err("too many concurrent upstream proof requests from this IP".to_owned());
     };
     let Ok(_global_permit) = Arc::clone(&state.inflight_upstream).try_acquire_owned() else {
-        state.pending_proofs.lock().await.remove(&proof_key);
         state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
         return make_err("relay busy; try again shortly".to_owned());
     };
     if !state.is_ip_allowlisted(client_ip) && !state.try_charge_global_proof_budget().await {
-        state.pending_proofs.lock().await.remove(&proof_key);
         return make_err("rate limit exceeded".to_owned());
     }
 
@@ -5903,7 +5968,10 @@ async fn handle_proof_request(
     }
     let sent_at = Instant::now();
     let cookie = {
-        let mut guard = state.cookie_to_proof.lock().await;
+        let mut guard = state
+            .cookie_to_proof
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut c = state.next_unpredictable_cookie();
         while guard.contains_key(&c) {
             c = state.next_unpredictable_cookie();
@@ -5911,6 +5979,7 @@ async fn handle_proof_request(
         guard.insert(c, (proof_key, peers.len() > 1, sent_at));
         c
     };
+    inflight_guard.cookie = Some(cookie);
 
     let msg = PeerMessage::GetLedger(TMGetLedger {
         itype,
@@ -6021,7 +6090,12 @@ async fn handle_proof_request(
                 if let Ok(mut pm) = state.peer_model.lock() {
                     pm.record_timeout(primary, adaptive_first_ms);
                 }
-                if let Some(entry) = state.cookie_to_proof.lock().await.get_mut(&cookie) {
+                if let Some(entry) = state
+                    .cookie_to_proof
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&cookie)
+                {
                     entry.1 = false;
                 }
                 for (i, p) in peers.iter().enumerate() {
@@ -6042,14 +6116,15 @@ async fn handle_proof_request(
     }
     .await;
 
-    state.cookie_to_proof.lock().await.remove(&cookie);
     match outcome {
         Ok(resp) => {
+            inflight_guard.active = false;
+            drop(inflight_guard);
             state.proofs_served.fetch_add(1, Ordering::Relaxed);
             format_proof_res(id, ledger_hash_hex, key_hex, map_type_str, resp)
         }
         Err(err) => {
-            state.pending_proofs.lock().await.remove(&proof_key);
+            drop(inflight_guard);
             state.put_neg_cached_proof(proof_key, err.clone()).await;
             make_err(err)
         }
@@ -6561,8 +6636,8 @@ mod tests {
             config: cfg.clone(),
             overlay,
             broadcast_tx,
-            pending_proofs: Mutex::new(HashMap::new()),
-            cookie_to_proof: Mutex::new(HashMap::new()),
+            pending_proofs: std::sync::Mutex::new(HashMap::new()),
+            cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
             peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
             next_cookie: AtomicU64::new(1),
             cookie_secret: 0x1234_5678,

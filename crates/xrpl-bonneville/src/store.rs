@@ -1723,13 +1723,21 @@ impl FlatState {
             self.rollback_apply(&out, rolled_seg);
             if rolled_seg.is_none() && !buf.is_empty() {
                 if let Some(s) = self.log.seg(seg) {
-                    let _ = s.file().set_len(start);
+                    if let Err(trunc_err) = s.file().set_len(start) {
+                        eprintln!(
+                            "xrpl-bonneville: rollback failed to truncate segment {seg} to {start}: {trunc_err}"
+                        );
+                    }
                 }
             }
             // Cut the entry off again so a later restart cannot adopt a ledger
             // whose commit was reported as failed.
             self.journal.len = journal_mark;
-            let _ = self.journal.truncate_to_len();
+            if let Err(trunc_err) = self.journal.truncate_to_len() {
+                eprintln!(
+                    "xrpl-bonneville: rollback failed to truncate journal to {journal_mark}: {trunc_err}"
+                );
+            }
             return Err(e);
         }
         self.since_sync = if sync_now { 0 } else { self.since_sync + 1 };

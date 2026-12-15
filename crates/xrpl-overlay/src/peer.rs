@@ -789,6 +789,36 @@ async fn run_peer_session<S>(
                 disconnect_reason = writer_res.unwrap_or("writer task exited").to_owned();
                 break;
             }
+            // Keep `ticker.tick()` above `reader.read_buf` so a trickle-byte peer
+            // cannot starve ping/timeout enforcement under `biased;` selection.
+            _ = ticker.tick() => {
+                if let Some((_, sent_at)) = pending_ping {
+                    if sent_at.elapsed() >= ping_timeout {
+                        disconnect_reason = "ping timeout".to_owned();
+                        break;
+                    }
+                } else if last_ping_sent.is_none_or(|t| t.elapsed() >= ping_interval) {
+                    let seq = next_ping_cookie();
+                    let ping_msg = PeerMessage::Ping(TMPing {
+                        ping_type: PingType::PtPing,
+                        seq: Some(seq),
+                        ping_time: None,
+                        net_time: None,
+                    });
+                    let mut frame = BytesMut::new();
+                    if ping_msg.encode_frame(&mut frame).is_ok() {
+                        if write_tx.try_send(frame.freeze()).is_ok() {
+                            pings_sent.fetch_add(1, Ordering::Relaxed);
+                            let now = Instant::now();
+                            pending_ping = Some((seq, now));
+                            last_ping_sent = Some(now);
+                        } else {
+                            disconnect_reason = "write queue full or closed".to_owned();
+                            break;
+                        }
+                    }
+                }
+            }
             read_res = reader.read_buf(&mut read_buf) => {
                 match read_res {
                     Ok(0) => {
@@ -823,34 +853,6 @@ async fn run_peer_session<S>(
                     Err(e) => {
                         disconnect_reason = format!("read error: {e}");
                         break;
-                    }
-                }
-            }
-            _ = ticker.tick() => {
-                if let Some((_, sent_at)) = pending_ping {
-                    if sent_at.elapsed() >= ping_timeout {
-                        disconnect_reason = "ping timeout".to_owned();
-                        break;
-                    }
-                } else if last_ping_sent.is_none_or(|t| t.elapsed() >= ping_interval) {
-                    let seq = next_ping_cookie();
-                    let ping_msg = PeerMessage::Ping(TMPing {
-                        ping_type: PingType::PtPing,
-                        seq: Some(seq),
-                        ping_time: None,
-                        net_time: None,
-                    });
-                    let mut frame = BytesMut::new();
-                    if ping_msg.encode_frame(&mut frame).is_ok() {
-                        if write_tx.try_send(frame.freeze()).is_ok() {
-                            pings_sent.fetch_add(1, Ordering::Relaxed);
-                            let now = Instant::now();
-                            pending_ping = Some((seq, now));
-                            last_ping_sent = Some(now);
-                        } else {
-                            disconnect_reason = "write queue full or closed".to_owned();
-                            break;
-                        }
                     }
                 }
             }

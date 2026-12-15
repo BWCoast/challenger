@@ -54,17 +54,21 @@ impl NodeRuntime {
                         ));
                     });
                 } else {
-                    let result = self.resolve_target_ledger(&params, "validated").and_then(
-                        |(snap, open, _)| {
-                            if open {
-                                return Err(RpcError::lgr_not_found(
-                                    "ledger_data requires a closed ledger",
-                                ));
-                            }
-                            crate::history_rpc::ledger_data(&snap, &params)
-                        },
-                    );
-                    let _ = reply.send(result);
+                    match self.resolve_target_ledger(&params, "validated") {
+                        Ok((_, true, _)) => {
+                            let _ = reply.send(Err(RpcError::lgr_not_found(
+                                "ledger_data requires a closed ledger",
+                            )));
+                        }
+                        Ok((snap, false, _)) => {
+                            tokio::task::spawn_blocking(move || {
+                                let _ = reply.send(crate::history_rpc::ledger_data(&snap, &params));
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
                 }
             }
             NodeCommand::LedgerEntry { params, reply } => {
@@ -77,10 +81,17 @@ impl NodeRuntime {
                         ));
                     });
                 } else {
-                    let result = self
-                        .resolve_target_ledger(&params, "validated")
-                        .and_then(|(snap, _, _)| crate::history_rpc::ledger_entry(&snap, &params));
-                    let _ = reply.send(result);
+                    match self.resolve_target_ledger(&params, "validated") {
+                        Ok((snap, _, _)) => {
+                            tokio::task::spawn_blocking(move || {
+                                let _ =
+                                    reply.send(crate::history_rpc::ledger_entry(&snap, &params));
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
                 }
             }
             NodeCommand::Tx { params, reply } => {
@@ -115,10 +126,17 @@ impl NodeRuntime {
                         ));
                     });
                 } else {
-                    let result = self.resolve_target_ledger(&params, "validated").and_then(
-                        |(snap, _, _)| crate::history_rpc::account_objects(&snap, &params),
-                    );
-                    let _ = reply.send(result);
+                    match self.resolve_target_ledger(&params, "validated") {
+                        Ok((snap, _, _)) => {
+                            tokio::task::spawn_blocking(move || {
+                                let _ =
+                                    reply.send(crate::history_rpc::account_objects(&snap, &params));
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
                 }
             }
             NodeCommand::AccountLines { params, reply } => {
@@ -131,10 +149,17 @@ impl NodeRuntime {
                         ));
                     });
                 } else {
-                    let result = self
-                        .resolve_target_ledger(&params, "validated")
-                        .and_then(|(snap, _, _)| crate::history_rpc::account_lines(&snap, &params));
-                    let _ = reply.send(result);
+                    match self.resolve_target_ledger(&params, "validated") {
+                        Ok((snap, _, _)) => {
+                            tokio::task::spawn_blocking(move || {
+                                let _ =
+                                    reply.send(crate::history_rpc::account_lines(&snap, &params));
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
                 }
             }
             NodeCommand::BookOffers { params, reply } => {
@@ -147,66 +172,73 @@ impl NodeRuntime {
                         ));
                     });
                 } else {
-                    let result = self
-                        .resolve_target_ledger(&params, "validated")
-                        .and_then(|(snap, _, _)| crate::history_rpc::book_offers(&snap, &params));
-                    let _ = reply.send(result);
+                    match self.resolve_target_ledger(&params, "validated") {
+                        Ok((snap, _, _)) => {
+                            tokio::task::spawn_blocking(move || {
+                                let _ =
+                                    reply.send(crate::history_rpc::book_offers(&snap, &params));
+                            });
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
                 }
             }
             NodeCommand::Simulate { params, reply } => {
-                let result =
-                    self.resolve_target_ledger(&params, "validated")
-                        .and_then(|(snap, is_open, validated)| {
-                            let rules = self
-                                .ledger_mgr
-                                .rules_for_snapshot(&snap)
-                                .unwrap_or_else(|_| self.ledger_mgr.rules());
-                            let fees = self.ledger_mgr.fees();
-                            crate::simulate_rpc::simulate_from_ledger_snapshot(
-                                &snap,
-                                is_open,
-                                validated,
-                                rules,
-                                fees,
-                                self.cfg.network_id,
-                                &params,
-                            )
+                match self.resolve_target_ledger(&params, "validated") {
+                    Ok((snap, is_open, validated)) => {
+                        let rules = self
+                            .ledger_mgr
+                            .rules_for_snapshot(&snap)
+                            .unwrap_or_else(|_| self.ledger_mgr.rules());
+                        let fees = self.ledger_mgr.fees();
+                        let network_id = self.cfg.network_id;
+                        tokio::task::spawn_blocking(move || {
+                            let result = crate::simulate_rpc::simulate_from_ledger_snapshot(
+                                &snap, is_open, validated, rules, fees, network_id, &params,
+                            );
+                            let _ = reply.send(result);
                         });
-                let _ = reply.send(result);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
             }
             NodeCommand::RipplePathFind { params, reply } => {
-                let result =
-                    self.resolve_target_ledger(&params, "validated")
-                        .and_then(|(snap, is_open, validated)| {
-                            let rules = self
-                                .ledger_mgr
-                                .rules_for_snapshot(&snap)
-                                .unwrap_or_else(|_| self.ledger_mgr.rules());
-                            let fees = self.ledger_mgr.fees();
-                            crate::pathfind_rpc::ripple_path_find_from_ledger_snapshot(
-                                &snap,
-                                is_open,
-                                validated,
-                                rules,
-                                fees,
-                                &params,
-                            )
+                match self.resolve_target_ledger(&params, "validated") {
+                    Ok((snap, is_open, validated)) => {
+                        let rules = self
+                            .ledger_mgr
+                            .rules_for_snapshot(&snap)
+                            .unwrap_or_else(|_| self.ledger_mgr.rules());
+                        let fees = self.ledger_mgr.fees();
+                        tokio::task::spawn_blocking(move || {
+                            let result = crate::pathfind_rpc::ripple_path_find_from_ledger_snapshot(
+                                &snap, is_open, validated, rules, fees, &params,
+                            );
+                            let _ = reply.send(result);
                         });
-                let _ = reply.send(result);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
             }
             NodeCommand::NicheRpc {
                 method,
                 params,
                 reply,
             } => {
-                let result =
-                    self.resolve_target_ledger(&params, "validated")
-                        .and_then(|(snap, is_open, validated)| {
-                            let rules = self
-                                .ledger_mgr
-                                .rules_for_snapshot(&snap)
-                                .unwrap_or_else(|_| self.ledger_mgr.rules());
-                            let fees = self.ledger_mgr.fees();
+                match self.resolve_target_ledger(&params, "validated") {
+                    Ok((snap, is_open, validated)) => {
+                        let rules = self
+                            .ledger_mgr
+                            .rules_for_snapshot(&snap)
+                            .unwrap_or_else(|_| self.ledger_mgr.rules());
+                        let fees = self.ledger_mgr.fees();
+                        tokio::task::spawn_blocking(move || {
                             let view = OpenView::from_maps(
                                 snap.header.clone(),
                                 snap.state_map.clone(),
@@ -215,16 +247,21 @@ impl NodeRuntime {
                                 fees,
                                 true,
                             );
-                            crate::niche_rpc::run_niche_on_view(
+                            let result = crate::niche_rpc::run_niche_on_view(
                                 &method,
                                 &view,
                                 &snap.header,
                                 is_open,
                                 validated,
                                 &params,
-                            )
+                            );
+                            let _ = reply.send(result);
                         });
-                let _ = reply.send(result);
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                    }
+                }
             }
             NodeCommand::SubmitMultisigned { params, reply } => {
                 let res = if self.bootstrap.is_some() {

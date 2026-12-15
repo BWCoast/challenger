@@ -138,12 +138,17 @@ pub fn decode_footer(pack_bytes: &[u8]) -> Result<PackFooter, String> {
     }
     let base_seq = u32::from_le_bytes(t[12..16].try_into().unwrap());
     let count = u32::from_le_bytes(t[16..20].try_into().unwrap());
-    let dir_bytes = (count as usize) * DIR_ENTRY_BYTES;
-    if pack_bytes.len() < dir_bytes + TRAILER_BYTES {
+    let dir_bytes = (count as usize)
+        .checked_mul(DIR_ENTRY_BYTES)
+        .ok_or_else(|| "CHALPACK directory size overflow".to_string())?;
+    let total_meta = dir_bytes
+        .checked_add(TRAILER_BYTES)
+        .ok_or_else(|| "CHALPACK metadata size overflow".to_string())?;
+    if pack_bytes.len() < total_meta {
         return Err("pack truncated before directory".into());
     }
-    let dir_start = pack_bytes.len() - TRAILER_BYTES - dir_bytes;
-    let mut slots = Vec::with_capacity(count as usize);
+    let dir_start = pack_bytes.len() - total_meta;
+    let mut slots = Vec::with_capacity((count as usize).min(65_536));
     for i in 0..(count as usize) {
         let p = dir_start + i * DIR_ENTRY_BYTES;
         let offset = u64::from_le_bytes(pack_bytes[p..p + 8].try_into().unwrap());
@@ -158,6 +163,24 @@ pub fn decode_footer(pack_bytes: &[u8]) -> Result<PackFooter, String> {
     })
 }
 
+/// Hard cap on a single decompressed ledger blob (128 MiB) to prevent decompression bombs.
+const MAX_DECOMPRESSED_LEDGER_BYTES: u64 = 128 * 1024 * 1024;
+
+fn read_bounded<R: Read>(mut dec: R) -> Result<Vec<u8>, String> {
+    let mut plain = Vec::new();
+    let limit = MAX_DECOMPRESSED_LEDGER_BYTES;
+    dec.by_ref()
+        .take(limit + 1)
+        .read_to_end(&mut plain)
+        .map_err(|e| e.to_string())?;
+    if plain.len() as u64 > limit {
+        return Err(format!(
+            "decompressed CHALPACK ledger exceeds {limit}-byte safety limit"
+        ));
+    }
+    Ok(plain)
+}
+
 pub fn read_ledger_from_pack(pack_bytes: &[u8], seq: u32) -> Result<Option<Vec<u8>>, String> {
     read_ledger_from_pack_with_dict(pack_bytes, seq, None)
 }
@@ -168,31 +191,38 @@ pub fn read_ledger_from_pack_with_dict(
     dict: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>, String> {
     let footer = decode_footer(pack_bytes)?;
-    if seq < footer.base_seq || seq >= footer.base_seq + footer.count {
+    let Some(rel) = seq.checked_sub(footer.base_seq) else {
+        return Ok(None);
+    };
+    if rel >= footer.count {
         return Ok(None);
     }
-    let slot = footer.slots[(seq - footer.base_seq) as usize];
+    let slot = *footer
+        .slots
+        .get(rel as usize)
+        .ok_or_else(|| "slot index out of bounds".to_string())?;
     if slot.len == 0 {
         return Ok(None);
     }
-    let start = slot.offset as usize;
-    let end = start + slot.len as usize;
+    let start = usize::try_from(slot.offset).map_err(|_| "slot offset overflow".to_string())?;
+    let end = start
+        .checked_add(slot.len as usize)
+        .ok_or_else(|| "slot range overflow".to_string())?;
     if end > pack_bytes.len() {
         return Err("slot range out of bounds".into());
     }
-    let mut plain = Vec::new();
-    if footer.version == PACK_VERSION_GZIP {
-        let mut dec = flate2::read::GzDecoder::new(&pack_bytes[start..end]);
-        dec.read_to_end(&mut plain).map_err(|e| e.to_string())?;
+    let plain = if footer.version == PACK_VERSION_GZIP {
+        let dec = flate2::read::GzDecoder::new(&pack_bytes[start..end]);
+        read_bounded(dec)?
     } else if footer.version == PACK_VERSION_ZSTD_DICT {
         let d = dict.ok_or("CHALPACK v3 requires --dict to decompress")?;
-        let mut dec = zstd::stream::Decoder::with_dictionary(&pack_bytes[start..end], d)
+        let dec = zstd::stream::Decoder::with_dictionary(&pack_bytes[start..end], d)
             .map_err(|e| e.to_string())?;
-        dec.read_to_end(&mut plain).map_err(|e| e.to_string())?;
+        read_bounded(dec)?
     } else {
-        let mut dec = zstd::stream::Decoder::new(&pack_bytes[start..end]).map_err(|e| e.to_string())?;
-        dec.read_to_end(&mut plain).map_err(|e| e.to_string())?;
-    }
+        let dec = zstd::stream::Decoder::new(&pack_bytes[start..end]).map_err(|e| e.to_string())?;
+        read_bounded(dec)?
+    };
     Ok(Some(plain))
 }
 

@@ -2312,7 +2312,14 @@ impl LedgerManager {
             self.seq_to_hash.insert(seq, hash);
         }
         if let Some(header) = self.get_header(&hash) {
-            let _ = self.sync_amendments_and_fees_for(&header);
+            if let Err(err) = self.sync_amendments_and_fees_for(&header) {
+                tracing::warn!(
+                    %hash,
+                    seq,
+                    %err,
+                    "switch_lcl failed to sync amendments/fees for new LCL"
+                );
+            }
         }
     }
 

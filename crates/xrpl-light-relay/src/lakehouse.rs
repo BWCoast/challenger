@@ -2998,26 +2998,39 @@ fn sha512_half_prefixed(prefix: &[u8; 4], body: &[u8]) -> [u8; 32] {
 fn decode_binary_ledger(buf: &[u8]) -> Result<BinaryLedger, String> {
     let mut pos = 0usize;
     let take_u32 = |p: &mut usize| -> Result<u32, String> {
-        if *p + 4 > buf.len() {
+        let end = p
+            .checked_add(4)
+            .ok_or_else(|| "binary ledger offset overflow".to_string())?;
+        if end > buf.len() {
             return Err("truncated binary ledger u32".into());
         }
-        let v = u32::from_le_bytes(buf[*p..*p + 4].try_into().unwrap());
-        *p += 4;
+        let v = u32::from_le_bytes(buf[*p..end].try_into().unwrap());
+        *p = end;
         Ok(v)
     };
     let take_slice = |p: &mut usize, n: usize| -> Result<Vec<u8>, String> {
-        if *p + n > buf.len() {
+        let end = p
+            .checked_add(n)
+            .ok_or_else(|| "binary ledger slice offset overflow".to_string())?;
+        if end > buf.len() {
             return Err("truncated binary ledger slice".into());
         }
-        let v = buf[*p..*p + n].to_vec();
-        *p += n;
+        let v = buf[*p..end].to_vec();
+        *p = end;
         Ok(v)
     };
     let seq = take_u32(&mut pos)?;
     let hlen = take_u32(&mut pos)? as usize;
     let header = take_slice(&mut pos, hlen)?;
     let tx_count = take_u32(&mut pos)? as usize;
-    let mut txs = Vec::with_capacity(tx_count);
+    let remaining = buf.len().saturating_sub(pos);
+    // Each tx entry requires at least 8 bytes (tlen: u32 + mlen: u32).
+    if tx_count > remaining / 8 {
+        return Err(format!(
+            "binary ledger tx_count {tx_count} exceeds remaining payload ({remaining} bytes)"
+        ));
+    }
+    let mut txs = Vec::with_capacity(tx_count.min(4096));
     for _ in 0..tx_count {
         let tlen = take_u32(&mut pos)? as usize;
         let tx = take_slice(&mut pos, tlen)?;

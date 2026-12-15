@@ -1076,20 +1076,23 @@ fn probe_https_health_blocking(health_url: &str) -> Result<ProbeOutcome, String>
 }
 
 fn decode_chunked_body(input: &str) -> String {
-    let mut out = String::new();
-    let mut rest = input;
-    while let Some((size_line, after_size)) = rest.split_once("\r\n") {
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+    let mut out = Vec::new();
+    let mut rest = input.as_bytes();
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_line = &rest[..pos];
+        let after_size = &rest[pos + 2..];
+        let size_str = std::str::from_utf8(size_line).unwrap_or("");
+        let hex_part = size_str.split(';').next().unwrap_or("").trim();
         let Ok(len) = usize::from_str_radix(hex_part, 16) else {
             break;
         };
         if len == 0 || len > after_size.len() {
             break;
         }
-        out.push_str(&after_size[..len]);
-        rest = after_size[len..].strip_prefix("\r\n").unwrap_or("");
+        out.extend_from_slice(&after_size[..len]);
+        rest = after_size[len..].strip_prefix(b"\r\n").unwrap_or(b"");
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 async fn run_probe_cycle(state: &Arc<AppState>) {

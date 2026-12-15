@@ -15,6 +15,10 @@ tla:
 	$(TLC) -config specs/XRPLConsensus.cfg specs/XRPLConsensus.tla
 	$(TLC) -config specs/PreferredBranch.cfg specs/PreferredBranch.tla
 	$(TLC) -config specs/NegativeUNL.cfg specs/NegativeUNL.tla
+	$(TLC) -config specs/BonnevilleCrash.cfg specs/BonnevilleCrash.tla
+	$(TLC) -config specs/LedgerSync.cfg specs/LedgerSync.tla
+	$(TLC) -config specs/PaymentSandbox.cfg specs/PaymentSandbox.tla
+	$(TLC) -config specs/TicketPool.cfg specs/TicketPool.tla
 
 kani-fast:
 	for h in \
@@ -32,8 +36,13 @@ kani-fast:
 		kani_shamap::proof_shamap_node_id_wire_bijection \
 		kani_shamap::proof_shamap_node_id_child_invariants \
 		kani_keylet::proof_book_quality_keylet_roundtrip \
-		kani_fees::proof_load_fee_track_bounds_and_progress; do \
-		cargo kani --manifest-path Cargo.toml --harness "$$h" --output-format=terse || exit 1; \
+		kani_fees::proof_load_fee_track_bounds_and_progress \
+		kani_light::proof_light_decode_header_rejects_truncated_no_panic \
+		kani_overlay::proof_overlay_try_decode_header_arbitrary_no_panic \
+		kani_archive::proof_archive_decode_footer_arbitrary_no_panic \
+		kani_archive::proof_archive_read_ledger_corrupt_slot_no_panic \
+		kani_archive::proof_archive_bloom_index_in_bounds; do \
+		cargo kani -Z stubbing --manifest-path Cargo.toml --harness "$$h" --output-format=terse || exit 1; \
 	done
 
 kani:

@@ -13,6 +13,8 @@
 #[cfg(kani)]
 pub mod kani_amount;
 #[cfg(kani)]
+pub mod kani_archive;
+#[cfg(kani)]
 pub mod kani_codec;
 #[cfg(kani)]
 pub mod kani_consensus;
@@ -23,6 +25,16 @@ pub mod kani_invariants;
 #[cfg(kani)]
 pub mod kani_keylet;
 #[cfg(kani)]
+pub mod kani_light;
+#[cfg(kani)]
+pub mod kani_overlay;
+#[cfg(kani)]
 pub mod kani_shamap;
+
+#[cfg(kani)]
+#[allow(dead_code)]
+pub(crate) fn stub_fmt_format(_args: core::fmt::Arguments<'_>) -> String {
+    String::new()
+}
 
 pub mod conformance;

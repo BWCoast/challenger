@@ -813,7 +813,9 @@ impl NodeRuntime {
             ledger_data_burst = 0;
             bulk_burst = 0;
             // 3. Wait for the next event in strict priority order (consensus/timer >
-            //    overlay > off-loop store/fetch > validator list > RPC).
+            //    off-loop store/compaction completions > overlay > fetch > validator list > RPC).
+            //    Internal completions (`store_rx`, `compact_rx`) must stay above `overlay_rx`
+            //    so sustained remote P2P traffic cannot starve persistence or compaction.
             tokio::select! {
                 biased;
                 changed = self.shutdown_rx.changed() => {
@@ -827,9 +829,6 @@ impl NodeRuntime {
                     self.record_handler_elapsed("close_commit", started);
                 }
                 _ = tokio::time::sleep_until(next_tick) => {}
-                Some(ev) = self.overlay_rx.recv() => {
-                    self.classify_overlay_event(ev);
-                }
                 Some(done) = self.store_rx.recv() => {
                     let started = Instant::now();
                     self.handle_stored_ledger(done).await;
@@ -852,6 +851,9 @@ impl NodeRuntime {
                         Err(e) => warn!(error = %e, "Bonneville background compaction failed"),
                     }
                     self.record_handler_elapsed("compact", started);
+                }
+                Some(ev) = self.overlay_rx.recv() => {
+                    self.classify_overlay_event(ev);
                 }
                 Some(ev) = self.sync.next_fetch_event() => {
                     let started = Instant::now();
@@ -889,6 +891,9 @@ impl NodeRuntime {
             }
         }
         // Drain and join the off-loop storage writer before syncing on shutdown.
+        // Close `store_rx` first so the writer thread can never block sending completions
+        // back to us while we push remaining `pending_store_queue` items into `store_tx`.
+        self.store_rx.close();
         if let Some(tx) = self.store_tx.as_ref() {
             while let Some(item) = self.pending_store_queue.pop_front() {
                 if tx.send(item).is_err() {
@@ -897,7 +902,6 @@ impl NodeRuntime {
             }
         }
         self.store_tx = None;
-        self.store_rx.close();
         if let Some(thread) = self.store_thread.take() {
             let _ = thread.join();
         }

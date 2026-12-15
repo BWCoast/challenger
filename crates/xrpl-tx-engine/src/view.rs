@@ -1373,19 +1373,39 @@ impl OpenView {
     ///
     /// On [`StateStore::Backed`] views with buffered mutations, callers should compute the state
     /// root externally and call [`Self::close_with_account_hash`]; `close` preserves `backing.root_hash()`.
+    ///
+    /// # Panics
+    /// Panics if flushing dirty in-memory state fails, rather than silently computing a stale
+    /// `account_hash`. Use [`Self::try_close`] for fallible handling.
     pub fn close(
         &mut self,
         close_time: u32,
         close_time_resolution: u8,
         close_flags: u8,
     ) -> LedgerHeader {
-        let _ = self.flush_state();
+        self.try_close(close_time, close_time_resolution, close_flags)
+            .expect("LedgerView::close: flush_state failed; refusing to compute stale account_hash")
+    }
+
+    /// Fallible variant of [`Self::close`] that returns an error if flushing dirty state fails.
+    pub fn try_close(
+        &mut self,
+        close_time: u32,
+        close_time_resolution: u8,
+        close_flags: u8,
+    ) -> Result<LedgerHeader, TxEngineError> {
+        self.flush_state()?;
         let account_hash = match &self.state {
             StateStore::InMemory { map, .. } => map.root_hash(),
             StateStore::Backed(backing) => backing.root_hash(),
             StateStore::Lazy(_) => self.header.account_hash,
         };
-        self.close_with_account_hash(close_time, close_time_resolution, close_flags, account_hash)
+        Ok(self.close_with_account_hash(
+            close_time,
+            close_time_resolution,
+            close_flags,
+            account_hash,
+        ))
     }
 }
 
