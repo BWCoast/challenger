@@ -3462,7 +3462,11 @@ impl CloseLedgerJob {
                 (header, tx_map, None)
             } else {
                 let parent_snap = parent_snap_opt.expect("SHAMap path always loads parent_snap");
-                let header = view.close(req.close_time, req.close_time_resolution, close_flags);
+                let header = view
+                    .try_close(req.close_time, req.close_time_resolution, close_flags)
+                    .map_err(|e| {
+                        ConsensusError::ExecutionFailed(format!("ledger view close failed: {e}"))
+                    })?;
 
                 let mut state_map = view.state_map().clone();
                 let mut tx_map = view.tx_map().clone();

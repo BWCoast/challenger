@@ -172,7 +172,7 @@ pub fn run_init(args: &InitArgs) -> Result<InitSummary, ValidatorError> {
             args.standalone,
         );
         let config_path = node_dir.join("xrpld.cfg");
-        fs::write(&config_path, cfg_text)?;
+        write_owner_only(&config_path, cfg_text.as_bytes())?;
 
         nodes.push(InitNodeInfo {
             index: i,
@@ -327,7 +327,11 @@ fn init_shielded_validator_topology(args: &InitArgs) -> Result<InitSummary, Vali
         for a in AMENDMENTS_96 {
             let _ = writeln!(cfg, "{} {}", hex::encode_upper(a.id.as_bytes()), a.name);
         }
-        fs::write(&cfg_path, cfg)?;
+        if is_validator {
+            write_owner_only(&cfg_path, cfg.as_bytes())?;
+        } else {
+            fs::write(&cfg_path, cfg)?;
+        }
 
         nodes.push(InitNodeInfo {
             index: idx,
@@ -408,6 +412,28 @@ ufw status verbose
         peer_tls: TransportMode::Tls,
         nodes,
     })
+}
+
+/// Writes sensitive config files (containing `[validation_seed]`) with owner-only `0600`
+/// permissions on Unix so validator seeds are never created world-readable (`0644`).
+fn write_owner_only(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data)?;
+        f.flush()
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, data)
+    }
 }
 
 #[cfg(test)]

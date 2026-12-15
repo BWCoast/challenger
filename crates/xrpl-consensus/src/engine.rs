@@ -185,7 +185,7 @@ impl Default for ConsensusConfig {
             parms: ConsensusParms::default(),
             trusted_unl: Vec::new(),
             proposing: false,
-            require_trusted_proposals: false,
+            require_trusted_proposals: true,
             validation_cookie: 1,
             quorum_override: None,
         }

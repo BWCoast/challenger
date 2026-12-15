@@ -1,0 +1,49 @@
+rules:
+  - id: challenger-discarded-openssl-rand-bytes
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Never discard the Result of `openssl::rand::rand_bytes(...)`. An RNG failure
+      silently leaves the output buffer all-zero, weakening auth tokens or proof cookies.
+    pattern: let _ = openssl::rand::rand_bytes(...);
+
+  - id: challenger-discarded-flush-state
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Never discard the Result of `flush_state()`. Computing `account_hash` after a
+      failed state flush produces a silently corrupt ledger root hash.
+    pattern: let _ = $VIEW.flush_state();
+
+  - id: challenger-non-constant-time-secret-eq
+    languages: [rust]
+    severity: ERROR
+    message: >
+      Secret/token comparison using `==` is vulnerable to timing side channels.
+      Use `ct_eq(...)` or `subtle::ConstantTimeEq` instead.
+    pattern-either:
+      - pattern: $GOT == $SECRET
+      - pattern: $SECRET == $GOT
+    metavariable-regex:
+      metavariable: $SECRET
+      regex: "(?i).*(edge_secret|auth_token|api_secret|signing_key|cookie_secret).*"
+
+  - id: challenger-unbounded-vec-with-capacity-u32
+    languages: [rust]
+    severity: WARNING
+    message: >
+      Passing an uncapped wire/file `u32` count directly to `Vec::with_capacity(...)`
+      enables single-packet OOM aborts (`RESEXHAUST-001/002`). Bound against remaining
+      input length and clamp pre-allocation (e.g. `.min(4096)`).
+    pattern: Vec::with_capacity($COUNT as usize)
+
+  - id: challenger-world-readable-xrpld-cfg
+    languages: [rust]
+    severity: WARNING
+    message: >
+      Writing `xrpld.cfg` with `fs::write` creates a `0644` world-readable file that may
+      contain `[validation_seed]`. Use `write_owner_only` (`0o600`).
+    pattern: fs::write(&$PATH, $CFG)
+    metavariable-regex:
+      metavariable: $PATH
+      regex: "(?i).*(cfg_path|config_path).*"

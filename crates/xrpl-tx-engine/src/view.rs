@@ -1025,25 +1025,35 @@ impl OpenView {
     }
 
     /// Flushes any deferred SLE mutations from `sle_cache` into `state_map`.
+    /// Preserves any remaining dirty keys if an error occurs mid-flush (`PPV-03`).
     pub fn flush_state(&mut self) -> Result<(), TxEngineError> {
         if !matches!(self.state, StateStore::InMemory { .. }) || self.dirty_keys.is_empty() {
             return Ok(());
         }
-        let dirty = std::mem::take(&mut self.dirty_keys);
+        let mut remaining = std::mem::take(&mut self.dirty_keys);
         let StateStore::InMemory { map, .. } = &mut self.state else {
             unreachable!()
         };
-        for key in dirty {
-            match self.sle_cache.get(&key) {
-                Some(Some(sle)) => {
-                    let bytes = serialize(sle)?;
-                    map.upsert(*key.as_bytes(), bytes)?;
-                }
-                Some(None) => {
-                    let _ = map.try_delete(key.as_bytes())?;
-                }
-                None => {}
+        while let Some(key) = remaining.iter().next().copied() {
+            let step: Result<(), TxEngineError> = match self.sle_cache.get(&key) {
+                Some(Some(sle)) => serialize(sle)
+                    .map_err(TxEngineError::from)
+                    .and_then(|bytes| {
+                        map.upsert(*key.as_bytes(), bytes)
+                            .map(|_| ())
+                            .map_err(TxEngineError::from)
+                    }),
+                Some(None) => map
+                    .try_delete(key.as_bytes())
+                    .map(|_| ())
+                    .map_err(TxEngineError::from),
+                None => Ok(()),
+            };
+            if let Err(err) = step {
+                self.dirty_keys = remaining;
+                return Err(err);
             }
+            remaining.remove(&key);
         }
         Ok(())
     }
