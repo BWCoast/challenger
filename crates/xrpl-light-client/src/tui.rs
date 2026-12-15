@@ -1601,7 +1601,8 @@ async fn render_frame(
     let r = RESET;
 
     let mut f = String::with_capacity(4096);
-    f.push_str("\x1b[H\x1b[J");
+    // Home only: each line overwrites the previous frame in place (no full-screen clear = no flicker).
+    f.push_str("\x1b[H");
 
     // Header
     let mesh_hdr = if mesh_serving {
@@ -1910,6 +1911,12 @@ async fn render_frame(
         format_footer_line(&pal, view, mesh_serving, mesh_clients)
     ));
 
+    // Clear the tail of every line, then anything below the last line, and wrap the
+    // whole frame in DEC synchronized output (mode 2026) so terminals paint it atomically.
+    let f = format!(
+        "\x1b[?2026h{}\x1b[J\x1b[?2026l",
+        f.replace('\n', "\x1b[K\n")
+    );
     let mut out = io::stdout().lock();
     let _ = out.write_all(f.as_bytes());
     let _ = out.flush();
