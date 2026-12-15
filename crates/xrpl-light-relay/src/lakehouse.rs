@@ -354,11 +354,15 @@ impl LakehouseReader {
                         Ok(resp) => {
                             let status = resp.status();
                             if status.as_u16() == 404 {
-                                self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
-                                self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-                                return Ok(None);
-                            }
-                            if status.is_success() {
+                                if public_only {
+                                    self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
+                                    self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+                                    return Ok(None);
+                                }
+                                // Public CDN (archive.lukejudges.com) may serve a stale cached 404
+                                // for recently flushed shards queried before their 1,000-ledger
+                                // pack closed; fall through to authoritative R2 S3 (issue #12).
+                            } else if status.is_success() {
                                 if let Ok(bytes) = resp.bytes().await {
                                     self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
                                     self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
