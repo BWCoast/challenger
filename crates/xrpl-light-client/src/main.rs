@@ -688,6 +688,7 @@ struct ClientState {
     fee_fetch_lock: Mutex<()>,
     account_objects_sem: tokio::sync::Semaphore,
     object_proof_sem: tokio::sync::Semaphore,
+    tx_set_sem: tokio::sync::Semaphore,
     recent_submits: Mutex<HashMap<[u8; 32], Instant>>,
     mesh_metrics: Arc<mesh_relay::MeshMetrics>,
     mesh_controller: Arc<mesh_relay::MeshRelayController>,
@@ -820,6 +821,7 @@ async fn main() {
         fee_fetch_lock: Mutex::new(()),
         account_objects_sem,
         object_proof_sem,
+        tx_set_sem: tokio::sync::Semaphore::new(TX_SET_MAX_CONCURRENT),
         recent_submits: Mutex::new(HashMap::new()),
         mesh_metrics,
         mesh_controller,
@@ -2567,6 +2569,24 @@ async fn handle_ledger(state: &Arc<ClientState>, param: &Value) -> Response {
     )
 }
 
+/// Maximum concurrent `tx_set` P2P walks allowed at once.
+const TX_SET_MAX_CONCURRENT: usize = 2;
+/// How long a `tx_set` request waits for a concurrency permit before returning `tooBusy`.
+const TX_SET_SEMAPHORE_WAIT: Duration = Duration::from_secs(2);
+
+async fn acquire_tx_set_permit(
+    sem: &tokio::sync::Semaphore,
+    wait: Duration,
+) -> Result<tokio::sync::SemaphorePermit<'_>, Response> {
+    match tokio::time::timeout(wait, sem.acquire()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(rpc_err(
+            "tooBusy",
+            "too many concurrent tx_set fetches in flight; retry shortly",
+        )),
+    }
+}
+
 async fn handle_tx_set(state: &Arc<ClientState>, param: &Value) -> Response {
     let selector = match parse_ledger_selector(param) {
         Ok(s) => s,
@@ -2593,6 +2613,11 @@ async fn handle_tx_set(state: &Arc<ClientState>, param: &Value) -> Response {
             );
         }
         header
+    };
+
+    let _permit = match acquire_tx_set_permit(&state.tx_set_sem, TX_SET_SEMAPHORE_WAIT).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let mut stats = tx_set::Stats::default();
@@ -3774,6 +3799,7 @@ mod tests {
             fee_fetch_lock: Mutex::new(()),
             account_objects_sem: tokio::sync::Semaphore::new(4),
             object_proof_sem: tokio::sync::Semaphore::new(16),
+            tx_set_sem: tokio::sync::Semaphore::new(TX_SET_MAX_CONCURRENT),
             recent_submits: Mutex::new(HashMap::new()),
             mesh_metrics: Arc::new(mesh_relay::MeshMetrics::from_config(&mesh_relay::MeshConfig::default())),
             mesh_controller: Arc::new(mesh_relay::MeshRelayController::new(
@@ -4052,6 +4078,7 @@ mod tests {
             fee_fetch_lock: Mutex::new(()),
             account_objects_sem: tokio::sync::Semaphore::new(4),
             object_proof_sem: tokio::sync::Semaphore::new(16),
+            tx_set_sem: tokio::sync::Semaphore::new(TX_SET_MAX_CONCURRENT),
             recent_submits: Mutex::new(HashMap::new()),
             mesh_metrics: Arc::clone(&mesh_metrics),
             mesh_controller: Arc::new(mesh_relay::MeshRelayController::new(
@@ -4077,5 +4104,27 @@ mod tests {
 
         let ws = wallet_ws::dispatch_wallet_command(&state, "tx_set", &json!({})).await;
         assert_eq!(ws["error"], "noCurrent");
+    }
+
+    #[tokio::test]
+    async fn tx_set_semaphore_returns_too_busy_when_saturated() {
+        use axum::body::to_bytes;
+
+        let sem = tokio::sync::Semaphore::new(TX_SET_MAX_CONCURRENT);
+        let mut held = Vec::new();
+        for _ in 0..TX_SET_MAX_CONCURRENT {
+            held.push(sem.acquire().await.unwrap());
+        }
+        let resp = acquire_tx_set_permit(&sem, Duration::from_millis(20))
+            .await
+            .expect_err("saturated semaphore must return tooBusy");
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["result"]["error"], "tooBusy");
+
+        drop(held);
+        assert!(acquire_tx_set_permit(&sem, Duration::from_millis(20))
+            .await
+            .is_ok());
     }
 }

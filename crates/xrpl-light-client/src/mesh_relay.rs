@@ -308,10 +308,23 @@ fn is_proof_method(method: &str) -> bool {
             | "account_lines"
             | "ledger_entry"
             | "tx"
-            | "tx_set"
             | "fee"
             | "verify_witness"
     )
+}
+
+fn is_mesh_local_only_method(method: &str) -> bool {
+    method == "tx_set"
+}
+
+fn mesh_local_only_error(method: &str) -> Value {
+    json!({
+        "status": "error",
+        "error": "noPermission",
+        "error_message": format!(
+            "method '{method}' is local-only (available on local JSON-RPC and --wallet-ws, not public --join-mesh relays)"
+        ),
+    })
 }
 
 /// Per-IP + global concurrency limiter for mesh WebSocket clients.
@@ -998,18 +1011,22 @@ async fn mesh_http_rpc_handler(
         .unwrap_or_else(|| req_val.clone());
 
     relay.client.rpc_requests.fetch_add(1, Ordering::Relaxed);
-    let result = match tokio::time::timeout(
-        WS_CMD_TIMEOUT,
-        dispatch_wallet_command(&relay.client, method, &param),
-    )
-    .await
-    {
-        Ok(val) => val,
-        Err(_) => json!({
-            "status": "error",
-            "error": "timeout",
-            "error_message": "RPC command timed out",
-        }),
+    let result = if is_mesh_local_only_method(method) {
+        mesh_local_only_error(method)
+    } else {
+        match tokio::time::timeout(
+            WS_CMD_TIMEOUT,
+            dispatch_wallet_command(&relay.client, method, &param),
+        )
+        .await
+        {
+            Ok(val) => val,
+            Err(_) => json!({
+                "status": "error",
+                "error": "timeout",
+                "error_message": "RPC command timed out",
+            }),
+        }
     };
 
     let is_ok = result.get("status").and_then(Value::as_str) != Some("error")
@@ -1152,6 +1169,7 @@ async fn handle_mesh_ws_connection(
                             "unsubscribe" => {
                                 handle_ws_unsubscribe(&req, &mut ledger_rx)
                             }
+                            cmd if is_mesh_local_only_method(cmd) => mesh_local_only_error(cmd),
                             _ => {
                                 match tokio::time::timeout(
                                     WS_CMD_TIMEOUT,
@@ -1400,6 +1418,7 @@ mod tests {
             fee_fetch_lock: Mutex::new(()),
             account_objects_sem: Semaphore::new(4),
             object_proof_sem: Semaphore::new(16),
+            tx_set_sem: Semaphore::new(crate::TX_SET_MAX_CONCURRENT),
             recent_submits: Mutex::new(HashMap::new()),
             mesh_metrics: Arc::clone(&mesh_metrics),
             mesh_controller: Arc::clone(&controller),
@@ -1432,6 +1451,31 @@ mod tests {
         assert!(
             resp_str.contains("\"status\":\"ok\""),
             "unexpected health body: {resp_str}"
+        );
+
+        // 2b. POST / with tx_set is rejected on public mesh relays
+        let mut rpc_stream = tokio::net::TcpStream::connect(bound_addr)
+            .await
+            .expect("connect to live relay for rpc");
+        let rpc_body = r#"{"method":"tx_set","params":[{}]}"#;
+        let rpc_req = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            rpc_body.len(),
+            rpc_body
+        );
+        rpc_stream
+            .write_all(rpc_req.as_bytes())
+            .await
+            .expect("write tx_set request");
+        let mut rpc_resp = Vec::new();
+        rpc_stream
+            .read_to_end(&mut rpc_resp)
+            .await
+            .expect("read tx_set response");
+        let rpc_str = String::from_utf8_lossy(&rpc_resp);
+        assert!(
+            rpc_str.contains("\"error\":\"noPermission\""),
+            "expected tx_set to be rejected on public mesh relay, got: {rpc_str}"
         );
 
         // 3. Live stop via toggle()
