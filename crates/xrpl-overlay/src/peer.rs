@@ -678,6 +678,7 @@ async fn run_peer_session<S>(
                 break;
             }
             tokio::select! {
+                biased;
                 _ = writer_shutdown_rx.changed() => {
                     if *writer_shutdown_rx.borrow() {
                         break;

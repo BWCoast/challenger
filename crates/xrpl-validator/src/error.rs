@@ -211,6 +211,16 @@ impl RpcError {
         }
     }
 
+    /// `rpcINTERNAL` (`73`).
+    #[must_use]
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            error: "internal",
+            code: Some(73),
+            message: message.into(),
+        }
+    }
+
     /// Formats this error into `{"result": {"status": "error", ...}}`.
     #[must_use]
     pub fn into_envelope(self) -> Value {

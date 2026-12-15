@@ -64,7 +64,7 @@ impl LineCache {
         self.lines.entry(account).or_insert_with(|| {
             let mut out = Vec::new();
             let owner_dir = Keylet::owner_dir(&account);
-            let _ = dir_for_each(view, &owner_dir, |_key, sle| {
+            if let Err(e) = dir_for_each(view, &owner_dir, |_key, sle| {
                 if out.len() >= MAX_LINES_PER_ACCOUNT {
                     return Ok(false);
                 }
@@ -97,7 +97,13 @@ impl LineCache {
                     }
                 }
                 Ok(true)
-            });
+            }) {
+                tracing::warn!(
+                    account = %account.to_base58(),
+                    error = %e,
+                    "pathfind LineCache owner directory scan failed"
+                );
+            }
             out
         })
     }

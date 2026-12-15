@@ -217,7 +217,16 @@ pub async fn run_build_checkpoints(
                         .as_secs(),
                 }))
                 .unwrap_or_default();
-                let _ = store.put("state_v3/manifest.json", manifest, "application/json").await;
+                if let Err(e) = store
+                    .put("state_v3/manifest.json", manifest, "application/json")
+                    .await
+                {
+                    tracing::warn!(
+                        seq,
+                        error = %e,
+                        "failed to publish state_v3/manifest.json"
+                    );
+                }
             }
         }
 

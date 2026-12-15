@@ -116,10 +116,52 @@ pub struct RuntimeTelemetry {
     pub overlay_bulk_dropped_total: u64,
 }
 
-/// Reads `(rss_bytes, vsz_bytes)` from `/proc/self/statm` on Linux or `ps` on macOS
-/// (cached for 2s on macOS; `(0, 0)` on other platforms).
+/// Returns cached `(rss_bytes, vsz_bytes)` refreshed asynchronously on a dedicated
+/// background OS thread (Linux `/proc/self/statm`, macOS `ps`; `(0, 0)` on other
+/// platforms) so async callers on the consensus event loop never block.
 #[must_use]
 pub fn read_process_memory_bytes() -> (u64, u64) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::OnceLock;
+        use std::time::Duration;
+
+        struct MemCache {
+            rss: AtomicU64,
+            vsz: AtomicU64,
+        }
+
+        static CACHE: OnceLock<&'static MemCache> = OnceLock::new();
+        let cache = *CACHE.get_or_init(|| {
+            let c: &'static MemCache = Box::leak(Box::new(MemCache {
+                rss: AtomicU64::new(0),
+                vsz: AtomicU64::new(0),
+            }));
+            let _ = std::thread::Builder::new()
+                .name("mem-sampler".to_owned())
+                .spawn(move || loop {
+                    let (rss, vsz) = sample_process_memory_bytes_blocking();
+                    c.rss.store(rss, Ordering::Relaxed);
+                    c.vsz.store(vsz, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_secs(2));
+                });
+            c
+        });
+
+        (
+            cache.rss.load(Ordering::Relaxed),
+            cache.vsz.load(Ordering::Relaxed),
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        (0, 0)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sample_process_memory_bytes_blocking() -> (u64, u64) {
     #[cfg(target_os = "linux")]
     {
         let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
@@ -143,41 +185,16 @@ pub fn read_process_memory_bytes() -> (u64, u64) {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
-        use std::sync::{Mutex, OnceLock};
-        use std::time::{Duration, Instant};
-
-        static CACHE: OnceLock<Mutex<(Instant, (u64, u64))>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| {
-            Mutex::new((
-                Instant::now()
-                    .checked_sub(Duration::from_secs(10))
-                    .unwrap_or_else(Instant::now),
-                (0, 0),
-            ))
-        });
-
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if now.duration_since(guard.0) < Duration::from_secs(2) && guard.1 != (0, 0) {
-            return guard.1;
-        }
 
         let pid = std::process::id().to_string();
-        let sampled = Command::new("ps")
+        Command::new("ps")
             .args(["-o", "rss=,vsz=", "-p", &pid])
             .output()
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| parse_ps_rss_vsz_kib(&s))
-            .unwrap_or((0, 0));
-
-        *guard = (now, sampled);
-        sampled
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        (0, 0)
+            .unwrap_or((0, 0))
     }
 }
 

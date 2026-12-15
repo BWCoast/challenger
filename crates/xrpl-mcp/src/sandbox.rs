@@ -846,7 +846,11 @@ impl SandboxManager {
                     AccountId(raw)
                 }
             };
-            let drops = xrp_amount.saturating_mul(1_000_000);
+            let drops = xrp_amount
+                .checked_mul(1_000_000)
+                .ok_or_else(|| format!("XRP amount {xrp_amount} overflows drops"))?;
+            let drops_i64 = i64::try_from(drops)
+                .map_err(|_| format!("XRP amount {xrp_amount} exceeds maximum drops"))?;
             let key = Keylet::account(&acct_id);
             let sle = if let Some(mut existing) = view
                 .read(&key)
@@ -856,7 +860,10 @@ impl SandboxManager {
                     .get_amount(&sf::BALANCE)
                     .and_then(amount_xrp_drops)
                     .unwrap_or(0);
-                let new_bal = cur.saturating_add(drops as i64).max(0) as u64;
+                let cur_u64 = u64::try_from(cur.max(0)).unwrap_or(0);
+                let new_bal = cur_u64
+                    .checked_add(drops)
+                    .ok_or_else(|| format!("account balance overflow funding {xrp_amount} XRP"))?;
                 let amt = xrpl_codec::STAmount::xrp(new_bal)
                     .map_err(|e| format!("invalid XRP amount: {e}"))?;
                 let _ = existing.insert(sf::BALANCE, xrpl_codec::STValue::Amount(amt));
@@ -876,7 +883,7 @@ impl SandboxManager {
                 "balance_drops": sle
                     .get_amount(&sf::BALANCE)
                     .and_then(amount_xrp_drops)
-                    .unwrap_or(drops as i64),
+                    .unwrap_or(drops_i64),
             }));
         }
 

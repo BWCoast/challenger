@@ -21,3 +21,7 @@ xrpl-light-core = { path = "../xrpl-light-core" }
 xrpl-overlay = { path = "../xrpl-overlay" }
 challenger-archive = { path = "../challenger-archive" }
 bytes = "1.6"
+
+[dev-dependencies]
+proptest = "1.5"
+xrpl-bonneville = { path = "../xrpl-bonneville" }

@@ -2,6 +2,7 @@
 name = "challenger-archive"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -24,3 +25,6 @@ tracing-subscriber.workspace = true
 xrpl-codec.workspace = true
 xrpl-crypto.workspace = true
 zstd = "0.13"
+
+[lints.rust]
+unsafe_code = "forbid"

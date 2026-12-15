@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy & Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build tools (for vendored OpenSSL)
+        run: sudo apt-get update && sudo apt-get install -y perl make pkg-config
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Verify Pitwall offline golden corpus
+        run: cargo test -p xrpl-pitwall --offline
+
+      - name: Check excluded light-wasm crate
+        run: cargo check --manifest-path crates/xrpl-light-wasm/Cargo.toml --target wasm32-unknown-unknown
+
+      - name: Check excluded light-ffi crate
+        run: cargo check --manifest-path crates/xrpl-light-ffi/Cargo.toml

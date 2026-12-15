@@ -1,8 +1,35 @@
 //! XRPL Base58Check encoding and decoding.
 
+use core::ops::{Deref, DerefMut};
+
 use sha2::{Digest, Sha256};
 
 use crate::error::CryptoError;
+use crate::keys::zeroize_bytes;
+
+/// Heap byte buffer zeroized on drop (including early error returns) so intermediate
+/// Base58Check buffers never retain secret key or seed material after free.
+struct ZeroizeVec(Vec<u8>);
+
+impl Deref for ZeroizeVec {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizeVec {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizeVec {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
 
 /// Canonical XRPL Base58 alphabet (`'r'` represents digit `0`).
 pub const XRPL_ALPHABET: &[u8; 58] = b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
@@ -78,7 +105,7 @@ pub(crate) fn encode_base58_fixed<const N: usize>(
 }
 
 fn encode_base58_unchecked_bounds(token_type: TokenType, payload: &[u8]) -> String {
-    let mut raw = Vec::with_capacity(1 + payload.len() + 4);
+    let mut raw = ZeroizeVec(Vec::with_capacity(1 + payload.len() + 4));
     raw.push(token_type.as_u8());
     raw.extend_from_slice(payload);
     let checksum = double_sha256_checksum(&raw);
@@ -88,7 +115,7 @@ fn encode_base58_unchecked_bounds(token_type: TokenType, payload: &[u8]) -> Stri
 
     // ceil(len * log(256) / log(58)) <= len * 138 / 100 + 1
     let capacity = (raw.len() - leading_zeros) * 138 / 100 + 1;
-    let mut digits = vec![0u8; capacity];
+    let mut digits = ZeroizeVec(vec![0u8; capacity]);
     let mut active_len = 0usize;
 
     for &byte in &raw[leading_zeros..] {
@@ -133,7 +160,7 @@ pub fn decode_base58_token(
 
     // floor(len * log(58) / log(256)) + 1 <= len * 733 / 1000 + 1
     let capacity = bytes.len() * 733 / 1000 + 1;
-    let mut decoded_tail = vec![0u8; capacity];
+    let mut decoded_tail = ZeroizeVec(vec![0u8; capacity]);
     let mut active_len = 0usize;
 
     for &ch in &bytes[leading_zeros..] {
@@ -164,7 +191,7 @@ pub fn decode_base58_token(
         return Err(CryptoError::InputTooSmall);
     }
 
-    let mut raw = Vec::with_capacity(total_len);
+    let mut raw = ZeroizeVec(Vec::with_capacity(total_len));
     raw.resize(leading_zeros, 0u8);
     raw.extend_from_slice(tail);
 

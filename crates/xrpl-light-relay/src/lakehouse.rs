@@ -1339,12 +1339,23 @@ impl LakehouseReader {
         if block_count == 0 {
             return Ok(Some(Vec::new()));
         }
-        let idx_bytes = block_count * 44;
+        // Cap block_count to prevent unbounded allocation / Range requests on corrupted trailers.
+        const MAX_CHALSTATE_BLOCKS: usize = 4_000_000;
+        if block_count > MAX_CHALSTATE_BLOCKS {
+            return Err(format!("CHALSTATE block_count {block_count} exceeds maximum"));
+        }
+        let idx_bytes = block_count
+            .checked_mul(44)
+            .ok_or_else(|| "CHALSTATE index byte length overflow".to_owned())?;
         let owned_idx: Vec<u8>;
         let raw_idx: &[u8] = if t_off >= idx_bytes {
             &tail[t_off - idx_bytes..t_off]
         } else {
-            let range = format!("bytes={}-{}", index_offset, index_offset + idx_bytes as u64 - 1);
+            let range_end = index_offset
+                .checked_add(idx_bytes as u64)
+                .and_then(|v| v.checked_sub(1))
+                .ok_or_else(|| "CHALSTATE index_offset overflow".to_owned())?;
+            let range = format!("bytes={index_offset}-{range_end}");
             let Some(fetched) = self.r2_get(&key, Some(&range)).await? else {
                 return Ok(None);
             };

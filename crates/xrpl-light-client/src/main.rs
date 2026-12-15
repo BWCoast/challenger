@@ -1387,7 +1387,8 @@ async fn fetch_raw_ledger_data(
         let timeout = if is_last { PROOF_TIMEOUT } else { PROOF_FIRST_TRY };
 
         let mut rnd_bytes = [0u8; 4];
-        let _ = openssl::rand::rand_bytes(&mut rnd_bytes);
+        openssl::rand::rand_bytes(&mut rnd_bytes)
+            .map_err(|e| format!("CSPRNG failed generating ledger-data cookie: {e}"))?;
         let cookie = ((u32::from_ne_bytes(rnd_bytes)
             ^ (state.next_cookie.fetch_add(1, Ordering::Relaxed) as u32))
             & 0x7fff_ffff)
@@ -1758,7 +1759,8 @@ async fn request_proof_from_single_peer(
         let mut cookie;
         loop {
             let mut rnd_bytes = [0u8; 4];
-            let _ = openssl::rand::rand_bytes(&mut rnd_bytes);
+            openssl::rand::rand_bytes(&mut rnd_bytes)
+                .map_err(|e| format!("CSPRNG failed generating proof cookie: {e}"))?;
             cookie = ((u32::from_ne_bytes(rnd_bytes)
                 ^ (state.next_cookie.fetch_add(1, Ordering::Relaxed) as u32))
                 & 0x7fff_ffff)

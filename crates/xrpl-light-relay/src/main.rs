@@ -4345,13 +4345,23 @@ fn parse_account_tx_params(ws_req: &serde_json::Value) -> ParsedAccountTxParams 
     let api_version = ws_req
         .get("api_version")
         .and_then(|v| v.as_u64())
-        .unwrap_or(1) as u32;
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(1);
     let marker = ws_req.get("marker").and_then(|m| {
-        let l = m.get("ledger").and_then(|v| v.as_u64())? as u32;
-        let s = m
-            .get("seq")
+        let l = m
+            .get("ledger")
             .and_then(|v| v.as_u64())
-            .unwrap_or(if forward { 0 } else { u32::MAX as u64 }) as u32;
+            .and_then(|n| u32::try_from(n).ok())?;
+        let s = match m.get("seq") {
+            Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok())?,
+            None => {
+                if forward {
+                    0
+                } else {
+                    u32::MAX
+                }
+            }
+        };
         Some((l, s))
     });
     ParsedAccountTxParams {
@@ -4736,7 +4746,7 @@ async fn proxy_rippled_rpc(
             if let Some(seq) = ws_req
                 .get("ledger_index")
                 .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .map(|n| n as u32)
+                .and_then(|n| u32::try_from(n).ok())
             {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
@@ -4802,7 +4812,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     if let Ok(Some(res)) = lh.handle_account_info_rpc(acct, seq, tip_seq).await {
@@ -4824,7 +4834,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
@@ -4845,7 +4855,7 @@ async fn proxy_rippled_rpc(
             if let Some(seq) = ws_req
                 .get("ledger_index")
                 .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .map(|n| n as u32)
+                .and_then(|n| u32::try_from(n).ok())
             {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     if let Ok(Some(res)) = lh.handle_ledger_entry_rpc_req(ws_req, seq, tip_seq).await {
@@ -4867,7 +4877,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
@@ -4894,7 +4904,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
@@ -4918,7 +4928,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     if let Ok(Some(res)) = lh.handle_amm_info_rpc(a1, a2, seq, tip_seq).await {
@@ -4938,7 +4948,7 @@ async fn proxy_rippled_rpc(
             if let Some(seq) = ws_req
                 .get("ledger_index")
                 .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .map(|n| n as u32)
+                .and_then(|n| u32::try_from(n).ok())
             {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(64) as usize;
@@ -4966,7 +4976,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let dest = ws_req.get("destination_account").and_then(|v| v.as_str());
@@ -4993,7 +5003,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     if let Ok(Some(res)) = lh.handle_account_currencies_rpc(acct, seq, tip_seq).await {
@@ -5015,7 +5025,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
@@ -5038,7 +5048,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let mut hws: Vec<String> = Vec::new();
@@ -5074,7 +5084,7 @@ async fn proxy_rippled_rpc(
                 ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32),
+                    .and_then(|n| u32::try_from(n).ok()),
             ) {
                 if seq >= 32_570 && seq < tip_seq.saturating_sub(1000) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
@@ -5189,12 +5199,12 @@ async fn proxy_rippled_rpc(
                 }
                 // Race live hub vs sovereign Lakehouse `tx_global` in parallel so historical
                 // `tx` lookups never wait ~90ms for the hub to return `txnNotFound` first.
-                let min_l = ws_req.get("min_ledger").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let min_l = ws_req.get("min_ledger").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
                 let max_l = ws_req
                     .get("max_ledger")
                     .or_else(|| ws_req.get("ledger_index"))
                     .and_then(|v| v.as_u64())
-                    .map(|n| n as u32);
+                    .and_then(|n| u32::try_from(n).ok());
                 let hub_fut = async {
                     for url in &state.config.rpc_fallbacks {
                         if let Ok(resp) = state.rpc_http.post(url).json(&http_body).send().await {
@@ -5263,7 +5273,7 @@ async fn proxy_rippled_rpc(
             if let Some(seq) = ws_req
                 .get("ledger_index")
                 .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                .map(|n| n as u32)
+                .and_then(|n| u32::try_from(n).ok())
             {
                 if tip_seq > 2000 && seq < tip_seq - 2000 {
                     if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
@@ -5343,7 +5353,7 @@ async fn proxy_rippled_rpc(
                                 let hub_min = result
                                     .get("ledger_index_min")
                                     .and_then(|v| v.as_u64())
-                                    .map(|v| v as u32);
+                                    .and_then(|v| u32::try_from(v).ok());
                                 if hub_txs.is_some()
                                     && hub_len < p.limit
                                     && hub_marker_none
@@ -5494,7 +5504,7 @@ async fn proxy_rippled_rpc(
                 if let Some(seq) = ws_req
                     .get("ledger_index")
                     .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                    .map(|n| n as u32)
+                    .and_then(|n| u32::try_from(n).ok())
                 {
                     if let Ok(Some(res)) = lh.handle_ledger_rpc(seq, ws_req).await {
                         return (
@@ -5515,12 +5525,12 @@ async fn proxy_rippled_rpc(
                     .or_else(|| ws_req.get("tx_hash"))
                     .and_then(|v| v.as_str())
                 {
-                    let min_l = ws_req.get("min_ledger").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    let min_l = ws_req.get("min_ledger").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
                     let max_l = ws_req
                         .get("max_ledger")
                         .or_else(|| ws_req.get("ledger_index"))
                         .and_then(|v| v.as_u64())
-                        .map(|n| n as u32);
+                        .and_then(|n| u32::try_from(n).ok());
                     let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
                     if let Some(res) = lh.handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary).await {
                         return (
@@ -5582,7 +5592,7 @@ async fn proxy_rippled_rpc(
                     ws_req
                         .get("ledger_index")
                         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                        .map(|n| n as u32),
+                        .and_then(|n| u32::try_from(n).ok()),
                 ) {
                     if let Ok(Some(res)) = lh.handle_account_info_rpc(acct, seq, tip_seq).await {
                         return (
@@ -5603,7 +5613,7 @@ async fn proxy_rippled_rpc(
                     ws_req
                         .get("ledger_index")
                         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                        .map(|n| n as u32),
+                        .and_then(|n| u32::try_from(n).ok()),
                 ) {
                     let limit = ws_req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
                     if let Ok(Some(res)) = lh.handle_account_lines_rpc(acct, seq, limit, tip_seq).await {

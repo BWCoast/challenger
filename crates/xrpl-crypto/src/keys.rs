@@ -40,7 +40,7 @@ const ED25519_ORDER: [u8; 32] = [
     0x14, 0xDE, 0xF9, 0xDE, 0xA2, 0xF7, 0x9C, 0xD6, 0x58, 0x12, 0x63, 0x1A, 0x5C, 0xF5, 0xD3, 0xED,
 ];
 
-fn zeroize_bytes(bytes: &mut [u8]) {
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
         // SAFETY: `b` is a valid, aligned, exclusively borrowed mutable reference to `u8`.
         unsafe { core::ptr::write_volatile(b, 0) };

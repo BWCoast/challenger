@@ -224,14 +224,30 @@ impl DeciderPlugin {
                 }
             }
             if changed {
-                if let Some(path) = &self.persist_path {
+                if let Some(path) = self.persist_path.clone() {
                     let body = self
                         .preferred_peers
                         .iter()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
                         .join("\n");
-                    let _ = std::fs::write(path, body);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || {
+                            if let Err(e) = std::fs::write(&path, body) {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    error = %e,
+                                    "failed to persist decider preferred peers"
+                                );
+                            }
+                        });
+                    } else if let Err(e) = std::fs::write(&path, body) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %e,
+                            "failed to persist decider preferred peers"
+                        );
+                    }
                 }
             }
 

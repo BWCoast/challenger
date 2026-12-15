@@ -21,6 +21,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

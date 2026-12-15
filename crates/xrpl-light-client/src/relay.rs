@@ -222,7 +222,8 @@ pub fn encode_client_frame_with_mask(opcode: u8, payload: &[u8], mask: [u8; 4]) 
 /// Encode a single FIN=1, MASK=1 client-to-server RFC 6455 frame with a cryptographic random mask.
 pub fn encode_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut mask = [0u8; 4];
-    let _ = openssl::rand::rand_bytes(&mut mask);
+    openssl::rand::rand_bytes(&mut mask)
+        .expect("CSPRNG failure generating WebSocket masking key");
     encode_client_frame_with_mask(opcode, payload, mask)
 }
 

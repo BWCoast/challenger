@@ -11,10 +11,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+serde_json = "1"
 xrpl-codec = { path = "../../xrpl-codec" }
 xrpl-overlay = { path = "../../xrpl-overlay" }
 xrpl-shamap = { path = "../../xrpl-shamap" }
 xrpl-light-core = { path = "../../xrpl-light-core" }
+xrpl-bonneville = { path = "../../xrpl-bonneville" }
 challenger-archive = { path = "../../challenger-archive" }
 
 [[bin]]
@@ -35,4 +37,19 @@ doc = false
 [[bin]]
 name = "fuzz_archive"
 path = "fuzz_targets/fuzz_archive.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_bonneville"
+path = "fuzz_targets/fuzz_bonneville.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_light"
+path = "fuzz_targets/fuzz_light.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rpc"
+path = "fuzz_targets/fuzz_rpc.rs"
 doc = false

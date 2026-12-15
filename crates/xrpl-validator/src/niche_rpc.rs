@@ -496,7 +496,7 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
     }
 
     let mut channels = Vec::new();
-    let _ = dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
+    dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
         if channels.len() >= limit {
             return Ok(false);
         }
@@ -538,7 +538,8 @@ fn account_channels(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
             }
         }
         Ok(true)
-    });
+    })
+    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     Ok(json!({
         "account": account.to_base58(),
@@ -569,7 +570,7 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
     let mut scanned = 0usize;
     let mut passed_marker = marker_key.is_none();
     let mut next_marker: Option<Hash256> = None;
-    let _ = dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
+    dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
         if !passed_marker {
             if Some(key) == marker_key.as_ref() {
                 passed_marker = true;
@@ -613,7 +614,8 @@ fn account_currencies(view: &OpenView, params: &Value) -> Result<Value, RpcError
             }
         }
         Ok(true)
-    });
+    })
+    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     let mut out = serde_json::Map::new();
     out.insert(
@@ -642,7 +644,7 @@ fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     }
 
     let mut offers = Vec::new();
-    let _ = dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
+    dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
         if offers.len() >= limit {
             return Ok(false);
         }
@@ -662,7 +664,8 @@ fn account_offers(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
             offers.push(Value::Object(o));
         }
         Ok(true)
-    });
+    })
+    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     Ok(json!({
         "account": account.to_base58(),
@@ -773,7 +776,7 @@ fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
     let mut assets: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut scanned = 0usize;
 
-    let _ = dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
+    dir_for_each(view, &Keylet::owner_dir(&account), |_key, sle| {
         scanned += 1;
         if scanned > MAX_AGGREGATE_SCAN_ENTRIES {
             return Ok(false);
@@ -818,7 +821,8 @@ fn gateway_balances(view: &OpenView, params: &Value) -> Result<Value, RpcError> 
             }
         }
         Ok(true)
-    });
+    })
+    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     let mut res = serde_json::Map::new();
     res.insert("account".to_owned(), Value::String(account.to_base58()));
@@ -916,7 +920,7 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     let mut scanned = 0usize;
     let mut passed_marker = marker_key.is_none();
     let mut next_marker: Option<Hash256> = None;
-    let _ = dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
+    dir_for_each(view, &Keylet::owner_dir(&account), |key, sle| {
         if !passed_marker {
             if Some(key) == marker_key.as_ref() {
                 passed_marker = true;
@@ -961,7 +965,8 @@ fn noripple_check(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
             }
         }
         Ok(true)
-    });
+    })
+    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     let mut out = serde_json::Map::new();
     out.insert("problems".to_owned(), json!(problems));
@@ -986,7 +991,7 @@ fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Result<Value, Rp
     };
 
     let mut offers = Vec::new();
-    let _ = dir_for_each(view, &dir_keylet, |key, sle| {
+    dir_for_each(view, &dir_keylet, |key, sle| {
         if offers.len() >= limit {
             return Ok(false);
         }
@@ -1007,7 +1012,8 @@ fn nft_offers(view: &OpenView, params: &Value, is_buy: bool) -> Result<Value, Rp
         }
         offers.push(Value::Object(o));
         Ok(true)
-    });
+    })
+    .map_err(|e| RpcError::internal(format!("directory scan failed: {e}")))?;
 
     Ok(json!({
         "nft_id": nft_id.to_string(),
