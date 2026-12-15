@@ -32,6 +32,8 @@ pub mod kani_light;
 pub mod kani_overlay;
 #[cfg(kani)]
 pub mod kani_shamap;
+#[cfg(kani)]
+pub mod kani_tx_engine;
 
 #[cfg(kani)]
 #[allow(dead_code)]
@@ -45,6 +47,10 @@ mod proptests;
 #[cfg(all(test, not(miri)))]
 mod proptests_consensus;
 #[cfg(all(test, not(miri)))]
+mod proptests_consensus_engine;
+#[cfg(all(test, not(miri)))]
 mod proptests_light;
 #[cfg(all(test, not(miri)))]
 mod proptests_tx_engine;
+#[cfg(all(test, not(miri)))]
+mod proptests_tx_engine_ext;

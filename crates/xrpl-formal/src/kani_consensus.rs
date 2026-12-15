@@ -7,6 +7,7 @@
 
 use xrpl_consensus::dispute::DisputedTx;
 use xrpl_consensus::parms::{participants_needed, AvalancheState, ConsensusParms};
+use xrpl_consensus::proposal::{Proposal, SEQ_FINAL, SEQ_JOIN, SEQ_LEAVE};
 use xrpl_consensus::timing::{eff_close_time, get_next_ledger_time_resolution, round_close_time};
 use xrpl_consensus::validation::SeqEnforcer;
 use xrpl_crypto::Hash256;
@@ -158,4 +159,134 @@ fn proof_disputed_tx_vote_accounting() {
     assert_eq!(dtx.yays() + dtx.nays(), 1);
     assert_eq!(dtx.yays(), usize::from(v2));
     assert_eq!(dtx.nays(), usize::from(!v2));
+}
+
+/// Proves `SeqEnforcer::try_advance_monotonic` strictly rejects every `seq <= largest`
+/// forever regardless of arbitrary wall-clock jumps (backward or forward to `u32::MAX`),
+/// eliminating any expiry-based double-sign bypass.
+#[kani::proof]
+fn proof_seq_enforcer_try_advance_monotonic_never_expires() {
+    let mut enf = SeqEnforcer::default();
+    let seed_seq: u32 = kani::any();
+    let t0: u32 = kani::any();
+    kani::assume(seed_seq >= 1 && seed_seq < u32::MAX);
+
+    enf.seed(seed_seq, t0);
+    assert_eq!(enf.largest(), seed_seq);
+
+    // Arbitrary wall-clock jump (backward, zero, or forward to u32::MAX):
+    // any seq <= seed_seq MUST be rejected and watermark MUST NOT change.
+    let t1: u32 = kani::any();
+    let seq1: u32 = kani::any();
+    kani::assume(seq1 <= seed_seq);
+    assert!(!enf.can_advance_monotonic(seq1));
+    assert!(!enf.try_advance_monotonic(t1, seq1));
+    assert_eq!(enf.largest(), seed_seq);
+
+    // Strictly higher sequence MUST succeed at any arbitrary wall-clock timestamp.
+    let t2: u32 = kani::any();
+    let seq2: u32 = kani::any();
+    kani::assume(seq2 > seed_seq);
+    assert!(enf.can_advance_monotonic(seq2));
+    assert!(enf.try_advance_monotonic(t2, seq2));
+    assert_eq!(enf.largest(), seq2);
+
+    // Any subsequent seq <= seq2 MUST also be rejected regardless of arbitrary clock jump.
+    let t3: u32 = kani::any();
+    let seq3: u32 = kani::any();
+    kani::assume(seq3 <= seq2);
+    assert!(!enf.can_advance_monotonic(seq3));
+    assert!(!enf.try_advance_monotonic(t3, seq3));
+    assert_eq!(enf.largest(), seq2);
+}
+
+/// Proves `round_close_time` is aligned to resolution `r in {10, 20, 30, 60, 120}`,
+/// preserves `0` as the disagreement sentinel, and is idempotent:
+/// `round_close_time(round_close_time(t, r), r) == round_close_time(t, r)`.
+#[kani::proof]
+fn proof_round_close_time_aligned_and_idempotent() {
+    let t: u32 = kani::any();
+    let res_idx: usize = kani::any();
+    kani::assume(res_idx < 5);
+    let resolutions = [10u8, 20, 30, 60, 120];
+    let r = resolutions[res_idx];
+    // Stay below u32::MAX saturation band so rounding does not clamp to u32::MAX.
+    kani::assume(t <= u32::MAX - 120);
+
+    let rounded = round_close_time(t, r);
+    if t == 0 {
+        assert_eq!(rounded, 0);
+    } else {
+        assert_eq!(rounded % u32::from(r), 0);
+        assert!(rounded.abs_diff(t) <= u32::from(r) / 2);
+    }
+
+    // Idempotence: rounding an already-rounded timestamp is a fixed point.
+    let rounded_twice = round_close_time(rounded, r);
+    assert_eq!(rounded_twice, rounded);
+}
+
+/// Proves `Proposal` sequence monotonicity and bow-out (`SEQ_LEAVE` / `is_bow_out`)
+/// absorption:
+/// 1. `new_initial` starts at `SEQ_JOIN` (`is_initial() && !is_bow_out()`).
+/// 2. `change_position` monotonically advances `propose_seq` without wrapping around.
+/// 3. Once `bow_out` (or `propose_seq == SEQ_LEAVE`) is reached, `is_bow_out()` is
+///    absorbing across arbitrary further `change_position` and `bow_out` calls.
+#[kani::proof]
+fn proof_proposal_seq_bow_out_absorbing() {
+    let node_id = [0x11u8; 20];
+    let prev_ledger = Hash256([0x22; 32]);
+    let pos0 = Hash256([0x33; 32]);
+    let pos1 = Hash256([0x44; 32]);
+    let pos2 = Hash256([0x55; 32]);
+
+    let ct0: u32 = kani::any();
+    let t0: u32 = kani::any();
+    let mut p_init = Proposal::new_initial(node_id, prev_ledger, pos0, ct0, t0);
+    assert!(p_init.is_initial());
+    assert!(!p_init.is_bow_out());
+    assert_eq!(p_init.propose_seq, SEQ_JOIN);
+
+    let ct1: u32 = kani::any();
+    let t1: u32 = kani::any();
+    p_init.change_position(pos1, ct1, t1);
+    assert!(!p_init.is_initial());
+    assert_eq!(p_init.propose_seq, SEQ_JOIN + 1);
+
+    // Arbitrary symbolic starting sequence: change_position is monotone and never wraps.
+    let start_seq: u32 = kani::any();
+    let mut p = Proposal {
+        node_id,
+        prev_ledger,
+        position: pos0,
+        propose_seq: start_seq,
+        close_time: ct0,
+        time_seen: t0,
+    };
+    p.change_position(pos1, ct1, t1);
+    assert!(p.propose_seq >= start_seq);
+    if start_seq == SEQ_LEAVE {
+        assert!(p.is_bow_out());
+        assert_eq!(p.propose_seq, SEQ_LEAVE);
+    } else {
+        assert_eq!(p.propose_seq, start_seq + 1);
+    }
+
+    // Bow-out sets SEQ_LEAVE == SEQ_FINAL and is absorbing across subsequent updates.
+    let t2: u32 = kani::any();
+    p.bow_out(t2);
+    assert!(p.is_bow_out());
+    assert!(!p.is_initial());
+    assert_eq!(p.propose_seq, SEQ_LEAVE);
+    assert_eq!(p.propose_seq, SEQ_FINAL);
+    assert_eq!(p.time_seen, t2);
+
+    let ct2: u32 = kani::any();
+    let t3: u32 = kani::any();
+    p.change_position(pos2, ct2, t3);
+    assert!(p.is_bow_out());
+    assert_eq!(p.propose_seq, SEQ_LEAVE);
+    assert_eq!(p.position, pos2);
+    assert_eq!(p.close_time, ct2);
+    assert_eq!(p.time_seen, t3);
 }

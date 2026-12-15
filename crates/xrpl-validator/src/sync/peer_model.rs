@@ -429,4 +429,149 @@ mod tests {
         model.record_reply(flaky, 40, 16, 0, false, false);
         assert!(!model.is_backed_off(flaky, 106_000));
     }
+
+    #[test]
+    fn score_and_weights_stay_finite_and_bounded_under_adversarial_inputs() {
+        let mut model = PeerDecisionModel::new();
+        let peer = PeerId(40);
+        let extreme_latencies = [0u64, 1, 50, 2_000, 100_000, u64::MAX];
+        let extreme_counts = [0usize, 1, 64, usize::MAX];
+
+        for (step, &lat) in extreme_latencies.iter().enumerate() {
+            for &applied in &extreme_counts {
+                for &unused in &extreme_counts {
+                    let bad = (step % 3) == 0;
+                    let backfill = (step % 2) == 1;
+                    model.record_reply(peer, lat, applied, unused, bad, backfill);
+                    model.record_error(peer, backfill);
+                    model.record_hedge_loss(peer, lat);
+                    model.record_timeout(peer, lat, backfill, (step as u64).saturating_mul(1_000));
+
+                    for w in model.weights {
+                        assert!(w.is_finite(), "weight became non-finite: {w}");
+                        assert!(
+                            (-3.0..=3.0).contains(&w),
+                            "weight escaped [-3.0, 3.0]: {w}"
+                        );
+                    }
+
+                    for stalled in [false, true] {
+                        for seq_lag in [0.0, 0.5, 1.0] {
+                            let ctx = PeerContext {
+                                overlay_rtt_ms: lat,
+                                seq_lag,
+                                is_backfill: backfill,
+                                stalled,
+                            };
+                            let s = model.score(peer, ctx);
+                            assert!(s.is_finite(), "score became non-finite: {s}");
+                            // pred in [-1.0, 2.0], explore in (0, UCB_ALPHA],
+                            // bad_pen in [-2.0, 0], stall_pen in [-1.5, 0], toxic_pen in [-2.0, 0].
+                            assert!(
+                                (-6.5..=(2.0 + UCB_ALPHA + 1e-9)).contains(&s),
+                                "score out of theoretical bounds: {s}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cooldown_backoff_is_monotonic_capped_and_overflow_safe() {
+        let mut model = PeerDecisionModel::new();
+        let peer = PeerId(41);
+        let mut now_ms = 10_000u64;
+        let mut prev_duration = 0u64;
+
+        for attempt in 1..=10u32 {
+            model.record_timeout(peer, 3_000, false, now_ms);
+            let until = model.peers.get(&peer).expect("peer stats").backoff_until_ms;
+            let duration = until.saturating_sub(now_ms);
+            assert!(
+                duration >= prev_duration,
+                "backoff decreased on attempt {attempt}: {duration} < {prev_duration}"
+            );
+            assert!(
+                duration <= STALLED_BACKOFF_MAX_MS,
+                "backoff exceeded cap on attempt {attempt}: {duration} > {STALLED_BACKOFF_MAX_MS}"
+            );
+            assert!(
+                duration >= STALLED_BACKOFF_BASE_MS,
+                "backoff below base on attempt {attempt}: {duration}"
+            );
+            assert!(model.is_backed_off(peer, now_ms));
+            assert!(model.is_backed_off(peer, until - 1));
+            assert!(!model.is_backed_off(peer, until));
+            prev_duration = duration;
+            now_ms = until;
+        }
+        assert_eq!(prev_duration, STALLED_BACKOFF_MAX_MS);
+
+        // Overflow safety when `now_ms` is near `u64::MAX`.
+        model.record_timeout(peer, 3_000, false, u64::MAX - 5);
+        let until_sat = model.peers.get(&peer).expect("peer stats").backoff_until_ms;
+        assert_eq!(until_sat, u64::MAX);
+        assert!(model.is_backed_off(peer, u64::MAX - 1));
+        assert!(!model.is_backed_off(peer, u64::MAX));
+    }
+
+    #[test]
+    fn penalty_monotonicity_adaptive_timeout_bounds_and_remove_peer_reset() {
+        let mut model = PeerDecisionModel::new();
+        let peer = PeerId(42);
+        let base_ctx = PeerContext {
+            overlay_rtt_ms: 50,
+            seq_lag: 0.0,
+            is_backfill: false,
+            stalled: false,
+        };
+        let stalled_ctx = PeerContext {
+            stalled: true,
+            ..base_ctx
+        };
+
+        // Stalled penalty is strictly -1.50.
+        let s_normal = model.score(peer, base_ctx);
+        let s_stalled = model.score(peer, stalled_ctx);
+        assert!(
+            ((s_normal - s_stalled) - 1.50).abs() < 1e-9,
+            "expected exact -1.50 stall penalty, got {}",
+            s_normal - s_stalled
+        );
+
+        // Corrupt replies monotonically degrade score and trigger toxicity at 2 bad replies.
+        for _ in 0..4 {
+            model.record_reply(peer, 30, 16, 0, false, false);
+        }
+        let s0 = model.score(peer, base_ctx);
+        model.record_reply(peer, 30, 0, 16, true, false);
+        let s1 = model.score(peer, base_ctx);
+        model.record_reply(peer, 30, 0, 16, true, false);
+        let s2 = model.score(peer, base_ctx);
+        assert!(s0 > s1 && s1 > s2, "expected s0={s0} > s1={s1} > s2={s2}");
+        assert!(model.peers.get(&peer).expect("peer").is_toxic());
+
+        // Adaptive timeouts always respect [MIN.min(default), default] even for tiny/zero defaults.
+        for default_ms in [0u64, 50, 250, 900, 5_000, 60_000] {
+            let t = model.slot_timeout_ms(peer, default_ms);
+            assert!(
+                (MIN_ADAPTIVE_TIMEOUT_MS.min(default_ms)..=default_ms).contains(&t),
+                "slot_timeout_ms({default_ms}) = {t} out of bounds"
+            );
+            let h = model.hedge_delay_ms(peer, default_ms);
+            assert!(
+                (MIN_HEDGE_DELAY_MS.min(default_ms)..=default_ms).contains(&h),
+                "hedge_delay_ms({default_ms}) = {h} out of bounds"
+            );
+        }
+
+        // Removing peer clears backoff and toxicity completely.
+        model.record_timeout(peer, 2_000, false, 1_000);
+        assert!(model.is_backed_off(peer, 1_500));
+        model.remove_peer(peer);
+        assert!(!model.is_backed_off(peer, 1_500));
+        assert!(!model.peers.contains_key(&peer));
+    }
 }

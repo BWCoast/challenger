@@ -25,12 +25,14 @@ Run with `make tla`:
 | `specs/PaymentSandbox.tla` | 18 | 18 | `TypeOK`, deferred-credit isolation and atomic rollback/apply semantics | **PROVEN** (0 errors) |
 | `specs/TicketPool.tla` | 1,177 | 343 | `TypeOK`, non-double-spend and monotonic ticket allocation/consumption invariants | **PROVEN** (0 errors) |
 | `specs/OnlineDelete.tla` | 3,378 | 688 | `TypeOK`, `OnlineDeleteNeverPrunesTip`, `OnlineDeleteNeverPrunesPinnedSnapshot`, `RetentionWindowPreserved` | **PROVEN** (0 errors) |
+| `specs/ConsensusLifecycle.tla` | 2,466,448 | 302,540 | `TypeOK`, `NoDoubleSignAcrossRounds`, `AcceptedRequiresQuorumOrSolo`, `SwitchLCLResetsToOpen` | **PROVEN** (0 errors) |
+| `specs/ValidatorLifecycle.tla` | 19,241 | 3,752 | `TypeOK`, `SyncBeforeValidate`, `NoEquivocationAcrossCrashRestart`, `QuorumOverrideAlwaysPositive` | **PROVEN** (0 errors) |
 
 ---
 
 ## 2. Kani Symbolic Proofs on Live Rust Crates (`src/kani_*.rs`)
 
-Run with `make kani-fast` (26/26 verified, 0 failures):
+Run with `make kani-fast` (36/36 verified, 0 failures):
 
 | Module | Harness | Property Formally Proven (All Symbolic Inputs) | Status |
 |---|---|---|---|
@@ -45,6 +47,9 @@ Run with `make kani-fast` (26/26 verified, 0 failures):
 | `src/kani_consensus.rs` | `proof_eff_close_time_strictly_monotonic` | `eff_close_time` preserves `0` sentinel and strictly satisfies `eff > parent_close_time` for all `close_time > 0` | **VERIFIED** |
 | `src/kani_consensus.rs` | `proof_time_resolution_stays_in_bounds` | `get_next_ledger_time_resolution` always remains in `[10, 120]` | **VERIFIED** |
 | `src/kani_consensus.rs` | `proof_seq_enforcer_no_equivocation` | `SeqEnforcer` rejects every `seq <= largest` within expiry window and advances strictly | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_seq_enforcer_try_advance_monotonic_never_expires` | `SeqEnforcer::try_advance_monotonic` strictly rejects every `seq <= largest` forever across arbitrary wall-clock jumps | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_round_close_time_aligned_and_idempotent` | `round_close_time` is aligned to `r in {10, 20, 30, 60, 120}`, preserves `0` sentinel, and is idempotent | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_proposal_seq_bow_out_absorbing` | `Proposal` advances monotonically from `SEQ_JOIN` without wrap-around and `bow_out` (`SEQ_LEAVE`) is absorbing | **VERIFIED** |
 | `src/kani_dispute.rs` | `proof_disputed_tx_vote_tally_no_double_count` | `DisputedTx` vote tallying never double-counts peers, preserves totals on flips, and cleanly decrements on `un_vote` | **VERIFIED** |
 | `src/kani_dispute.rs` | `proof_disputed_tx_unanimous_never_flips` | Unanimous `DisputedTx` votes (`our_vote && nays == 0` or `!our_vote && yays == 0`) never flip or advance avalanche state | **VERIFIED** |
 | `src/kani_dispute.rs` | `proof_disputed_tx_avalanche_flip_requires_threshold` | Proposing `DisputedTx::update_vote` flips iff `weight > required_pct` and `avalanche_state` never regresses | **VERIFIED** |
@@ -52,6 +57,13 @@ Run with `make kani-fast` (26/26 verified, 0 failures):
 | `src/kani_shamap.rs` | `proof_shamap_node_id_child_invariants` | `child(b)` increments depth by 1 for `depth < 64, b < 16` and preserves parent prefix | **VERIFIED** |
 | `src/kani_keylet.rs` | `proof_book_quality_keylet_roundtrip` | `Keylet::get_quality(Keylet::quality(base, rate)) == rate` and preserves top 24 base bytes | **VERIFIED** |
 | `src/kani_fees.rs` | `proof_load_fee_track_bounds_and_progress` | `LoadFeeTrack` clamps local/remote/cluster fees in `[LFT_NORMAL_FEE, LFT_FEE_MAX]` with strict progress | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_fee_settings_reserve_monotonic_and_overflow_free` | `FeeSettings::account_reserve` monotonicity, lower bounds, and exact mainnet/default reserve schedules | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_fee_settings_reserve_unbounded_no_panic` | `FeeSettings::account_reserve` overflow- and panic-freedom across unconstrained `u64` fees & all `u32` owner counts | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_xrp_liquid_bounds` | `xrp_liquid(balance, reserve)` bounds, zero-condition, and subtraction identity across all `u64` | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_ter_classification_partition` | All 205 `TER::ALL` variants partition into 6 mutually exclusive categories; `is_applied == (tes || tec)`; round-trip `from_i32` | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_ter_from_i32_soundness` | `TER::from_i32(code)` preserves exact round-trip, 6-way partition, `is_applied`, and `as_meta_u8` for all `i32` | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_amm_asset_cmp_total_order` | `amm_math::asset_cmp` is a strict total order (reflexive, antisymmetric, transitive) across `Xrp`/`Iou`/`Mpt` | **VERIFIED** |
+| `src/kani_tx_engine.rs` | `proof_tx_engine_amm_mantissa_scale_and_number_invariants` | `MantissaScale` bounds (`mantissa_log in {15, 18}`) and `Number` sign/negation/abs/ordering invariants | **VERIFIED** |
 | `src/kani_light.rs` | `proof_light_decode_header_rejects_truncated_no_panic` | `xrpl_light_core::decode_header_bytes` rejects truncated/corrupt headers without panicking | **VERIFIED** |
 | `src/kani_light.rs` | `proof_light_quorum_80_threshold_bft_safety` | `LightVerifier` 80% quorum `(n*4).div_ceil(5)` satisfies `2*q > n + f` for all `n in 1..=512`, `5*f < n`, and fail-closed `n == 0 => q == 0` | **VERIFIED** |
 | `src/kani_light.rs` | `proof_light_is_unl_expired_monotonic` | `LightVerifier::is_unl_expired` is fail-closed on revocation / `now == 0` and monotonic in `now` | **VERIFIED** |
@@ -80,7 +92,7 @@ Run with `make miri` and `make test` (6/6 passed under Miri):
 
 ## 4. Property-Based Testing (`src/proptests.rs`)
 
-Run with `make test` (14/14 proptest suites + 10 `xrpl-validator` invariant tests passed):
+Run with `make test` (28/28 proptest suites in `xrpl-formal` + full `xrpl-validator` invariant tests passed):
 
 | Property | Cases | What It Verifies | Status |
 |---|---|---|---|
@@ -94,12 +106,32 @@ Run with `make test` (14/14 proptest suites + 10 `xrpl-validator` invariant test
 | `prop_live_payment_xrp_conservation_and_atomic_rollback` | 256 (stress: 1,000) | Live `xrpl-tx-engine` XRP `Payment`: exact drop conservation on `tesSUCCESS`, bounded fee on `tec*`, zero state diff on `tef*`/`tem*`/`ter*` | **PASSED** |
 | `prop_live_ticket_create_and_owner_count_invariant` | 256 (stress: 1,000) | Live `TicketCreate`: exact XRP conservation, `OwnerCount`/`TicketCount` accounting, and atomic rollback on failure | **PASSED** |
 | `prop_live_offer_create_and_cancel_invariants` | 256 (stress: 1,000) | Live `OfferCreate` + `OfferCancel`: exact XRP conservation, `OwnerCount` restoration, and zero leaked offer/directory SLEs | **PASSED** |
+| `prop_live_escrow_create_finish_cancel_invariants` | 256 | Live `EscrowCreate`/`Finish`/`Cancel`: `FinishAfter`/`CancelAfter` time-locks, exact XRP conservation, `OwnerCount` restoration, zero leaks | **PASSED** |
+| `prop_live_check_create_cash_cancel_invariants` | 256 | Live `CheckCreate`/`Cash`/`Cancel`: `SendMax` cap, no double-cash, exact XRP conservation, `OwnerCount` restoration, zero leaks | **PASSED** |
+| `prop_live_trust_set_and_iou_payment_invariants` | 256 | Live `TrustSet` + IOU `Payment`: trustline limit enforcement, IOU net conservation (`holder + issuer == 0`), exact XRP fee conservation | **PASSED** |
+| `prop_live_account_auth_set_regular_key_and_signer_list` | 256 | Live `AccountSet`/`SetRegularKey`/`SignerListSet`: `asfDisableMaster` alt-key gate, `SignerQuorum` validation, `OwnerCount` accuracy | **PASSED** |
+| `prop_live_paychan_create_fund_claim_invariants` | 256 | Live `PaymentChannelCreate`/`Fund`/`Claim`/`tfClose` (real Ed25519 claims): exact XRP conservation, balance bounds, `OwnerCount` restoration | **PASSED** |
+| `prop_live_nftoken_mint_and_burn_invariants` | 256 | Live `NFTokenMint`/`Burn`: exact XRP fee conservation, `MintedNFTokens`/`BurnedNFTokens` accounting, full `NFTokenPage` cleanup | **PASSED** |
+| `prop_live_mptoken_issuance_create_and_destroy_invariants` | 256 | Live `MPTokenIssuanceCreate`/`Destroy`: exact XRP fee conservation, `OwnerCount` increment/restoration, zero leaked issuance SLEs | **PASSED** |
+| `prop_live_amm_create_deposit_withdraw_invariants` | 256 | Live `AMMCreate`/`Vote`/`Deposit`/`Withdraw`: `TradingFee <= 1000` bps enforced, exact XRP conservation, LP & pseudo-account cleanup | **PASSED** |
+| `prop_live_did_deposit_preauth_oracle_lifecycle_invariants` | 256 | Live `DIDSet`/`Delete`, `DepositPreauth`, `OracleSet`/`Delete`: exact XRP fee conservation, `OwnerCount` restoration, zero leaks | **PASSED** |
+| `prop_live_account_delete_invariants` | 256 | Live `AccountDelete`: `Sequence + 255 <= ledger_seq`, `OwnerCount == 0`, exact XRP conservation, `AccountRoot` removed iff `tesSUCCESS` | **PASSED** |
+| `prop_directory_insert_remove_roundtrip_and_rules_invariants` | 256 | Multi-page `directory` insert/remove round-trip (up to 96 keys, 3 pages, empty page cleanup) & `Rules` amendment algebra | **PASSED** |
+| `prop_seq_enforcer_monotonic_never_regresses_across_clock_jumps` | 256 | Live `SeqEnforcer::try_advance_monotonic` & `try_advance` across randomized sequences and arbitrary clock jumps | **PASSED** |
+| `prop_consensus_parms_all_cutoffs_monotonic_and_bounded` | 256 | `ConsensusParms::default()` & `rippled_modern()` cutoff monotonicity, `Stuck` absorption, `min_consensus_pct >= 80` | **PASSED** |
+| `prop_consensus_engine_multi_validator_bft_agreement` | 24 | Live 5-validator BFT `ConsensusEngine` (4 honest + 1 Byzantine): all honest reach `Accepted` on identical `TxSet`/ledger hash, zero double-sign | **PASSED** |
 | `prop_ledger_trie_preferred_branch_maximality_and_tiebreak` | 256 | Live `xrpl_consensus::LedgerTrie` fork trees: `get_preferred` matches uncompressed reference walk with deterministic hash tie-breaking | **PASSED** |
 | `prop_disputed_tx_randomized_votes_match_reference_map` | 256 | Live `xrpl_consensus::DisputedTx`: `yays()`/`nays()` match reference `BTreeMap` across 80-op sequences and `avalanche_state` never regresses | **PASSED** |
 | `prop_light_verifier_never_reaches_quorum_below_threshold` | 256 | Live signed-UNL `LightVerifier` (Ed25519+Secp256k1): `< quorum_required()` distinct sigs (plus replays) never reach quorum; rogue/tampered sigs rejected | **PASSED** |
 | `prop_light_verifier_rejects_expired_unl_and_bad_headers` | 256 | Live `LightVerifier` rejects expired/not-yet-effective UNLs and truncated/tampered 150-byte ledger headers | **PASSED** |
 | `xrpl-validator::tx_queue::tests` (5 tests) | — | Fee-level/escalation monotonicity & overflow freedom (`u64::MAX`/`u128::MAX`), queue capacity/eviction order, duplicate hash & TTL | **PASSED** |
 | `xrpl-validator::validator_list::tests` (5 tests) | — | Manifest sequence monotonicity, permanent `u32::MAX` revocation, fail-closed wrong-publisher/expired/rollback UNL checks | **PASSED** |
+| `xrpl-validator::sync::{coordinator,peer_model}::tests` (29 tests) | — | Bounded in-flight window, disjoint batches, fail-closed corrupt root/shard rejection, finite peer scores, monotonic capped cooldown | **PASSED** |
+| `xrpl-validator::config::tests` (9 tests) | — | Adversarial INI panic-freedom, loopback RPC & TLS defaults, `quorum_override >= 1` clamp | **PASSED** |
+| `xrpl-validator::tx_store::tests` (7 tests) | — | Batch insert/lookup round-trip, `online_delete` segment pruning bounds, corrupt tail truncation & bad-header rejection | **PASSED** |
+| `xrpl-validator::ledger_store::tests` (25 tests) | — | `genesis_account_id` determinism, `online_delete` & in-memory eviction never prune validated tip / retained window | **PASSED** |
+| `xrpl-validator::simulate_rpc::tests` (6 tests) | — | `simulate` zero state mutation (root hash & SLE bytes bit-identical), malformed/oversized/negative-fee rejection | **PASSED** |
+| `xrpl-validator::init::tests` (3 tests) | — | Valid node/validator key generation, loopback defaults, `0600` secret file permissions | **PASSED** |
 
 ---
 

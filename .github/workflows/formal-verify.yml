@@ -38,7 +38,7 @@ jobs:
         run: cargo test --manifest-path Cargo.toml
 
   tla-model-check:
-    name: TLA+ / TLC Model Checking (8 specs)
+    name: TLA+ / TLC Model Checking (10 specs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +51,7 @@ jobs:
           mkdir -p "$HOME/.local/share/tla"
           curl -fsSL -o "$HOME/.local/share/tla/tla2tools.jar" \
             https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
-      - name: Run all 8 TLA+ specs
+      - name: Run all 10 TLA+ specs
         working-directory: crates/xrpl-formal
         run: make tla
 
@@ -69,7 +69,7 @@ jobs:
         run: make miri
 
   kani-symbolic-proofs:
-    name: Kani Symbolic Proofs (26 harnesses)
+    name: Kani Symbolic Proofs (36 harnesses)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

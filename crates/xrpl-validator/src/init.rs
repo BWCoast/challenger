@@ -556,4 +556,103 @@ mod tests {
 
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn init_invariants_valid_keys_loopback_defaults_and_owner_only_secret_permissions() {
+        // 1) Default single-node init: valid non-empty keys, loopback-safe binds, 0600 permissions.
+        let dir_single = temp_dir("init_inv_single");
+        let cmd = CliCommand::parse_from(["init", "--dir", dir_single.to_str().unwrap()]).unwrap();
+        let CliCommand::Init(args) = cmd else {
+            panic!("expected Init");
+        };
+        let summary = run_init(&args).unwrap();
+        assert_eq!(summary.nodes.len(), 1);
+        let node = &summary.nodes[0];
+
+        let pk_b58 = node.public_key.to_base58();
+        assert!(!pk_b58.is_empty());
+        assert!(
+            pk_b58.starts_with('n'),
+            "validator node public key must use XRPL node-key base58 prefix: {pk_b58}"
+        );
+        assert!(
+            node.rpc_addr.ip().is_loopback(),
+            "default RPC bind address must be loopback-safe: {}",
+            node.rpc_addr
+        );
+        assert!(
+            node.peer_addr.ip().is_loopback(),
+            "default peer bind address must be loopback-safe: {}",
+            node.peer_addr
+        );
+
+        let raw = fs::read_to_string(&node.config_path).unwrap();
+        let cfg = ValidatorConfig::from_ini_str(&raw, &node.dir).unwrap();
+        let parsed_keys = cfg
+            .validator_keys
+            .expect("generated config must contain valid non-empty validator keypair");
+        assert_eq!(parsed_keys.public_key, node.public_key);
+        assert!(cfg.rpc_addr.unwrap().ip().is_loopback());
+        assert!(cfg.rpc_admin.iter().all(|ip| ip == "127.0.0.1" || ip == "::1"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&node.config_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "config containing [validation_seed] must have 0600 permissions, got {mode:04o}"
+            );
+        }
+
+        // Unspecified RPC bind address (0.0.0.0) must be rejected.
+        let mut bad_args = args;
+        bad_args.rpc_ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        bad_args.force = true;
+        assert!(run_init(&bad_args).is_err());
+
+        let _ = fs::remove_dir_all(dir_single);
+
+        // 2) Shielded-validator topology: validator-private config must have 0600 permissions
+        //    and all generated node keys must be distinct and valid.
+        let dir_shielded = temp_dir("init_inv_shielded");
+        let cmd_s = CliCommand::parse_from([
+            "init",
+            "--dir",
+            dir_shielded.to_str().unwrap(),
+            "--topology",
+            "shielded-validator",
+        ])
+        .unwrap();
+        let CliCommand::Init(args_s) = cmd_s else {
+            panic!("expected Init");
+        };
+        let summary_s = run_init(&args_s).unwrap();
+        assert_eq!(summary_s.nodes.len(), 3);
+        let keys: std::collections::HashSet<_> =
+            summary_s.nodes.iter().map(|n| n.public_key).collect();
+        assert_eq!(keys.len(), 3);
+        for n in &summary_s.nodes {
+            assert!(n.rpc_addr.ip().is_loopback());
+            assert!(n.public_key.to_base58().starts_with('n'));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let val_node = &summary_s.nodes[2];
+            assert!(val_node.dir.ends_with("validator-private"));
+            let mode = fs::metadata(&val_node.config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "shielded validator-private config must have 0600 permissions, got {mode:04o}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir_shielded);
+    }
 }

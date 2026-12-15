@@ -352,4 +352,200 @@ mod tests {
         assert_eq!(res["applied"], false);
         assert_eq!(res["engine_result"], "tecUNFUNDED_PAYMENT");
     }
+
+    #[test]
+    fn simulate_never_mutates_underlying_ledger_snapshot() {
+        let alice = AccountId::from_bytes([0x31; 20]);
+        let bob = AccountId::from_bytes([0x42; 20]);
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        for (acct, bal) in [(alice, 100_000_000u64), (bob, 50_000_000u64)] {
+            let sle = create_account_root(acct, bal, 11).unwrap();
+            state_map
+                .put(*Keylet::account(&acct).key.as_bytes(), serialize(&sle).unwrap())
+                .unwrap();
+        }
+        let tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        let header = LedgerHeader {
+            ledger_seq: 200,
+            ..LedgerHeader::default()
+        };
+        let snap = LedgerSnapshot {
+            header,
+            state_map,
+            tx_map,
+        };
+
+        let state_root_before = snap.state_map.root_hash();
+        let tx_root_before = snap.tx_map.root_hash();
+        let alice_bytes_before = snap
+            .state_map
+            .try_get(Keylet::account(&alice).key.as_bytes())
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let bob_bytes_before = snap
+            .state_map
+            .try_get(Keylet::account(&bob).key.as_bytes())
+            .unwrap()
+            .unwrap()
+            .to_vec();
+
+        // Run valid JSON simulation, valid binary simulation, and failing tec simulation.
+        for params in [
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "5000000"
+                }
+            }),
+            json!({
+                "binary": true,
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "2500000"
+                }
+            }),
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "999999999999"
+                }
+            }),
+        ] {
+            let res = simulate_from_ledger_snapshot(
+                &snap,
+                false,
+                true,
+                Rules::default(),
+                FeeSettings::default(),
+                None,
+                &params,
+            )
+            .unwrap();
+            assert_eq!(res["applied"], false);
+        }
+
+        // Underlying LedgerSnapshot must be completely unchanged bit-for-bit.
+        assert_eq!(snap.state_map.root_hash(), state_root_before);
+        assert_eq!(snap.tx_map.root_hash(), tx_root_before);
+        assert_eq!(
+            snap.state_map
+                .try_get(Keylet::account(&alice).key.as_bytes())
+                .unwrap()
+                .unwrap(),
+            alice_bytes_before.as_slice()
+        );
+        assert_eq!(
+            snap.state_map
+                .try_get(Keylet::account(&bob).key.as_bytes())
+                .unwrap()
+                .unwrap(),
+            bob_bytes_before.as_slice()
+        );
+    }
+
+    #[test]
+    fn simulate_rejects_malformed_oversized_and_negative_fee_inputs_cleanly() {
+        let (mut view, header, alice, bob) = test_view_with_accounts();
+
+        let oversized_hex = "FF".repeat(131_072); // 128 KiB invalid binary blob
+        let malformed_err_cases = vec![
+            // Missing both tx_json and tx_blob
+            json!({}),
+            // Both tx_json and tx_blob specified
+            json!({
+                "tx_json": {"TransactionType": "Payment"},
+                "tx_blob": "120000"
+            }),
+            // Wrong JSON types
+            json!({ "tx_json": "not-an-object" }),
+            json!({ "tx_json": [1, 2, 3] }),
+            json!({ "tx_blob": 12345 }),
+            // Empty, odd-length, non-hex, truncated, and oversized tx_blob
+            json!({ "tx_blob": "" }),
+            json!({ "tx_blob": "ABC" }),
+            json!({ "tx_blob": "ZZZZ" }),
+            json!({ "tx_blob": "1200" }),
+            json!({ "tx_blob": oversized_hex }),
+            // Malformed tx_json fields
+            json!({
+                "tx_json": {
+                    "TransactionType": "NonExistentTxType",
+                    "Account": alice.to_base58()
+                }
+            }),
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": "not-a-valid-account",
+                    "Destination": bob.to_base58(),
+                    "Amount": "1000"
+                }
+            }),
+            // Negative and non-numeric Fee values in tx_json
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "1000",
+                    "Fee": "-10"
+                }
+            }),
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "1000",
+                    "Fee": "-999999999999999"
+                }
+            }),
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "1000",
+                    "Fee": "not-a-number"
+                }
+            }),
+            // Multisigned transaction must be rejected per XLS-69
+            json!({
+                "tx_json": {
+                    "TransactionType": "Payment",
+                    "Account": alice.to_base58(),
+                    "Destination": bob.to_base58(),
+                    "Amount": "1000",
+                    "Signers": [{
+                        "Signer": {
+                            "Account": bob.to_base58(),
+                            "SigningPubKey": "03AABB",
+                            "TxnSignature": "30440220CCDD"
+                        }
+                    }]
+                }
+            }),
+        ];
+
+        for (idx, params) in malformed_err_cases.into_iter().enumerate() {
+            let result = simulate_on_view(&mut view, &header, false, true, None, &params);
+            match result {
+                Err(_) => {}
+                Ok(val) => {
+                    assert_ne!(
+                        val["engine_result"], "tesSUCCESS",
+                        "malformed case {idx} must never succeed with tesSUCCESS: {val}"
+                    );
+                    assert_eq!(val["applied"], false);
+                }
+            }
+        }
+    }
 }

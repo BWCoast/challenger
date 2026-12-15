@@ -6,6 +6,7 @@ use proptest::prelude::*;
 use xrpl_consensus::dispute::DisputedTx;
 use xrpl_consensus::parms::{AvalancheState, ConsensusParms};
 use xrpl_consensus::trie::{LedgerHistory, LedgerTrie};
+use xrpl_consensus::validation::SeqEnforcer;
 use xrpl_crypto::Hash256;
 
 #[derive(Debug, Clone)]
@@ -359,6 +360,112 @@ proptest! {
             prop_assert_eq!(dtx.yays(), expected_yays);
             prop_assert_eq!(dtx.nays(), expected_nays);
             prop_assert_eq!(dtx.yays() + dtx.nays(), ref_votes.len());
+        }
+    }
+
+    /// Stateful property test for `SeqEnforcer::try_advance_monotonic` and `SeqEnforcer::try_advance`
+    /// across randomized sequences and arbitrary wall-clock jumps (backward, small forward, and
+    /// large jumps exceeding `expires_s` up to `u32::MAX`).
+    ///
+    /// Verifies:
+    /// 1. `try_advance_monotonic` NEVER regresses `largest()`, NEVER resets on expiry/clock jumps,
+    ///    and accepts `seq` iff `seq > largest` (strictly increasing accepted sequence set).
+    /// 2. `try_advance` matches the exact expiry-window reference model: strictly rejects every
+    ///    `seq <= largest` while `now_s <= when_s.saturating_add(expires_s)`, and resets only when
+    ///    `initialized && now_s > when_s.saturating_add(expires_s)`.
+    /// 3. `can_advance_monotonic` and `can_advance` are exact side-effect-free predictors of
+    ///    `try_advance_monotonic` and `try_advance`.
+    #[test]
+    fn prop_seq_enforcer_monotonic_never_regresses_across_clock_jumps(
+        expires_s in prop_oneof![Just(1u32), Just(60u32), Just(300u32), 1u32..=3600u32],
+        ops in prop::collection::vec(
+            (
+                0u8..=4u8,
+                prop_oneof![
+                    Just(0u32),
+                    Just(u32::MAX),
+                    0u32..=10_000u32,
+                    any::<u32>(),
+                ],
+                prop_oneof![
+                    Just(0u32),
+                    Just(1u32),
+                    1u32..=64u32,
+                    any::<u32>(),
+                ],
+            ),
+            1..=100,
+        ),
+    ) {
+        let mut mono = SeqEnforcer::default();
+        let mut expiring = SeqEnforcer::default();
+
+        // Reference state for `mono`
+        let mut ref_mono_largest: u32 = 0;
+        let mut accepted_mono: Vec<u32> = Vec::new();
+
+        // Reference state for `expiring`
+        let mut ref_exp_largest: u32 = 0;
+        let mut ref_exp_when: u32 = 0;
+        let mut ref_exp_init = false;
+
+        for (op_kind, now_s, seq) in ops {
+            let prev_mono_largest = mono.largest();
+
+            if op_kind == 0 {
+                // Seed both enforcers.
+                mono.seed(seq, now_s);
+                if seq > ref_mono_largest {
+                    ref_mono_largest = seq;
+                }
+                prop_assert_eq!(mono.largest(), ref_mono_largest);
+                prop_assert!(mono.largest() >= prev_mono_largest);
+
+                expiring.seed(seq, now_s);
+                if seq > ref_exp_largest {
+                    ref_exp_largest = seq;
+                    ref_exp_when = now_s;
+                    ref_exp_init = true;
+                }
+                prop_assert_eq!(expiring.largest(), ref_exp_largest);
+            } else {
+                // 1. Monotonic enforcer: immune to all wall-clock jumps.
+                let expected_mono = seq > ref_mono_largest;
+                prop_assert_eq!(mono.can_advance_monotonic(seq), expected_mono);
+                let got_mono = mono.try_advance_monotonic(now_s, seq);
+                prop_assert_eq!(got_mono, expected_mono);
+                if got_mono {
+                    if let Some(&last) = accepted_mono.last() {
+                        prop_assert!(seq > last);
+                    }
+                    accepted_mono.push(seq);
+                    ref_mono_largest = seq;
+                }
+                prop_assert_eq!(mono.largest(), ref_mono_largest);
+                prop_assert!(mono.largest() >= prev_mono_largest);
+
+                // 2. Expiring enforcer: exact match with expiry-window reference model.
+                let expired = ref_exp_init && now_s > ref_exp_when.saturating_add(expires_s);
+                let effective_largest = if expired { 0 } else { ref_exp_largest };
+                let expected_exp = seq > effective_largest;
+
+                prop_assert_eq!(expiring.can_advance(now_s, seq, expires_s), expected_exp);
+                let got_exp = expiring.try_advance(now_s, seq, expires_s);
+                prop_assert_eq!(got_exp, expected_exp);
+
+                if expired {
+                    ref_exp_largest = 0;
+                }
+                if !expired && seq <= ref_exp_largest {
+                    prop_assert!(!got_exp);
+                }
+                if got_exp {
+                    ref_exp_largest = seq;
+                    ref_exp_when = now_s;
+                    ref_exp_init = true;
+                }
+                prop_assert_eq!(expiring.largest(), ref_exp_largest);
+            }
         }
     }
 }

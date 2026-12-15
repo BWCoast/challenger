@@ -5999,4 +5999,153 @@ mod tests {
             "empty ltAMENDMENTS SLE must not be inserted at genesis"
         );
     }
+
+    #[test]
+    fn genesis_account_id_is_deterministic_and_canonical_root() {
+        let first = genesis_account_id();
+        for _ in 0..8 {
+            assert_eq!(genesis_account_id(), first);
+        }
+        assert_eq!(
+            first.to_base58(),
+            "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+            "genesis_account_id must match the canonical XRPL root account"
+        );
+
+        let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("genesis");
+        let snap = mgr.lcl_snapshot().expect("lcl snapshot");
+        let raw = snap
+            .state_map
+            .try_get(Keylet::account(&first).key.as_bytes())
+            .expect("lookup genesis account")
+            .expect("genesis account root must exist");
+        let sle = STObject::from_bytes(&raw).expect("decode genesis account SLE");
+        assert_eq!(sle.get_account(&sf::ACCOUNT), Some(first));
+        assert_eq!(
+            sle.get_amount(&sf::BALANCE),
+            Some(xrpl_codec::STAmount::xrp(K_MAX_NATIVE_N).unwrap())
+        );
+    }
+
+    #[test]
+    fn ledger_manager_online_delete_and_retention_never_prune_tip_and_keep_window_readable() {
+        // 1) Bonneville + TxLedgerStore with small `online_delete = 4`:
+        //    close & validate 12 ledgers (seqs 2..=13) so segment rotation/pruning runs.
+        let dir = temp_dir("retention_online_delete");
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\nonline_delete = 4\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        assert!(mgr.has_bonneville());
+
+        let mut closed_hashes: BTreeMap<u32, Hash256> = BTreeMap::new();
+        closed_hashes.insert(1, mgr.lcl_hash);
+
+        let mut parent = mgr.lcl_snapshot().unwrap().header;
+        for seq in 2..=13u32 {
+            let req = CloseLedgerRequest {
+                parent_header: parent.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 100 + seq * 10,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let hdr = mgr.close_ledger(&req).unwrap();
+            assert_eq!(hdr.ledger_seq, seq);
+            let h = hdr.hash256();
+            mgr.mark_validated(h, seq).unwrap();
+            closed_hashes.insert(seq, h);
+            parent = hdr;
+        }
+
+        // Tip (seq 13) must never be pruned and must remain readable via both header/tx and flat state.
+        assert_eq!(mgr.lcl_seq, 13);
+        assert_eq!(mgr.validated_seq, 13);
+        let tip_hash = closed_hashes[&13];
+        assert_eq!(mgr.lcl_hash, tip_hash);
+        let tip_snap = mgr.lcl_snapshot().expect("tip lcl_snapshot readable");
+        assert_eq!(tip_snap.header.ledger_seq, 13);
+        assert_eq!(tip_snap.header.hash256(), tip_hash);
+        let val_snap = mgr
+            .validated_snapshot()
+            .expect("tip validated_snapshot readable");
+        assert_eq!(val_snap.header.ledger_seq, 13);
+        assert_eq!(val_snap.header.hash256(), tip_hash);
+
+        // All ledgers within the retained `online_delete = 4` window (10..=13) must remain readable.
+        for seq in 10..=13u32 {
+            let expected_hash = closed_hashes[&seq];
+            let (hdr, _tx_map) = mgr
+                .get_header_and_tx_map_by_seq(seq)
+                .unwrap()
+                .unwrap_or_else(|| panic!("retained seq {seq} header/tx_map must be readable"));
+            assert_eq!(hdr.ledger_seq, seq);
+            assert_eq!(hdr.hash256(), expected_hash);
+
+            let (state_hdr, state_snap) = mgr
+                .state_snapshot_for_seq(seq)
+                .unwrap_or_else(|| panic!("retained seq {seq} Bonneville snapshot must be readable"));
+            assert_eq!(state_hdr.hash256(), expected_hash);
+            assert!(state_snap
+                .get(&Keylet::account(&genesis_account_id()).key.0)
+                .unwrap()
+                .is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 2) In-memory `LedgerManager` snapshot cache retention bound (`MAX_IN_MEMORY_SNAPSHOTS`):
+        //    closing more than `MAX_IN_MEMORY_SNAPSHOTS` ledgers must bound RAM snapshots while
+        //    never evicting the LCL or validated tip, and all ledgers remain readable from store.
+        let mut mem_mgr =
+            LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).unwrap();
+        let total_ledgers = (MAX_IN_MEMORY_SNAPSHOTS as u32) + 6;
+        let mut mem_parent = mem_mgr.lcl_snapshot().unwrap().header;
+        for seq in 2..=total_ledgers {
+            let req = CloseLedgerRequest {
+                parent_header: mem_parent.clone(),
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 100 + seq * 10,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            };
+            let hdr = mem_mgr.close_ledger(&req).unwrap();
+            let h = hdr.hash256();
+            mem_mgr.mark_validated(h, seq).unwrap();
+            mem_parent = hdr;
+        }
+
+        let resident = mem_mgr.resident_snapshots();
+        assert!(
+            resident.len() <= MAX_IN_MEMORY_SNAPSHOTS,
+            "resident snapshots {} exceeded bound {}",
+            resident.len(),
+            MAX_IN_MEMORY_SNAPSHOTS
+        );
+        assert!(
+            resident.contains(&mem_mgr.lcl_hash),
+            "LCL tip must never be evicted from resident snapshot cache"
+        );
+        assert!(
+            resident.contains(&mem_mgr.validated_hash),
+            "validated tip must never be evicted from resident snapshot cache"
+        );
+        for seq in (total_ledgers - 3)..=total_ledgers {
+            let snap = mem_mgr
+                .get_snapshot_by_seq(seq)
+                .unwrap()
+                .unwrap_or_else(|| panic!("retained snapshot seq {seq} must be readable"));
+            assert_eq!(snap.header.ledger_seq, seq);
+        }
+    }
 }

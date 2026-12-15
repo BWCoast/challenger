@@ -20,6 +20,8 @@ tla:
 	$(TLC) -config specs/PaymentSandbox.cfg specs/PaymentSandbox.tla
 	$(TLC) -config specs/TicketPool.cfg specs/TicketPool.tla
 	$(TLC) -config specs/OnlineDelete.cfg specs/OnlineDelete.tla
+	$(TLC) -config specs/ConsensusLifecycle.cfg specs/ConsensusLifecycle.tla
+	$(TLC) -config specs/ValidatorLifecycle.cfg specs/ValidatorLifecycle.tla
 
 kani-fast:
 	for h in \
@@ -34,6 +36,9 @@ kani-fast:
 		kani_consensus::proof_eff_close_time_strictly_monotonic \
 		kani_consensus::proof_time_resolution_stays_in_bounds \
 		kani_consensus::proof_seq_enforcer_no_equivocation \
+		kani_consensus::proof_seq_enforcer_try_advance_monotonic_never_expires \
+		kani_consensus::proof_round_close_time_aligned_and_idempotent \
+		kani_consensus::proof_proposal_seq_bow_out_absorbing \
 		kani_dispute::proof_disputed_tx_vote_tally_no_double_count \
 		kani_dispute::proof_disputed_tx_unanimous_never_flips \
 		kani_dispute::proof_disputed_tx_avalanche_flip_requires_threshold \
@@ -41,6 +46,13 @@ kani-fast:
 		kani_shamap::proof_shamap_node_id_child_invariants \
 		kani_keylet::proof_book_quality_keylet_roundtrip \
 		kani_fees::proof_load_fee_track_bounds_and_progress \
+		kani_tx_engine::proof_tx_engine_fee_settings_reserve_monotonic_and_overflow_free \
+		kani_tx_engine::proof_tx_engine_fee_settings_reserve_unbounded_no_panic \
+		kani_tx_engine::proof_tx_engine_xrp_liquid_bounds \
+		kani_tx_engine::proof_tx_engine_ter_classification_partition \
+		kani_tx_engine::proof_tx_engine_ter_from_i32_soundness \
+		kani_tx_engine::proof_tx_engine_amm_asset_cmp_total_order \
+		kani_tx_engine::proof_tx_engine_amm_mantissa_scale_and_number_invariants \
 		kani_light::proof_light_decode_header_rejects_truncated_no_panic \
 		kani_light::proof_light_quorum_80_threshold_bft_safety \
 		kani_light::proof_light_is_unl_expired_monotonic \

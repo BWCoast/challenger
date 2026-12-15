@@ -839,4 +839,259 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn tx_insert_batch_lookup_roundtrip_and_object_validation() {
+        let dir = temp_dir("roundtrip_batch");
+        let ledger_obj = obj(1);
+        let mut tx_hash_a = [0u8; 32];
+        tx_hash_a[0] = 0xAA;
+        let tx_obj_a = NodeObject {
+            object_type: NodeObjectType::HotTransactionNode,
+            hash: tx_hash_a,
+            data: vec![1, 2, 3, 4, 5, 6, 7],
+        };
+        let mut tx_hash_b = [0u8; 32];
+        tx_hash_b[0] = 0xBB;
+        let tx_obj_b = NodeObject {
+            object_type: NodeObjectType::HotTransactionNode,
+            hash: tx_hash_b,
+            data: vec![9; 256],
+        };
+
+        {
+            let store = TxLedgerStore::open(&dir).unwrap();
+            assert!(store.is_empty());
+            assert_eq!(store.len(), 0);
+            assert!(store.fetch(&[0xFF; 32]).unwrap().is_none());
+            assert!(!store.contains(&[0xFF; 32]).unwrap());
+
+            // Empty payload must be rejected fail-closed.
+            let empty_obj = NodeObject {
+                object_type: NodeObjectType::HotTransactionNode,
+                hash: [0xEE; 32],
+                data: Vec::new(),
+            };
+            assert!(matches!(
+                store.store(empty_obj),
+                Err(NodeStoreError::InvalidObject(_))
+            ));
+
+            store.store(ledger_obj.clone()).unwrap();
+            store
+                .store_batch(&[tx_obj_a.clone(), tx_obj_b.clone()])
+                .unwrap();
+            store.record_ledger_seq(1, ledger_obj.hash).unwrap();
+            assert_eq!(store.len(), 3);
+            assert!(!store.is_empty());
+
+            // Duplicate store in the same active segment is idempotent (no log growth).
+            let bytes_before = store.log_bytes();
+            store.store(tx_obj_a.clone()).unwrap();
+            store.record_ledger_seq(1, ledger_obj.hash).unwrap();
+            assert_eq!(store.log_bytes(), bytes_before);
+
+            for expected in [&ledger_obj, &tx_obj_a, &tx_obj_b] {
+                assert!(store.contains(&expected.hash).unwrap());
+                let got = store.fetch(&expected.hash).unwrap().expect("stored object");
+                assert_eq!(got.object_type, expected.object_type);
+                assert_eq!(got.hash, expected.hash);
+                assert_eq!(got.data, expected.data);
+            }
+            assert_eq!(
+                store.fetch_ledger_hash_by_seq(1).unwrap(),
+                Some(ledger_obj.hash)
+            );
+            store.sync().unwrap();
+        }
+
+        // Reopen from disk and verify full round-trip durability.
+        let reopened = TxLedgerStore::open(&dir).unwrap();
+        assert_eq!(reopened.len(), 3);
+        for expected in [&ledger_obj, &tx_obj_a, &tx_obj_b] {
+            let got = reopened
+                .fetch(&expected.hash)
+                .unwrap()
+                .expect("durable object");
+            assert_eq!(got.object_type, expected.object_type);
+            assert_eq!(got.data, expected.data);
+        }
+        assert_eq!(
+            reopened.fetch_ledger_hash_by_seq(1).unwrap(),
+            Some(ledger_obj.hash)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_range_pruning_bounds_invariant() {
+        let dir = temp_dir("pruning_bounds");
+        let limit = 3u32;
+        let store = TxLedgerStore::open_with_retention(&dir, Some(limit)).unwrap();
+        assert_eq!(store.online_delete(), Some(limit));
+
+        for seq in 1..=20u32 {
+            let o = obj(seq);
+            store.store(o.clone()).unwrap();
+            store.record_ledger_seq(seq, o.hash).unwrap();
+
+            // Invariant 1: Never retain more than 2 segments.
+            assert!(
+                store.segment_count() <= 2,
+                "segment_count={} exceeded 2 at seq={seq}",
+                store.segment_count()
+            );
+
+            // Invariant 2: Every ledger in the active retention window `(seq - limit + 1)..=seq`
+            // is strictly preserved and readable.
+            let min_retained = seq.saturating_sub(limit).saturating_add(1);
+            for keep_seq in min_retained..=seq {
+                let h = store
+                    .fetch_ledger_hash_by_seq(keep_seq)
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("seq {keep_seq} missing from retention window at tip {seq}")
+                    });
+                assert!(
+                    store.fetch(&h).unwrap().is_some(),
+                    "object for seq {keep_seq} missing at tip {seq}"
+                );
+            }
+
+            // Invariant 3: Ledgers strictly older than `seq - 2 * limit` have been pruned.
+            if seq > 2 * limit {
+                let expired = seq - 2 * limit;
+                assert!(
+                    store.fetch_ledger_hash_by_seq(expired).unwrap().is_none(),
+                    "expired seq {expired} should have been pruned by tip {seq}"
+                );
+            }
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+
+        // `Some(0)` disables pruning just like `None`.
+        let dir_zero = temp_dir("pruning_zero");
+        let unpruned = TxLedgerStore::open_with_retention(&dir_zero, Some(0)).unwrap();
+        assert_eq!(unpruned.online_delete(), None);
+        for seq in 1..=10u32 {
+            let o = obj(seq);
+            unpruned.store(o.clone()).unwrap();
+            unpruned.record_ledger_seq(seq, o.hash).unwrap();
+        }
+        assert_eq!(unpruned.segment_count(), 1);
+        for seq in 1..=10u32 {
+            assert!(unpruned.fetch_ledger_hash_by_seq(seq).unwrap().is_some());
+        }
+        let _ = fs::remove_dir_all(&dir_zero);
+    }
+
+    #[test]
+    fn corrupt_record_resilience_truncates_tail_and_rejects_bad_header() {
+        let dir = temp_dir("corrupt_resilience");
+        let seg_file = segment_path(&dir, 0);
+
+        // Seed 4 valid ledgers into unpruned `txs.log`.
+        {
+            let store = TxLedgerStore::open(&dir).unwrap();
+            for seq in 1..=4u32 {
+                let o = obj(seq);
+                store.store(o.clone()).unwrap();
+                store.record_ledger_seq(seq, o.hash).unwrap();
+            }
+            store.sync().unwrap();
+        }
+        let clean_len = fs::metadata(&seg_file).unwrap().len();
+
+        // Case A: Truncated trailing REC_OBJECT header -> recovered by truncation, prior data intact.
+        {
+            let mut f = OpenOptions::new().append(true).open(&seg_file).unwrap();
+            f.write_all(&[REC_OBJECT, 0x11, 0x22, 0x33, 0x44]).unwrap();
+            f.sync_data().unwrap();
+        }
+        {
+            let reopened = TxLedgerStore::open(&dir).unwrap();
+            assert_eq!(reopened.log_bytes(), clean_len);
+            for seq in 1..=4u32 {
+                let h = reopened
+                    .fetch_ledger_hash_by_seq(seq)
+                    .unwrap()
+                    .expect("seq survived truncated tail");
+                assert!(reopened.fetch(&h).unwrap().is_some());
+            }
+        }
+
+        // Case B: Trailing REC_OBJECT with valid framing but corrupted CRC -> truncated cleanly.
+        {
+            let mut bad_rec = Vec::new();
+            bad_rec.push(REC_OBJECT);
+            bad_rec.extend_from_slice(&[0x55u8; 32]); // hash
+            bad_rec.push(NodeObjectType::HotLedger as u8);
+            bad_rec.extend_from_slice(&4u32.to_be_bytes()); // len = 4
+            bad_rec.extend_from_slice(&[1, 2, 3, 4]); // data
+            let good_crc = crc32_ieee(&bad_rec);
+            bad_rec.extend_from_slice(&(good_crc ^ 0xFFFF_FFFF).to_be_bytes()); // flipped CRC
+            let mut f = OpenOptions::new().append(true).open(&seg_file).unwrap();
+            f.write_all(&bad_rec).unwrap();
+            f.sync_data().unwrap();
+        }
+        {
+            let reopened = TxLedgerStore::open(&dir).unwrap();
+            assert_eq!(reopened.log_bytes(), clean_len);
+            assert!(reopened.fetch(&[0x55u8; 32]).unwrap().is_none());
+            for seq in 1..=4u32 {
+                assert!(reopened.fetch_ledger_hash_by_seq(seq).unwrap().is_some());
+            }
+        }
+
+        // Case C: Trailing REC_SEQ with bad CRC + unknown record tag -> truncated cleanly,
+        // and subsequent appends work normally.
+        {
+            let mut bad_seq = [0u8; 41];
+            bad_seq[0] = REC_SEQ;
+            bad_seq[1..5].copy_from_slice(&99u32.to_be_bytes());
+            bad_seq[5..37].copy_from_slice(&[0x77u8; 32]);
+            bad_seq[37..41].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+            let mut f = OpenOptions::new().append(true).open(&seg_file).unwrap();
+            f.write_all(&bad_seq).unwrap();
+            f.write_all(&[0xFF, 0x00, 0x01]).unwrap();
+            f.sync_data().unwrap();
+        }
+        {
+            let reopened = TxLedgerStore::open(&dir).unwrap();
+            assert_eq!(reopened.log_bytes(), clean_len);
+            assert!(reopened.fetch_ledger_hash_by_seq(99).unwrap().is_none());
+            let o5 = obj(5);
+            reopened.store(o5.clone()).unwrap();
+            reopened.record_ledger_seq(5, o5.hash).unwrap();
+            assert_eq!(reopened.fetch_ledger_hash_by_seq(5).unwrap(), Some(o5.hash));
+        }
+
+        // Case D: Bad magic header or unsupported version fails closed with DataCorrupt.
+        let bad_magic_dir = temp_dir("bad_magic");
+        fs::create_dir_all(&bad_magic_dir).unwrap();
+        let mut hdr = [0u8; 16];
+        hdr[..8].copy_from_slice(b"BADMAGIC");
+        hdr[8..12].copy_from_slice(&TX_LOG_VERSION.to_be_bytes());
+        fs::write(segment_path(&bad_magic_dir, 0), hdr).unwrap();
+        assert!(matches!(
+            TxLedgerStore::open(&bad_magic_dir),
+            Err(NodeStoreError::DataCorrupt(_))
+        ));
+
+        let bad_ver_dir = temp_dir("bad_version");
+        fs::create_dir_all(&bad_ver_dir).unwrap();
+        let mut vhdr = [0u8; 16];
+        vhdr[..8].copy_from_slice(&TX_LOG_MAGIC);
+        vhdr[8..12].copy_from_slice(&99u32.to_be_bytes());
+        fs::write(segment_path(&bad_ver_dir, 0), vhdr).unwrap();
+        assert!(matches!(
+            TxLedgerStore::open(&bad_ver_dir),
+            Err(NodeStoreError::DataCorrupt(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&bad_magic_dir);
+        let _ = fs::remove_dir_all(&bad_ver_dir);
+    }
 }

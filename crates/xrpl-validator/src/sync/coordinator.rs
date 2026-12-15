@@ -1608,3 +1608,523 @@ impl Coordinator {
         self.emit(FetchEvent::Failed { acq, reason });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use xrpl_overlay::messages::{TMLedgerData, TMLedgerInfoType};
+
+    fn build_synthetic_ledger(leaf_count: usize) -> (LedgerHeader, Hash256, SHAMap, SHAMap) {
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        for i in 0..leaf_count {
+            let mut key = [0u8; 32];
+            // Spread across all 16 root branches, 16 depth-2 sub-branches, and depth-3 leaves.
+            key[0] = ((i % 16) as u8) << 4 | (((i / 16) % 16) as u8);
+            key[1] = (((i / 256) % 16) as u8) << 4 | (((i / 4096) % 16) as u8);
+            key[2] = (i & 0xff) as u8;
+            key[3] = ((i >> 8) & 0xff) as u8;
+            state_map
+                .insert(key, vec![key[0], key[1], key[2], 0xAA, 0xBB])
+                .unwrap();
+        }
+        state_map.set_immutable();
+
+        let mut tx_map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        for i in 0..4u8 {
+            let mut key = [0u8; 32];
+            key[0] = i << 4;
+            key[31] = i;
+            tx_map.insert(key, vec![i, 0x11, 0x22, 0x33]).unwrap();
+        }
+        tx_map.set_immutable();
+
+        let mut header = LedgerHeader {
+            ledger_seq: 100,
+            drops: 100_000_000_000,
+            parent_hash: [7u8; 32],
+            tx_hash: tx_map.root_hash(),
+            account_hash: state_map.root_hash(),
+            parent_close_time: 1000,
+            close_time: 1010,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: true,
+        };
+        header.update_hash();
+        let hash = header.hash256();
+        (header, hash, state_map, tx_map)
+    }
+
+    #[tokio::test]
+    async fn bounded_inflight_window_disjoint_batches_and_release_requeue() {
+        // 512 leaves spread across all 16 branches -> 256 depth-2 nodes (> 2 * FETCH_BATCH).
+        let (header, hash, state_map, tx_map) = build_synthetic_ledger(512);
+        let base_msg =
+            TMLedgerData::from_ledger_base(&header, Some(&state_map), Some(&tx_map), Some(1))
+                .unwrap();
+        let (_, state_root_wire, tx_root_wire) = base_msg.decode_base_header().unwrap();
+
+        let window = 2usize;
+        let mut fetch = FetchHandle::start(&FetchOptions {
+            workers: Some(4),
+            before_apply: None,
+        });
+        fetch.submit_control(Command::Begin(Box::new(BeginFetch {
+            acq: 1,
+            hash,
+            header: header.clone(),
+            base: None,
+            external_base: None,
+            state_root: state_root_wire.map(ToOwned::to_owned),
+            tx_root: tx_root_wire.map(ToOwned::to_owned),
+            local: None,
+            window,
+        })));
+
+        // Step 1: Collect depth-1 asks for State & Tx and reply with query_depth = 0
+        // so all 16 state branches expose their depth-2 children (> 256 missing nodes).
+        let mut inflight: HashMap<u64, AskBatch> = HashMap::new();
+        let mut inflight_ids: HashSet<(MapKind, [u8; 33])> = HashSet::new();
+        let mut req_id = 1u32;
+
+        // Wait for initial asks (bounded by window) and answer them at query_depth = 0.
+        let mut state_depth1_answered = false;
+        while !state_depth1_answered {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for initial asks")
+                .expect("coordinator closed");
+            match ev {
+                FetchEvent::Asks { acq, batches } => {
+                    assert_eq!(acq, 1);
+                    for batch in batches {
+                        assert!(!batch.ids.is_empty());
+                        assert!(
+                            batch.ids.len() <= FETCH_BATCH,
+                            "batch exceeded FETCH_BATCH: {}",
+                            batch.ids.len()
+                        );
+                        for &raw_id in &batch.ids {
+                            assert!(
+                                inflight_ids.insert((batch.map, raw_id)),
+                                "duplicate node id {:?} scheduled while already in-flight",
+                                raw_id
+                            );
+                        }
+                        inflight.insert(batch.id, batch);
+                        assert!(
+                            inflight.len() <= window,
+                            "in-flight batches {} exceeded window {window}",
+                            inflight.len()
+                        );
+                    }
+                    // Answer all current depth-1 state batches with query_depth = 0.
+                    let to_answer: Vec<AskBatch> = inflight
+                        .values()
+                        .filter(|b| b.map == MapKind::State)
+                        .cloned()
+                        .collect();
+                    for batch in to_answer {
+                        let ids: Vec<SHAMapNodeID> = batch
+                            .ids
+                            .iter()
+                            .map(|b| SHAMapNodeID::from_bytes(b).unwrap())
+                            .collect();
+                        let reply = TMLedgerData::from_shamap_nodes(
+                            hash,
+                            header.ledger_seq,
+                            TMLedgerInfoType::LiAsNode,
+                            &state_map,
+                            &ids,
+                            0,
+                            true,
+                        )
+                        .unwrap();
+                        req_id += 1;
+                        assert!(fetch
+                            .try_submit(Command::Reply(Box::new(ReplyJob {
+                                acq: 1,
+                                peer: PeerId(1),
+                                request: req_id,
+                                map: MapKind::State,
+                                batch: Some(batch.id),
+                                nodes: reply.nodes,
+                                window,
+                            })))
+                            .is_ok());
+                        if let Some(removed) = inflight.remove(&batch.id) {
+                            for raw_id in removed.ids {
+                                inflight_ids.remove(&(removed.map, raw_id));
+                            }
+                        }
+                        state_depth1_answered = true;
+                    }
+                }
+                FetchEvent::ReplyAcked { .. } => {}
+                other => panic!("unexpected event during setup: {:?}", std::mem::discriminant(&other)),
+            }
+        }
+
+        // Step 2: Drain depth-2 asks WITHOUT answering them; verify window cap and strict disjointness.
+        let mut drained_batches = Vec::new();
+        while inflight.len() < window {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for depth-2 asks")
+                .expect("coordinator closed");
+            if let FetchEvent::Asks { batches, .. } = ev {
+                for batch in batches {
+                    assert!(batch.ids.len() <= FETCH_BATCH);
+                    for &raw_id in &batch.ids {
+                        assert!(
+                            inflight_ids.insert((batch.map, raw_id)),
+                            "duplicate node id scheduled across concurrent batches"
+                        );
+                    }
+                    drained_batches.push(batch.clone());
+                    inflight.insert(batch.id, batch);
+                    assert!(
+                        inflight.len() <= window,
+                        "in-flight batches {} exceeded window {window}",
+                        inflight.len()
+                    );
+                }
+            }
+        }
+        assert_eq!(inflight.len(), window);
+
+        // Step 3: Sending Want while window is full must NOT emit extra batches.
+        assert!(fetch
+            .try_submit(Command::Want { acq: 1, window })
+            .is_ok());
+        let extra = tokio::time::timeout(Duration::from_millis(120), fetch.next_event()).await;
+        assert!(
+            extra.is_err(),
+            "coordinator emitted work while in-flight window was full"
+        );
+
+        // Step 4: Release one timed-out batch -> coordinator re-schedules while preserving window & disjointness.
+        let released_batch = drained_batches[0].clone();
+        for raw_id in &released_batch.ids {
+            inflight_ids.remove(&(released_batch.map, *raw_id));
+        }
+        inflight.remove(&released_batch.id);
+        assert!(fetch
+            .try_submit(Command::ReleaseBatch {
+                acq: 1,
+                batch: released_batch.id,
+            })
+            .is_ok());
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+            .await
+            .expect("timed out waiting for replacement batch after ReleaseBatch")
+            .expect("coordinator closed");
+        match ev {
+            FetchEvent::Asks { acq, batches } => {
+                assert_eq!(acq, 1);
+                assert_eq!(batches.len(), 1);
+                let replacement = &batches[0];
+                assert!(replacement.ids.len() <= FETCH_BATCH);
+                for &raw_id in &replacement.ids {
+                    assert!(
+                        inflight_ids.insert((replacement.map, raw_id)),
+                        "replacement batch overlapped still-reserved batch"
+                    );
+                }
+                inflight.insert(replacement.id, replacement.clone());
+                assert!(inflight.len() <= window);
+            }
+            _ => panic!("expected replacement AskBatch after ReleaseBatch"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fail_closed_on_corrupt_root_and_shard_replies_and_abort() {
+        let (header, hash, state_map, tx_map) = build_synthetic_ledger(32);
+        let mut fetch = FetchHandle::start(&FetchOptions {
+            workers: Some(2),
+            before_apply: None,
+        });
+
+        // Start WITHOUT roots so coordinator awaits both roots.
+        fetch.submit_control(Command::Begin(Box::new(BeginFetch {
+            acq: 7,
+            hash,
+            header: header.clone(),
+            base: None,
+            external_base: None,
+            state_root: None,
+            tx_root: None,
+            local: None,
+            window: 2,
+        })));
+
+        // Wait for root ask.
+        let root_batch = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for root ask")
+                .expect("coordinator closed");
+            if let FetchEvent::Asks { batches, .. } = ev {
+                if let Some(b) = batches.into_iter().find(|b| b.map == MapKind::State) {
+                    break b;
+                }
+            }
+        };
+
+        // Send garbage root node -> must ack with bad_peer=true, applied=0 (fail-closed).
+        assert!(fetch
+            .try_submit(Command::Reply(Box::new(ReplyJob {
+                acq: 7,
+                peer: PeerId(99),
+                request: 1,
+                map: MapKind::State,
+                batch: Some(root_batch.id),
+                nodes: vec![TMLedgerNode {
+                    nodedata: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                    nodeid: Some(SHAMapNodeID::root().to_bytes().to_vec()),
+                    id: None,
+                    depth: None,
+                }],
+                window: 2,
+            })))
+            .is_ok());
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for corrupt root ack")
+                .expect("coordinator closed");
+            match ev {
+                FetchEvent::ReplyAcked {
+                    acq,
+                    peer,
+                    request,
+                    applied,
+                    bad_peer,
+                    ..
+                } => {
+                    assert_eq!(acq, 7);
+                    assert_eq!(peer, PeerId(99));
+                    assert_eq!(request, 1);
+                    assert_eq!(applied, 0);
+                    assert!(bad_peer, "corrupt root reply must flag bad_peer");
+                    break;
+                }
+                FetchEvent::Finished(_) => panic!("corrupt root must never finish fetch"),
+                _ => {}
+            }
+        }
+
+        // Now install valid state root, then send corrupt child node to a shard.
+        let base_msg =
+            TMLedgerData::from_ledger_base(&header, Some(&state_map), Some(&tx_map), Some(1))
+                .unwrap();
+        let (_, state_root_wire, _) = base_msg.decode_base_header().unwrap();
+        assert!(fetch
+            .try_submit(Command::Reply(Box::new(ReplyJob {
+                acq: 7,
+                peer: PeerId(1),
+                request: 2,
+                map: MapKind::State,
+                batch: None,
+                nodes: vec![TMLedgerNode {
+                    nodedata: state_root_wire.unwrap().to_vec(),
+                    nodeid: Some(SHAMapNodeID::root().to_bytes().to_vec()),
+                    id: None,
+                    depth: None,
+                }],
+                window: 2,
+            })))
+            .is_ok());
+
+        // Wait for valid root ack, then send corrupt child node under branch 0.
+        let child0 = SHAMapNodeID::root().child(0).unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for valid root ack")
+                .expect("coordinator closed");
+            if let FetchEvent::ReplyAcked { request: 2, applied, bad_peer, .. } = ev {
+                assert_eq!(applied, 1);
+                assert!(!bad_peer);
+                break;
+            }
+        }
+
+        // Take a validly-framed wire node for `child0` and corrupt its payload so its hash mismatches.
+        let mut corrupt_reply = TMLedgerData::from_shamap_nodes(
+            hash,
+            header.ledger_seq,
+            TMLedgerInfoType::LiAsNode,
+            &state_map,
+            &[child0],
+            0,
+            true,
+        )
+        .unwrap();
+        assert!(!corrupt_reply.nodes.is_empty());
+        corrupt_reply.nodes[0].nodedata[0] ^= 0xFF;
+
+        assert!(fetch
+            .try_submit(Command::Reply(Box::new(ReplyJob {
+                acq: 7,
+                peer: PeerId(99),
+                request: 3,
+                map: MapKind::State,
+                batch: None,
+                nodes: corrupt_reply.nodes,
+                window: 2,
+            })))
+            .is_ok());
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), fetch.next_event())
+                .await
+                .expect("timed out waiting for corrupt shard ack")
+                .expect("coordinator closed");
+            match ev {
+                FetchEvent::ReplyAcked {
+                    request: 3,
+                    applied,
+                    unused,
+                    bad_peer,
+                    ..
+                } => {
+                    assert_eq!(applied, 0);
+                    assert!(
+                        bad_peer || unused >= 1,
+                        "corrupt shard reply must be rejected (applied=0, bad_peer={bad_peer}, unused={unused})"
+                    );
+                    break;
+                }
+                FetchEvent::Finished(_) => panic!("corrupt shard must never finish fetch"),
+                _ => {}
+            }
+        }
+
+        // Abort acquisition -> CancelRegistry immediately records abort, stale commands ignored.
+        fetch.submit_control(Command::Abort { acq: 7 });
+        assert!(fetch.cancel.is_aborted(7));
+        assert!(fetch.try_submit(Command::Want { acq: 7, window: 4 }).is_ok());
+        let after_abort = tokio::time::timeout(Duration::from_millis(120), fetch.next_event()).await;
+        if let Ok(Some(FetchEvent::Finished(_))) = after_abort {
+            panic!("aborted acquisition must never finish");
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_round_trip_clamps_zero_window_and_workers_and_verifies_roots() {
+        let (header, hash, state_map, tx_map) = build_synthetic_ledger(48);
+        let base_msg =
+            TMLedgerData::from_ledger_base(&header, Some(&state_map), Some(&tx_map), Some(1))
+                .unwrap();
+        let (_, state_root_wire, tx_root_wire) = base_msg.decode_base_header().unwrap();
+
+        // workers=Some(0) clamps to 1; window=0 clamps to 1.
+        let mut fetch = FetchHandle::start(&FetchOptions {
+            workers: Some(0),
+            before_apply: None,
+        });
+        assert_eq!(fetch.workers, 1);
+
+        fetch.submit_control(Command::Begin(Box::new(BeginFetch {
+            acq: 42,
+            hash,
+            header: header.clone(),
+            base: None,
+            external_base: None,
+            state_root: state_root_wire.map(ToOwned::to_owned),
+            tx_root: tx_root_wire.map(ToOwned::to_owned),
+            local: None,
+            window: 0,
+        })));
+
+        let mut req = 1u32;
+        let finished = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), fetch.next_event())
+                .await
+                .expect("timed out waiting for completion")
+                .expect("coordinator closed");
+            match ev {
+                FetchEvent::Asks { acq, batches } => {
+                    assert_eq!(acq, 42);
+                    assert!(batches.len() <= 1, "clamped window=1 must emit at most 1 batch");
+                    for batch in batches {
+                        let ids: Vec<SHAMapNodeID> = batch
+                            .ids
+                            .iter()
+                            .map(|b| SHAMapNodeID::from_bytes(b).unwrap())
+                            .collect();
+                        let (tree, info_type) = match batch.map {
+                            MapKind::State => (&state_map, TMLedgerInfoType::LiAsNode),
+                            MapKind::Tx => (&tx_map, TMLedgerInfoType::LiTxNode),
+                        };
+                        let reply = TMLedgerData::from_shamap_nodes(
+                            hash,
+                            header.ledger_seq,
+                            info_type,
+                            tree,
+                            &ids,
+                            2,
+                            true,
+                        )
+                        .unwrap();
+                        req += 1;
+                        assert!(fetch
+                            .try_submit(Command::Reply(Box::new(ReplyJob {
+                                acq: 42,
+                                peer: PeerId(1),
+                                request: req,
+                                map: batch.map,
+                                batch: Some(batch.id),
+                                nodes: reply.nodes,
+                                window: 1,
+                            })))
+                            .is_ok());
+                    }
+                }
+                FetchEvent::ReplyAcked { bad_peer, .. } => {
+                    assert!(!bad_peer);
+                }
+                FetchEvent::Finished(done) => break done,
+                FetchEvent::Failed { reason, .. } => panic!("unexpected failure: {reason}"),
+            }
+        };
+
+        assert_eq!(finished.acq, 42);
+        assert_eq!(finished.hash, hash);
+        assert_eq!(finished.state_map.root_hash(), header.account_hash);
+        assert_eq!(finished.tx_map.root_hash(), header.tx_hash);
+        assert!(finished.state_map.is_complete());
+        assert!(finished.tx_map.is_complete());
+    }
+
+    #[test]
+    fn cancel_registry_bounds_and_worker_mapping_invariants() {
+        let reg = CancelRegistry::new();
+        assert_eq!(reg.epoch(), 0);
+        for id in 1..=2_200u64 {
+            reg.abort(id);
+            assert!(reg.is_aborted(id));
+            assert_eq!(reg.epoch(), id);
+        }
+        // Eviction keeps aborted set bounded while preserving recent IDs.
+        assert!(reg.aborted.read().unwrap().len() <= 2048);
+        assert!(reg.is_aborted(2_200));
+
+        // worker_for always maps into 0..workers for all branches and worker counts.
+        for workers in 1..=MAX_WORKERS {
+            for map in [MapKind::State, MapKind::Tx] {
+                for branch in 0..BRANCH_FACTOR as u8 {
+                    let w = worker_for(map, branch, workers);
+                    assert!(w < workers, "worker_for({map:?}, {branch}, {workers}) = {w}");
+                }
+            }
+        }
+    }
+}

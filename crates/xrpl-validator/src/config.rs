@@ -1770,4 +1770,176 @@ protocol = peer
             .expect("challenger-example.cfg must parse cleanly");
         assert_eq!(example_cfg.transaction_queue, TransactionQueueConfig::default());
     }
+
+    #[test]
+    fn adversarial_ini_inputs_never_panic_and_reject_malformed() {
+        let base = Path::new(".");
+        // 1. Truncated / malformed section headers & orphan content outside sections.
+        let malformed_headers = [
+            "[",
+            "]",
+            "[]",
+            "[   ]",
+            "[a[b]]",
+            "[a]b",
+            "[unclosed_section\nkey = val\n",
+            "orphan_key = orphan_val\n",
+            "[server]\nmissing_section\n",
+            "[port_peer]\nno_equals_sign\n",
+            "[port_peer]\n= empty_key\n",
+            "[port_peer]\nport = 51235\nip = 127.0.0.1\n\0[broken",
+        ];
+        for input in malformed_headers {
+            assert!(
+                ValidatorConfig::from_ini_str(input, base).is_err(),
+                "expected Err for malformed INI: {input:?}"
+            );
+        }
+
+        // 2. Invalid ports and IPs (including port 0, > u16::MAX, negative, non-IPs).
+        let bad_ports_and_ips = [
+            "[port_peer]\nport = 0\nip = 127.0.0.1\n",
+            "[port_peer]\nport = 65536\nip = 127.0.0.1\n",
+            "[port_peer]\nport = -1\nip = 127.0.0.1\n",
+            "[port_peer]\nport = 99999999999999999999999\nip = 127.0.0.1\n",
+            "[port_peer]\nip = 127.0.0.1\n", // missing required port
+            "[port_peer]\nport = 51235\nip = 999.999.999.999\n",
+            "[port_peer]\nport = 51235\nip = not-an-ip\n",
+            "[port_peer]\nport = 51235\nip = [::1\n",
+            "[ips]\n127.0.0.1 0\n",
+            "[ips]\n127.0.0.1:0\n",
+            "[ips]\n127.0.0.1 70000\n",
+            "[ips]\njust_a_host_no_port\n",
+            "[ips_fixed]\na b c\n",
+        ];
+        for input in bad_ports_and_ips {
+            assert!(
+                ValidatorConfig::from_ini_str(input, base).is_err(),
+                "expected Err for bad port/IP INI: {input:?}"
+            );
+        }
+
+        // 3. Extreme integers across [node_db], [ledger_history], [network_id], [voting], [transaction_queue].
+        let bad_integers = [
+            "[node_db]\nonline_delete = 4294967296\n", // u32::MAX + 1
+            "[node_db]\nonline_delete = -5\n",
+            "[node_db]\npath =\n",
+            "[node_db]\nadvisory_delete = maybe\n",
+            "[ledger_history]\n4294967296\n",
+            "[ledger_history]\n-1\n",
+            "[network_id]\n4294967296\n",
+            "[network_id]\nunknown_net\n",
+            "[voting]\nreference_fee = 18446744073709551616\n", // u64::MAX + 1
+            "[voting]\naccount_reserve = -10\n",
+            "[transaction_queue]\nminimum_txn_in_ledger = 0\n",
+            "[transaction_queue]\nminimum_txn_in_ledger_standalone = 0\n",
+            "[transaction_queue]\nminimum_escalation_multiplier = 0\n",
+            "[transaction_queue]\nmaximum_txn_per_account = 0\n",
+            "[transaction_queue]\nledgers_in_queue = 0\n",
+            "[transaction_queue]\nminimum_txn_in_ledger = 18446744073709551616\n",
+            "[bootstrap_ledger]\n0000000000000000000000000000000000000000000000000000000000000000\n",
+            "[bootstrap_ledger]\nnot_a_hash\n",
+            "[validator_list_sites]\nhttps://vl.ripple.com\n", // missing [validator_list_keys]
+            "[validator_list_sites]\nftp://vl.ripple.com\n[validator_list_keys]\nED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734\n",
+            "[rpc_startup]\n{not valid json\n",
+            "[validation_seed]\n\n",
+            "[validator_token]\n!!!not_base64!!!\n",
+        ];
+        for input in bad_integers {
+            assert!(
+                ValidatorConfig::from_ini_str(input, base).is_err(),
+                "expected Err for extreme/malformed INI: {input:?}"
+            );
+        }
+
+        // 4. Boundary-valid extreme integers parse without panic.
+        let max_valid_ini = "\
+[node_db]\r\n\
+online_delete = 4294967295\r\n\
+[ledger_history]\r\n\
+4294967295\r\n\
+[network_id]\r\n\
+4294967295\r\n\
+[voting]\r\n\
+reference_fee = 18446744073709551615\r\n";
+        let cfg = ValidatorConfig::from_ini_str(max_valid_ini, base).unwrap();
+        assert_eq!(cfg.node_db.online_delete, Some(u32::MAX));
+        assert_eq!(cfg.ledger_history, LedgerHistorySetting::Count(u32::MAX));
+        assert_eq!(cfg.network_id, Some(u32::MAX));
+        assert_eq!(cfg.fees.base_drops, u64::MAX);
+
+        // 5. Duplicate sections: kv sections merge deterministically; single-line sections fail closed.
+        let dup_kv = "[node_db]\nonline_delete = 100\n[node_db]\nonline_delete = 256\n";
+        let dup_cfg = ValidatorConfig::from_ini_str(dup_kv, base).unwrap();
+        assert_eq!(dup_cfg.node_db.online_delete, Some(256));
+
+        let dup_single = "[database_path]\n/tmp/a\n[database_path]\n/tmp/b\n";
+        assert!(
+            ValidatorConfig::from_ini_str(dup_single, base).is_err(),
+            "duplicate single-line [database_path] must fail closed"
+        );
+    }
+
+    #[test]
+    fn safe_defaults_loopback_rpc_and_quorum_override_clamp_invariants() {
+        // Standalone default config binds RPC and peer strictly to loopback with TLS enabled.
+        let standalone = ValidatorConfig::default_for_standalone();
+        let rpc = standalone.rpc_addr.expect("standalone rpc_addr");
+        assert!(rpc.ip().is_loopback(), "default rpc_addr must be loopback");
+        assert_eq!(standalone.rpc_admin, vec!["127.0.0.1"]);
+        assert!(
+            standalone.peer_addr.ip().is_loopback(),
+            "default peer_addr must be loopback"
+        );
+        assert_eq!(standalone.peer_transport, TransportMode::Tls);
+        assert_eq!(standalone.node_db.online_delete, None);
+        assert_eq!(standalone.quorum_override, None);
+        assert_eq!(standalone.effective_quorum(), 1);
+
+        // InitArgs defaults also bind RPC and peer strictly to loopback with TLS.
+        let init_defaults = InitArgs::default();
+        assert!(init_defaults.rpc_ip.is_loopback());
+        assert!(init_defaults.peer_ip.is_loopback());
+        assert_eq!(init_defaults.peer_tls, TransportMode::Tls);
+
+        // Empty INI produces fail-closed defaults: no RPC exposed, no admin rights,
+        // loopback peer addr, TLS transport, online_delete None, effective_quorum >= 1.
+        let empty = ValidatorConfig::from_ini_str("", Path::new(".")).unwrap();
+        assert_eq!(empty.rpc_addr, None);
+        assert!(empty.rpc_admin.is_empty());
+        assert!(empty.peer_addr.ip().is_loopback());
+        assert_eq!(empty.peer_transport, TransportMode::Tls);
+        assert_eq!(empty.node_db.online_delete, None);
+        assert_eq!(empty.quorum_override, None);
+        assert!(empty.effective_quorum() >= 1);
+
+        // CLI quorum override strictly rejects 0, negative, and overflowing values.
+        for bad in ["0", "-1", "999999999999999999999999", ""] {
+            assert!(CliArgs::parse_from(["--quorum", bad]).is_err());
+            assert!(CliArgs::parse_from([format!("--quorum={bad}")]).is_err());
+        }
+        let q1 = CliArgs::parse_from(["--quorum", "1"]).unwrap();
+        assert_eq!(q1.quorum, Some(1));
+
+        // InitArgs rejects zero cluster size and zero ports.
+        assert!(InitArgs::parse_from(["--cluster", "0"]).is_err());
+        assert!(InitArgs::parse_from(["--rpc-port", "0"]).is_err());
+        assert!(InitArgs::parse_from(["--peer-port", "0"]).is_err());
+
+        // Effective quorum is strictly >= 1 for any UNL size without override.
+        let mut cfg = ValidatorConfig::from_ini_str("", Path::new(".")).unwrap();
+        for n in 0..=15 {
+            cfg.validators.clear();
+            for i in 0..n {
+                let (pk, _) = Seed::from_passphrase(&format!("val-{i}"))
+                    .derive_node_keypair(KeyType::Secp256k1)
+                    .unwrap();
+                cfg.validators.push(pk);
+            }
+            assert!(
+                cfg.effective_quorum() >= 1,
+                "effective_quorum must be >= 1 for UNL size {n}"
+            );
+        }
+    }
 }
