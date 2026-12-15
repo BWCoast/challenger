@@ -396,4 +396,387 @@ mod tests {
         assert!(!vl.ingest_peer_manifest(&rev_bytes, &[]));
         assert!(vl.listed.contains(&val_pk));
     }
+
+    fn keypair(label: &str) -> (NodePublicKey, xrpl_crypto::NodePrivateKey) {
+        Seed::from_passphrase(label)
+            .derive_node_keypair(KeyType::Ed25519)
+            .unwrap()
+    }
+
+    fn build_v1_envelope(
+        pub_master: &NodePublicKey,
+        pub_master_sec: &xrpl_crypto::NodePrivateKey,
+        pub_eph: Option<(&NodePublicKey, &xrpl_crypto::NodePrivateKey)>,
+        manifest_seq: u32,
+        list_seq: u32,
+        effective: u32,
+        expiration: u32,
+        validators: &[NodePublicKey],
+    ) -> Vec<u8> {
+        let manifest_bytes = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            pub_master,
+            pub_master_sec,
+            pub_eph.map(|(pk, sk)| (KeyType::Ed25519, pk, sk)),
+            manifest_seq,
+            None,
+        )
+        .unwrap();
+        let list_json = serde_json::json!({
+            "sequence": list_seq,
+            "effective": effective,
+            "expiration": expiration,
+            "validators": validators
+                .iter()
+                .map(|pk| serde_json::json!({
+                    "validation_public_key": hex::encode(pk.as_bytes()),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let raw_blob = serde_json::to_vec(&list_json).unwrap();
+        let sig_hex = match pub_eph {
+            Some((_, eph_sec)) => {
+                let sig = eph_sec.sign(KeyType::Ed25519, &raw_blob).unwrap();
+                hex::encode(sig.as_bytes())
+            }
+            None => String::new(),
+        };
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "manifest": xrpl_overlay::encode_base64(&manifest_bytes),
+            "blob": xrpl_overlay::encode_base64(&raw_blob),
+            "signature": sig_hex,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn manifest_sequence_monotonicity_rejects_rollback_and_same_seq_key_conflict() {
+        let (pub_master, pub_master_sec) = keypair("vl-mono-pub-master");
+        let (pub_eph1, pub_eph1_sec) = keypair("vl-mono-pub-eph1");
+        let (pub_eph2, pub_eph2_sec) = keypair("vl-mono-pub-eph2");
+        let (val_master, val_master_sec) = keypair("vl-mono-val-master");
+        let (val_eph1, val_eph1_sec) = keypair("vl-mono-val-eph1");
+        let (val_eph2, val_eph2_sec) = keypair("vl-mono-val-eph2");
+
+        let mut vl = ValidatorList::new(Some(pub_master));
+
+        // 1. Publisher manifest at seq 5 with eph1 is accepted.
+        let env_seq5 = build_v1_envelope(
+            &pub_master,
+            &pub_master_sec,
+            Some((&pub_eph1, &pub_eph1_sec)),
+            5,
+            1,
+            100,
+            1_000,
+            &[val_master],
+        );
+        vl.ingest(&env_seq5, 500).unwrap();
+        assert_eq!(vl.publisher.unwrap().sequence, 5);
+        assert_eq!(vl.publisher.unwrap().signing, Some(pub_eph1));
+
+        // 2. Older publisher manifest (seq 4) can NEVER overwrite newer ephemeral key.
+        let env_seq4 = build_v1_envelope(
+            &pub_master,
+            &pub_master_sec,
+            Some((&pub_eph2, &pub_eph2_sec)),
+            4,
+            2,
+            100,
+            1_000,
+            &[val_master],
+        );
+        assert_eq!(
+            vl.ingest(&env_seq4, 500),
+            Err("publisher manifest sequence rollback rejected")
+        );
+        assert_eq!(vl.publisher.unwrap().sequence, 5);
+        assert_eq!(vl.publisher.unwrap().signing, Some(pub_eph1));
+
+        // 3. Same-sequence (seq 5) with a DIFFERENT ephemeral key is rejected.
+        let env_seq5_conflict = build_v1_envelope(
+            &pub_master,
+            &pub_master_sec,
+            Some((&pub_eph2, &pub_eph2_sec)),
+            5,
+            2,
+            100,
+            1_000,
+            &[val_master],
+        );
+        assert_eq!(
+            vl.ingest(&env_seq5_conflict, 500),
+            Err("publisher manifest sequence rollback rejected")
+        );
+        assert_eq!(vl.publisher.unwrap().signing, Some(pub_eph1));
+
+        // 4. Strictly newer publisher manifest (seq 6) advances ephemeral key.
+        let env_seq6 = build_v1_envelope(
+            &pub_master,
+            &pub_master_sec,
+            Some((&pub_eph2, &pub_eph2_sec)),
+            6,
+            2,
+            100,
+            1_000,
+            &[val_master],
+        );
+        vl.ingest(&env_seq6, 500).unwrap();
+        assert_eq!(vl.publisher.unwrap().sequence, 6);
+        assert_eq!(vl.publisher.unwrap().signing, Some(pub_eph2));
+
+        // 5. Validator manifest sequence monotonicity via ingest_peer_manifest.
+        let m10 = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &val_master,
+            &val_master_sec,
+            Some((KeyType::Ed25519, &val_eph1, &val_eph1_sec)),
+            10,
+            None,
+        )
+        .unwrap();
+        let m9 = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &val_master,
+            &val_master_sec,
+            Some((KeyType::Ed25519, &val_eph2, &val_eph2_sec)),
+            9,
+            None,
+        )
+        .unwrap();
+        let m10_conflict = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &val_master,
+            &val_master_sec,
+            Some((KeyType::Ed25519, &val_eph2, &val_eph2_sec)),
+            10,
+            None,
+        )
+        .unwrap();
+        let m11 = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &val_master,
+            &val_master_sec,
+            Some((KeyType::Ed25519, &val_eph2, &val_eph2_sec)),
+            11,
+            None,
+        )
+        .unwrap();
+
+        assert!(vl.ingest_peer_manifest(&m10, &[]));
+        assert_eq!(vl.keys(&[], 500).get(&val_master), Some(&val_eph1));
+
+        // Older seq 9 rejected, ephemeral key unchanged.
+        assert!(!vl.ingest_peer_manifest(&m9, &[]));
+        assert_eq!(vl.keys(&[], 500).get(&val_master), Some(&val_eph1));
+
+        // Same seq 10 with different ephemeral key rejected, ephemeral key unchanged.
+        assert!(!vl.ingest_peer_manifest(&m10_conflict, &[]));
+        assert_eq!(vl.keys(&[], 500).get(&val_master), Some(&val_eph1));
+
+        // Newer seq 11 accepted and updates ephemeral key.
+        assert!(vl.ingest_peer_manifest(&m11, &[]));
+        assert_eq!(vl.keys(&[], 500).get(&val_master), Some(&val_eph2));
+    }
+
+    #[test]
+    fn master_key_revocation_is_permanent_and_clears_listed_validators() {
+        let (pub_master, pub_master_sec) = keypair("vl-rev-pub-master");
+        let (pub_eph1, pub_eph1_sec) = keypair("vl-rev-pub-eph1");
+        let (pub_eph2, pub_eph2_sec) = keypair("vl-rev-pub-eph2");
+        let (val_a, val_a_sec) = keypair("vl-rev-val-a");
+        let (val_a_eph, val_a_eph_sec) = keypair("vl-rev-val-a-eph");
+
+        let mut vl = ValidatorList::new(Some(pub_master));
+
+        // Install valid initial UNL with val_a.
+        let env_initial = build_v1_envelope(
+            &pub_master,
+            &pub_master_sec,
+            Some((&pub_eph1, &pub_eph1_sec)),
+            1,
+            1,
+            100,
+            2_000,
+            &[val_a],
+        );
+        vl.ingest(&env_initial, 500).unwrap();
+        assert!(vl.listed.contains(&val_a));
+        assert_eq!(vl.keys(&[], 500).len(), 1);
+
+        // Publisher master key revocation (sequence == u32::MAX, no signing key) clears listed validators.
+        let env_revoke = build_v1_envelope(
+            &pub_master,
+            &pub_master_sec,
+            None,
+            u32::MAX,
+            2,
+            100,
+            2_000,
+            &[val_a],
+        );
+        vl.ingest(&env_revoke, 500).unwrap();
+        assert!(vl.listed.is_empty());
+        assert!(vl.keys(&[], 500).is_empty());
+        assert_eq!(vl.publisher.unwrap().sequence, u32::MAX);
+        assert_eq!(vl.publisher.unwrap().signing, None);
+
+        // Revocation is permanent: subsequent envelopes with any non-revoking sequence (< u32::MAX) are rejected.
+        for seq in [1u32, 2, 100, u32::MAX - 1] {
+            let env_unrevoke = build_v1_envelope(
+                &pub_master,
+                &pub_master_sec,
+                Some((&pub_eph2, &pub_eph2_sec)),
+                seq,
+                10 + seq.min(100),
+                100,
+                3_000,
+                &[val_a],
+            );
+            assert_eq!(
+                vl.ingest(&env_unrevoke, 500),
+                Err("publisher manifest sequence rollback rejected")
+            );
+            assert!(vl.listed.is_empty());
+            assert!(vl.keys(&[], 500).is_empty());
+        }
+
+        // Validator master key revocation (sequence == u32::MAX) is also permanent for static validators.
+        let val_rev = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &val_a,
+            &val_a_sec,
+            None,
+            u32::MAX,
+            None,
+        )
+        .unwrap();
+        assert!(vl.ingest_peer_manifest(&val_rev, &[val_a]));
+        assert!(
+            !vl.keys(&[val_a], 500).contains_key(&val_a),
+            "revoked validator must be excluded from active keys"
+        );
+
+        let val_unrevoke = crate::ops::keys::build_signed_manifest(
+            KeyType::Ed25519,
+            &val_a,
+            &val_a_sec,
+            Some((KeyType::Ed25519, &val_a_eph, &val_a_eph_sec)),
+            u32::MAX - 1,
+            None,
+        )
+        .unwrap();
+        assert!(!vl.ingest_peer_manifest(&val_unrevoke, &[val_a]));
+        assert!(!vl.keys(&[val_a], 500).contains_key(&val_a));
+    }
+
+    #[test]
+    fn fail_closed_wrong_publisher_expired_not_yet_effective_and_sequence_rollback() {
+        let (pub_master, pub_master_sec) = keypair("vl-fc-pub-master");
+        let (pub_eph, pub_eph_sec) = keypair("vl-fc-pub-eph");
+        let (rogue_master, rogue_master_sec) = keypair("vl-fc-rogue-master");
+        let (rogue_eph, rogue_eph_sec) = keypair("vl-fc-rogue-eph");
+        let (val_1, _) = keypair("vl-fc-val-1");
+        let (val_2, _) = keypair("vl-fc-val-2");
+
+        // 1. Unpinned ValidatorList fails closed on any envelope.
+        let mut unpinned = ValidatorList::new(None);
+        let env_valid = build_v1_envelope(
+            &pub_master,
+            &pub_master_sec,
+            Some((&pub_eph, &pub_eph_sec)),
+            1,
+            10,
+            1_000,
+            2_000,
+            &[val_1],
+        );
+        assert_eq!(
+            unpinned.ingest(&env_valid, 1_500),
+            Err("publisher master key is not configured")
+        );
+        assert!(unpinned.listed.is_empty());
+
+        let mut vl = ValidatorList::new(Some(pub_master));
+
+        // 2. Wrong publisher master key fails closed.
+        let env_rogue = build_v1_envelope(
+            &rogue_master,
+            &rogue_master_sec,
+            Some((&rogue_eph, &rogue_eph_sec)),
+            1,
+            10,
+            1_000,
+            2_000,
+            &[val_2],
+        );
+        assert_eq!(
+            vl.ingest(&env_rogue, 1_500),
+            Err("publisher master key is not configured")
+        );
+        assert!(vl.listed.is_empty());
+        assert_eq!(vl.sequence, None);
+
+        // 3. Not-yet-effective UNL (now < effective) is NOT installed.
+        vl.ingest(&env_valid, 999).unwrap();
+        assert!(
+            vl.listed.is_empty(),
+            "UNL must not be activated before effective timestamp"
+        );
+        assert_eq!(vl.sequence, None);
+
+        // 4. Expired UNL (now >= expiration) is NOT installed.
+        vl.ingest(&env_valid, 2_000).unwrap();
+        assert!(
+            vl.listed.is_empty(),
+            "UNL must not be activated at now == expiration"
+        );
+        vl.ingest(&env_valid, 2_500).unwrap();
+        assert!(
+            vl.listed.is_empty(),
+            "UNL must not be activated after expiration"
+        );
+        assert_eq!(vl.sequence, None);
+
+        // 5. Exactly at effective (now == 1_000) IS installed.
+        vl.ingest(&env_valid, 1_000).unwrap();
+        assert_eq!(vl.sequence, Some(10));
+        assert!(vl.listed.contains(&val_1));
+        assert!(!vl.listed.contains(&val_2));
+
+        // 6. Sequence rollback (list_seq <= current 10) is ignored; existing UNL remains intact.
+        for rollback_seq in [1u32, 9, 10] {
+            let env_rollback = build_v1_envelope(
+                &pub_master,
+                &pub_master_sec,
+                Some((&pub_eph, &pub_eph_sec)),
+                1,
+                rollback_seq,
+                1_000,
+                3_000,
+                &[val_2],
+            );
+            vl.ingest(&env_rollback, 1_500).unwrap();
+            assert_eq!(vl.sequence, Some(10));
+            assert!(vl.listed.contains(&val_1));
+            assert!(!vl.listed.contains(&val_2));
+        }
+
+        // 7. Strictly newer list sequence (11) succeeds and updates listed set.
+        let env_seq11 = build_v1_envelope(
+            &pub_master,
+            &pub_master_sec,
+            Some((&pub_eph, &pub_eph_sec)),
+            1,
+            11,
+            1_000,
+            3_000,
+            &[val_2],
+        );
+        vl.ingest(&env_seq11, 1_500).unwrap();
+        assert_eq!(vl.sequence, Some(11));
+        assert!(vl.listed.contains(&val_2));
+        assert!(!vl.listed.contains(&val_1));
+    }
 }

@@ -19,6 +19,8 @@ pub mod kani_codec;
 #[cfg(kani)]
 pub mod kani_consensus;
 #[cfg(kani)]
+pub mod kani_dispute;
+#[cfg(kani)]
 pub mod kani_fees;
 #[cfg(kani)]
 pub mod kani_invariants;
@@ -40,3 +42,9 @@ pub(crate) fn stub_fmt_format(_args: core::fmt::Arguments<'_>) -> String {
 pub mod conformance;
 #[cfg(all(test, not(miri)))]
 mod proptests;
+#[cfg(all(test, not(miri)))]
+mod proptests_consensus;
+#[cfg(all(test, not(miri)))]
+mod proptests_light;
+#[cfg(all(test, not(miri)))]
+mod proptests_tx_engine;

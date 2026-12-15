@@ -19,6 +19,7 @@ tla:
 	$(TLC) -config specs/LedgerSync.cfg specs/LedgerSync.tla
 	$(TLC) -config specs/PaymentSandbox.cfg specs/PaymentSandbox.tla
 	$(TLC) -config specs/TicketPool.cfg specs/TicketPool.tla
+	$(TLC) -config specs/OnlineDelete.cfg specs/OnlineDelete.tla
 
 kani-fast:
 	for h in \
@@ -33,11 +34,17 @@ kani-fast:
 		kani_consensus::proof_eff_close_time_strictly_monotonic \
 		kani_consensus::proof_time_resolution_stays_in_bounds \
 		kani_consensus::proof_seq_enforcer_no_equivocation \
+		kani_dispute::proof_disputed_tx_vote_tally_no_double_count \
+		kani_dispute::proof_disputed_tx_unanimous_never_flips \
+		kani_dispute::proof_disputed_tx_avalanche_flip_requires_threshold \
 		kani_shamap::proof_shamap_node_id_wire_bijection \
 		kani_shamap::proof_shamap_node_id_child_invariants \
 		kani_keylet::proof_book_quality_keylet_roundtrip \
 		kani_fees::proof_load_fee_track_bounds_and_progress \
 		kani_light::proof_light_decode_header_rejects_truncated_no_panic \
+		kani_light::proof_light_quorum_80_threshold_bft_safety \
+		kani_light::proof_light_is_unl_expired_monotonic \
+		kani_light::proof_light_format_xrp_drops_no_panic_all_i64 \
 		kani_overlay::proof_overlay_try_decode_header_arbitrary_no_panic \
 		kani_archive::proof_archive_decode_footer_arbitrary_no_panic \
 		kani_archive::proof_archive_read_ledger_corrupt_slot_no_panic \

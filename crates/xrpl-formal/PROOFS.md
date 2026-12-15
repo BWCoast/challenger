@@ -24,12 +24,13 @@ Run with `make tla`:
 | `specs/LedgerSync.tla` | 82 | 40 | `TypeOK`, ledger catchup/sync convergence and validated-prefix monotonicity | **PROVEN** (0 errors) |
 | `specs/PaymentSandbox.tla` | 18 | 18 | `TypeOK`, deferred-credit isolation and atomic rollback/apply semantics | **PROVEN** (0 errors) |
 | `specs/TicketPool.tla` | 1,177 | 343 | `TypeOK`, non-double-spend and monotonic ticket allocation/consumption invariants | **PROVEN** (0 errors) |
+| `specs/OnlineDelete.tla` | 3,378 | 688 | `TypeOK`, `OnlineDeleteNeverPrunesTip`, `OnlineDeleteNeverPrunesPinnedSnapshot`, `RetentionWindowPreserved` | **PROVEN** (0 errors) |
 
 ---
 
 ## 2. Kani Symbolic Proofs on Live Rust Crates (`src/kani_*.rs`)
 
-Run with `make kani-fast` (20/20 verified, 0 failures):
+Run with `make kani-fast` (26/26 verified, 0 failures):
 
 | Module | Harness | Property Formally Proven (All Symbolic Inputs) | Status |
 |---|---|---|---|
@@ -44,11 +45,17 @@ Run with `make kani-fast` (20/20 verified, 0 failures):
 | `src/kani_consensus.rs` | `proof_eff_close_time_strictly_monotonic` | `eff_close_time` preserves `0` sentinel and strictly satisfies `eff > parent_close_time` for all `close_time > 0` | **VERIFIED** |
 | `src/kani_consensus.rs` | `proof_time_resolution_stays_in_bounds` | `get_next_ledger_time_resolution` always remains in `[10, 120]` | **VERIFIED** |
 | `src/kani_consensus.rs` | `proof_seq_enforcer_no_equivocation` | `SeqEnforcer` rejects every `seq <= largest` within expiry window and advances strictly | **VERIFIED** |
+| `src/kani_dispute.rs` | `proof_disputed_tx_vote_tally_no_double_count` | `DisputedTx` vote tallying never double-counts peers, preserves totals on flips, and cleanly decrements on `un_vote` | **VERIFIED** |
+| `src/kani_dispute.rs` | `proof_disputed_tx_unanimous_never_flips` | Unanimous `DisputedTx` votes (`our_vote && nays == 0` or `!our_vote && yays == 0`) never flip or advance avalanche state | **VERIFIED** |
+| `src/kani_dispute.rs` | `proof_disputed_tx_avalanche_flip_requires_threshold` | Proposing `DisputedTx::update_vote` flips iff `weight > required_pct` and `avalanche_state` never regresses | **VERIFIED** |
 | `src/kani_shamap.rs` | `proof_shamap_node_id_wire_bijection` | `SHAMapNodeID::from_bytes(id.to_bytes()) == Ok(id)` for all `depth <= 64`, rejects `depth > 64` | **VERIFIED** |
 | `src/kani_shamap.rs` | `proof_shamap_node_id_child_invariants` | `child(b)` increments depth by 1 for `depth < 64, b < 16` and preserves parent prefix | **VERIFIED** |
 | `src/kani_keylet.rs` | `proof_book_quality_keylet_roundtrip` | `Keylet::get_quality(Keylet::quality(base, rate)) == rate` and preserves top 24 base bytes | **VERIFIED** |
 | `src/kani_fees.rs` | `proof_load_fee_track_bounds_and_progress` | `LoadFeeTrack` clamps local/remote/cluster fees in `[LFT_NORMAL_FEE, LFT_FEE_MAX]` with strict progress | **VERIFIED** |
 | `src/kani_light.rs` | `proof_light_decode_header_rejects_truncated_no_panic` | `xrpl_light_core::decode_header_bytes` rejects truncated/corrupt headers without panicking | **VERIFIED** |
+| `src/kani_light.rs` | `proof_light_quorum_80_threshold_bft_safety` | `LightVerifier` 80% quorum `(n*4).div_ceil(5)` satisfies `2*q > n + f` for all `n in 1..=512`, `5*f < n`, and fail-closed `n == 0 => q == 0` | **VERIFIED** |
+| `src/kani_light.rs` | `proof_light_is_unl_expired_monotonic` | `LightVerifier::is_unl_expired` is fail-closed on revocation / `now == 0` and monotonic in `now` | **VERIFIED** |
+| `src/kani_light.rs` | `proof_light_format_xrp_drops_no_panic_all_i64` | `xrpl_light_core::format_xrp_drops` never panics or overflows across all `i64` (`i64::MIN..=i64::MAX`) | **VERIFIED** |
 | `src/kani_overlay.rs` | `proof_overlay_try_decode_header_arbitrary_no_panic` | `xrpl_overlay::framing::try_decode_header` never panics on arbitrary untrusted P2P frame bytes | **VERIFIED** |
 | `src/kani_archive.rs` | `proof_archive_decode_footer_arbitrary_no_panic` | `challenger_archive::pack::decode_footer` never panics on arbitrary bytes | **VERIFIED** |
 | `src/kani_archive.rs` | `proof_archive_read_ledger_corrupt_slot_no_panic` | `read_ledger_from_pack_with_dict` never panics or OOB-indexes on corrupt slot offsets/lengths | **VERIFIED** |
@@ -73,7 +80,7 @@ Run with `make miri` and `make test` (6/6 passed under Miri):
 
 ## 4. Property-Based Testing (`src/proptests.rs`)
 
-Run with `make test` (7/7 proptest suites passed):
+Run with `make test` (14/14 proptest suites + 10 `xrpl-validator` invariant tests passed):
 
 | Property | Cases | What It Verifies | Status |
 |---|---|---|---|
@@ -84,6 +91,15 @@ Run with `make test` (7/7 proptest suites passed):
 | `prop_amm_keylet_symmetry` | 256 | `Keylet::amm(a, b) == Keylet::amm(b, a)` across random XRP/IOU issue pairs | **PASSED** |
 | `prop_iou_amount_wire_roundtrip` | 256 | Valid IOU `STAmount` values round-trip cleanly through canonical 48-byte wire encoding | **PASSED** |
 | `prop_bonneville_matches_reference_across_reopens_and_compaction` | 32 × ≤20 ops | Randomized `FlatState` ledger commits, checkpoints, compactions, and crash-reopens match an in-memory `BTreeMap` model and pass `verify_all()` | **PASSED** |
+| `prop_live_payment_xrp_conservation_and_atomic_rollback` | 256 (stress: 1,000) | Live `xrpl-tx-engine` XRP `Payment`: exact drop conservation on `tesSUCCESS`, bounded fee on `tec*`, zero state diff on `tef*`/`tem*`/`ter*` | **PASSED** |
+| `prop_live_ticket_create_and_owner_count_invariant` | 256 (stress: 1,000) | Live `TicketCreate`: exact XRP conservation, `OwnerCount`/`TicketCount` accounting, and atomic rollback on failure | **PASSED** |
+| `prop_live_offer_create_and_cancel_invariants` | 256 (stress: 1,000) | Live `OfferCreate` + `OfferCancel`: exact XRP conservation, `OwnerCount` restoration, and zero leaked offer/directory SLEs | **PASSED** |
+| `prop_ledger_trie_preferred_branch_maximality_and_tiebreak` | 256 | Live `xrpl_consensus::LedgerTrie` fork trees: `get_preferred` matches uncompressed reference walk with deterministic hash tie-breaking | **PASSED** |
+| `prop_disputed_tx_randomized_votes_match_reference_map` | 256 | Live `xrpl_consensus::DisputedTx`: `yays()`/`nays()` match reference `BTreeMap` across 80-op sequences and `avalanche_state` never regresses | **PASSED** |
+| `prop_light_verifier_never_reaches_quorum_below_threshold` | 256 | Live signed-UNL `LightVerifier` (Ed25519+Secp256k1): `< quorum_required()` distinct sigs (plus replays) never reach quorum; rogue/tampered sigs rejected | **PASSED** |
+| `prop_light_verifier_rejects_expired_unl_and_bad_headers` | 256 | Live `LightVerifier` rejects expired/not-yet-effective UNLs and truncated/tampered 150-byte ledger headers | **PASSED** |
+| `xrpl-validator::tx_queue::tests` (5 tests) | — | Fee-level/escalation monotonicity & overflow freedom (`u64::MAX`/`u128::MAX`), queue capacity/eviction order, duplicate hash & TTL | **PASSED** |
+| `xrpl-validator::validator_list::tests` (5 tests) | — | Manifest sequence monotonicity, permanent `u32::MAX` revocation, fail-closed wrong-publisher/expired/rollback UNL checks | **PASSED** |
 
 ---
 

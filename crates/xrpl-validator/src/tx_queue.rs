@@ -120,14 +120,20 @@ impl TxQueue {
         }
     }
 
-    pub(crate) fn open_ledger_level(&self, view: &OpenView) -> u128 {
-        let current = view.tx_count() as usize;
-        if current <= self.target || !view.rules().enabled(&feature_ids::FEE_ESCALATION) {
+    fn compute_open_ledger_level(&self, current: usize, fee_escalation_enabled: bool) -> u128 {
+        if current <= self.target || !fee_escalation_enabled {
             return BASE_LEVEL;
         }
         let n = current as u128;
         let target = self.target as u128;
         self.median_level.saturating_mul(n).saturating_mul(n) / (target * target)
+    }
+
+    pub(crate) fn open_ledger_level(&self, view: &OpenView) -> u128 {
+        self.compute_open_ledger_level(
+            view.tx_count() as usize,
+            view.rules().enabled(&feature_ids::FEE_ESCALATION),
+        )
     }
 
     pub(crate) fn fee_level(view: &OpenView, tx: &STObject) -> Option<u128> {
@@ -331,5 +337,280 @@ mod tests {
         let item_b = q.txs.remove(&id_a).unwrap();
         q.retry(id_a, item_b);
         assert_eq!(q.txs.get(&id_a).unwrap().ttl, orig_ttl - 1);
+    }
+
+    fn make_tx_with_lls(
+        acct: u8,
+        seq: u32,
+        fee_drops: u64,
+        last_ledger_seq: Option<u32>,
+    ) -> (Hash256, STObject, Vec<u8>) {
+        let mut obj = STObject::new();
+        obj.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+            .unwrap();
+        obj.set_account(sf::ACCOUNT, AccountId([acct; 20])).unwrap();
+        obj.set_u32(sf::SEQUENCE, seq).unwrap();
+        obj.set_amount(sf::FEE, STAmount::xrp(fee_drops).unwrap())
+            .unwrap();
+        if let Some(lls) = last_ledger_seq {
+            obj.set_u32(sf::LAST_LEDGER_SEQUENCE, lls).unwrap();
+        }
+        let raw = serialize(&obj).unwrap();
+        let mut id = [0u8; 32];
+        id[0] = acct;
+        id[1..5].copy_from_slice(&seq.to_be_bytes());
+        id[5..13].copy_from_slice(&fee_drops.to_be_bytes());
+        if let Some(lls) = last_ledger_seq {
+            id[13..17].copy_from_slice(&lls.to_be_bytes());
+        }
+        (Hash256(id), obj, raw)
+    }
+
+    #[test]
+    fn fee_level_calculation_monotonicity_and_overflow_freedom() {
+        // Test fee_level across normal and extreme fee/base values including u64::MAX.
+        for base_drops in [0u64, 1, 10, 1_000, u64::MAX / 2, u64::MAX] {
+            let fees = FeeSettings {
+                base_drops,
+                ..FeeSettings::default()
+            };
+            let view = OpenView::genesis(Rules::default(), fees, false);
+            let mut prev_level = 0u128;
+            for drops in [0u64, 1, 10, 100, 10_000, 1_000_000, u64::MAX / 2, u64::MAX] {
+                let mut tx = STObject::new();
+                tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
+                    .unwrap();
+                tx.set_account(sf::ACCOUNT, AccountId([1u8; 20])).unwrap();
+                tx.set_u32(sf::SEQUENCE, 1).unwrap();
+                tx.set_amount(
+                    sf::FEE,
+                    STAmount::Xrp {
+                        drops,
+                        negative: false,
+                    },
+                )
+                .unwrap();
+                let level = TxQueue::fee_level(&view, &tx).expect("non-negative XRP fee");
+                assert!(
+                    level >= prev_level,
+                    "fee_level must be monotonic in drops: base={base_drops}, drops={drops}, level={level}, prev={prev_level}"
+                );
+                prev_level = level;
+            }
+        }
+
+        // Negative XRP fee must be rejected (None).
+        let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
+        let mut neg_tx = STObject::new();
+        neg_tx
+            .set_amount(
+                sf::FEE,
+                STAmount::Xrp {
+                    drops: 10,
+                    negative: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(TxQueue::fee_level(&view, &neg_tx), None);
+    }
+
+    #[test]
+    fn escalation_monotonicity_and_overflow_freedom_extreme_ranges() {
+        let mut q = TxQueue::new(false);
+
+        // 1. Exhaustive monotonicity across contiguous count = 0..=5000 for representative targets in 1..=1000
+        //    and extreme median levels including u64::MAX and u128::MAX.
+        for &median in &[
+            BASE_LEVEL,
+            BASE_LEVEL * 500,
+            u128::from(u64::MAX),
+            u128::MAX / 2,
+            u128::MAX,
+        ] {
+            q.median_level = median;
+            for &target in &[1usize, 2, 5, 10, 50, 100, 250, 500, 999, 1000] {
+                q.target = target;
+                let mut prev = 0u128;
+                for count in 0..=5000 {
+                    // Disabled escalation always yields BASE_LEVEL.
+                    assert_eq!(q.compute_open_ledger_level(count, false), BASE_LEVEL);
+
+                    let lvl = q.compute_open_ledger_level(count, true);
+                    if count <= target {
+                        assert_eq!(lvl, BASE_LEVEL);
+                    } else {
+                        assert!(
+                            lvl >= BASE_LEVEL,
+                            "escalated level fell below BASE_LEVEL: median={median}, target={target}, count={count}, lvl={lvl}"
+                        );
+                    }
+                    assert!(
+                        lvl >= prev,
+                        "open_ledger_level non-monotonic: median={median}, target={target}, count={count}, lvl={lvl}, prev={prev}"
+                    );
+                    prev = lvl;
+                }
+            }
+        }
+
+        // 2. Every target in 1..=1000 with boundary and high counts up to 5000 under u128::MAX median.
+        q.median_level = u128::MAX;
+        for target in 1..=1000 {
+            q.target = target;
+            let sample_counts = [
+                0,
+                target.saturating_sub(1),
+                target,
+                target + 1,
+                target.saturating_mul(2).min(5000),
+                5000,
+            ];
+            let mut prev = 0u128;
+            for count in sample_counts {
+                let lvl = q.compute_open_ledger_level(count, true);
+                assert!(lvl >= prev);
+                prev = lvl;
+            }
+        }
+
+        // 3. metrics() must never overflow even with base_drops = u64::MAX and median_level = u128::MAX.
+        let extreme_view = OpenView::genesis(
+            Rules::default(),
+            FeeSettings {
+                base_drops: u64::MAX,
+                ..FeeSettings::default()
+            },
+            false,
+        );
+        q.median_level = u128::MAX;
+        let m = q.metrics(&extreme_view);
+        assert_eq!(m.base_fee, u64::MAX);
+        assert_eq!(m.median_fee, u64::MAX);
+        assert_eq!(m.open_ledger_fee, u64::MAX);
+
+        // 4. update_from_closed_ledger respects floor, target_cap, and extreme fee_levels without panic.
+        q.update_from_closed_ledger(usize::MAX, vec![u128::MAX, 0, u128::MAX]);
+        assert!(q.target >= q.floor);
+        assert_eq!(q.median_level, u128::MAX);
+        assert!(q.capacity() >= MIN_CAPACITY);
+    }
+
+    #[test]
+    fn queue_capacity_cap_and_lowest_fee_eviction_preserves_per_account_sequence_order() {
+        let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
+        let mut q = TxQueue::new(false);
+        let cap = q.capacity();
+        let max_per_acct = q.max_per_account;
+
+        // Account 0 has 3 sequential txs with decreasing fees (seq 1 highest, seq 3 lowest).
+        let (a0_s1_id, a0_s1_obj, a0_s1_raw) = make_tx(0, 1, 500);
+        let (a0_s2_id, a0_s2_obj, a0_s2_raw) = make_tx(0, 2, 300);
+        let (a0_s3_id, a0_s3_obj, a0_s3_raw) = make_tx(0, 3, 100);
+        assert_eq!(q.enqueue(&view, a0_s1_id, &a0_s1_obj, a0_s1_raw), TER::TerQueued);
+        assert_eq!(q.enqueue(&view, a0_s2_id, &a0_s2_obj, a0_s2_raw), TER::TerQueued);
+        assert_eq!(q.enqueue(&view, a0_s3_id, &a0_s3_obj, a0_s3_raw), TER::TerQueued);
+
+        // Fill remaining capacity with distinct accounts at fee = 200.
+        let mut idx = 0usize;
+        while q.txs.len() < cap {
+            let acct = ((idx / max_per_acct) + 1) as u8;
+            let seq = (idx % max_per_acct) as u32 + 1;
+            let (id, obj, raw) = make_tx(acct, seq, 200);
+            assert_eq!(q.enqueue(&view, id, &obj, raw), TER::TerQueued);
+            assert!(q.txs.len() <= cap);
+            idx += 1;
+        }
+        assert_eq!(q.txs.len(), cap);
+
+        // Enforce max_per_account: account 1 already has max_per_account entries if cap >= max_per_acct + 3.
+        let acct1_count = q
+            .txs
+            .values()
+            .filter(|t| t.identity.0 == AccountId([1u8; 20]))
+            .count();
+        assert_eq!(acct1_count, max_per_acct);
+        let (over_id, over_obj, over_raw) = make_tx(1, (max_per_acct + 1) as u32, 10_000);
+        assert_eq!(
+            q.enqueue(&view, over_id, &over_obj, over_raw),
+            TER::TelCanNotQueueFull
+        );
+        assert_eq!(q.txs.len(), cap);
+
+        // Enqueueing a higher-fee tx from a fresh account evicts the global lowest-fee entry (a0_s3, fee=100),
+        // leaving account 0's earlier sequences (seq 1, seq 2) intact.
+        let (hi_id, hi_obj, hi_raw) = make_tx(0xFE, 1, 1_000);
+        assert_eq!(q.enqueue(&view, hi_id, &hi_obj, hi_raw), TER::TerQueued);
+        assert_eq!(q.txs.len(), cap);
+        assert!(!q.txs.contains_key(&a0_s3_id), "lowest-fee tx must be evicted");
+        assert!(q.txs.contains_key(&a0_s1_id), "earlier seq 1 must remain");
+        assert!(q.txs.contains_key(&a0_s2_id), "earlier seq 2 must remain");
+
+        // Same-account same-sequence fee bump (>125%) replaces seq 2 without disturbing seq 1.
+        let (a0_s2_low_id, a0_s2_low_obj, a0_s2_low_raw) = make_tx(0, 2, 375);
+        assert_eq!(
+            q.enqueue(&view, a0_s2_low_id, &a0_s2_low_obj, a0_s2_low_raw),
+            TER::TelCanNotQueueFee
+        );
+        let (a0_s2_hi_id, a0_s2_hi_obj, a0_s2_hi_raw) = make_tx(0, 2, 400);
+        assert_eq!(
+            q.enqueue(&view, a0_s2_hi_id, &a0_s2_hi_obj, a0_s2_hi_raw),
+            TER::TerQueued
+        );
+        assert!(!q.txs.contains_key(&a0_s2_id));
+        assert!(q.txs.contains_key(&a0_s2_hi_id));
+        assert_eq!(q.txs.len(), cap);
+
+        // Drain returns account 0's remaining transactions in sequence order (seq 1 fee=500 before seq 2 fee=400).
+        let drained = q.drain(&view);
+        assert_eq!(drained.len(), cap);
+        let acct0_seqs: Vec<u32> = drained
+            .iter()
+            .filter(|(_, item, _)| item.identity.0 == AccountId([0u8; 20]))
+            .map(|(_, _, tx)| tx.get_u32(&sf::SEQUENCE).unwrap())
+            .collect();
+        assert_eq!(acct0_seqs, vec![1, 2]);
+    }
+
+    #[test]
+    fn duplicate_tx_hash_and_ttl_and_last_ledger_sequence_expiration() {
+        let view = OpenView::genesis(Rules::default(), FeeSettings::default(), false);
+        let mut q = TxQueue::new(false);
+
+        let (id, obj, raw) = make_tx_with_lls(7, 1, 100, Some(view.seq() + 5));
+        assert_eq!(q.enqueue(&view, id, &obj, raw.clone()), TER::TerQueued);
+        assert_eq!(q.txs.len(), 1);
+        let initial_level = q.txs.get(&id).unwrap().level;
+
+        // Duplicate tx hash is idempotent: returns TerQueued without duplicating or mutating existing entry.
+        let (_, diff_obj, diff_raw) = make_tx_with_lls(7, 1, 9_999, Some(view.seq() + 5));
+        assert_eq!(q.enqueue(&view, id, &diff_obj, diff_raw), TER::TerQueued);
+        assert_eq!(q.txs.len(), 1);
+        assert_eq!(q.txs.get(&id).unwrap().level, initial_level);
+        assert_eq!(q.txs.get(&id).unwrap().ttl, RETRIES);
+
+        // LastLedgerSequence <= current view.seq() is rejected at enqueue.
+        let (exp_id, exp_obj, exp_raw) = make_tx_with_lls(8, 1, 100, Some(view.seq()));
+        assert_eq!(
+            q.enqueue(&view, exp_id, &exp_obj, exp_raw),
+            TER::TelCanNotQueue
+        );
+        assert_eq!(q.txs.len(), 1);
+
+        // TTL expiration: starts at RETRIES (6); RETRIES - 1 retries decrement ttl down to 1 while keeping entry,
+        // and the final retry at ttl == 1 drops the entry permanently.
+        for expected_remaining in (1..RETRIES).rev() {
+            let item = q.txs.remove(&id).unwrap();
+            q.retry(id, item);
+            let stored = q.txs.get(&id).expect("entry should remain while ttl > 1");
+            assert_eq!(stored.ttl, expected_remaining);
+        }
+        let last_item = q.txs.remove(&id).unwrap();
+        assert_eq!(last_item.ttl, 1);
+        q.retry(id, last_item);
+        assert!(
+            !q.txs.contains_key(&id),
+            "entry with ttl == 1 must expire and be dropped on retry"
+        );
+        assert!(q.txs.is_empty());
     }
 }
