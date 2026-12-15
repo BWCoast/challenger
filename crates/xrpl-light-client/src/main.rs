@@ -919,7 +919,7 @@ async fn main() {
          Callsign:   {} (id: {})\n  \
          JSON-RPC:   {rpc_url}  (POST / or /rpc)\n  \
          Health:     {rpc_url}/health\n  \
-         Methods:    server_info, server_state, fee, ping, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, verify_witness\n  \
+         Methods:    server_info, server_state, fee, ping, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, tx_set, verify_witness\n  \
          Quick test: curl -s {rpc_url} -H 'Content-Type: application/json' -d '{{\"method\":\"server_info\",\"params\":[{{}}]}}'\n",
         config.network.as_str(),
         identity.callsign,
@@ -1438,30 +1438,34 @@ async fn fetch_raw_ledger_data(
     Err(last_err)
 }
 
+/// Fetches and proves the transaction set of `target` from connected peers.
+async fn fetch_proven_tx_set(
+    state: &Arc<ClientState>,
+    target: &LedgerHeader,
+    stats: &mut tx_set::Stats,
+) -> Result<Vec<tx_set::TxEntry>, tx_set::TxSetFail> {
+    let ledger_hash = target.hash;
+    tx_set::fetch_tx_set(target.tx_hash, &tx_set::Limits::default(), stats, |ids| {
+        let st = Arc::clone(state);
+        async move {
+            let data =
+                fetch_raw_ledger_data(&st, ledger_hash, TMLedgerInfoType::LiTxNode, ids).await?;
+            if let Some(err) = data.error {
+                return Err(format!("peer LiTxNode error: {err:?}"));
+            }
+            Ok(data.nodes)
+        }
+    })
+    .await
+}
+
 async fn fetch_ledger_txs_from_peers(
     state: &Arc<ClientState>,
     target: &LedgerHeader,
 ) -> Result<Vec<Vec<u8>>, tx_set::TxSetFail> {
     let mut stats = tx_set::Stats::default();
-    let ledger_hash = target.hash;
     let seq = target.ledger_seq;
-    let res = tx_set::fetch_tx_set(
-        target.tx_hash,
-        &tx_set::Limits::default(),
-        &mut stats,
-        |ids| {
-            let st = Arc::clone(state);
-            async move {
-                let data = fetch_raw_ledger_data(&st, ledger_hash, TMLedgerInfoType::LiTxNode, ids)
-                    .await?;
-                if let Some(err) = data.error {
-                    return Err(format!("peer LiTxNode error: {err:?}"));
-                }
-                Ok(data.nodes)
-            }
-        },
-    )
-    .await;
+    let res = fetch_proven_tx_set(state, target, &mut stats).await;
     match &res {
         Ok(entries) => debug!(seq, txs = entries.len(), %stats, "tx_set proven"),
         Err(e) => warn!(seq, error = %e, %stats, "stateless-verify: failed to fetch tx_set"),
@@ -2168,11 +2172,12 @@ async fn rpc_handler(
         "ledger_entry" => handle_ledger_entry(&state, &param).await,
         "submit" => handle_submit(&state, &param).await,
         "tx" => handle_tx(&state, &param).await,
+        "tx_set" => handle_tx_set(&state, &param).await,
         "verify_witness" => handle_verify_witness(&state, &param).await,
         other => rpc_err(
             "unknownCmd",
             &format!(
-                "unsupported method '{other}' (supported: ping, fee, server_info, server_state, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, verify_witness)"
+                "unsupported method '{other}' (supported: ping, fee, server_info, server_state, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, tx_set, verify_witness)"
             ),
         ),
     }
@@ -2558,6 +2563,56 @@ async fn handle_ledger(state: &Arc<ClientState>, param: &Value) -> Response {
                     "quorum_validated": validated,
                 }
             }
+        }),
+    )
+}
+
+async fn handle_tx_set(state: &Arc<ClientState>, param: &Value) -> Response {
+    let selector = match parse_ledger_selector(param) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let header = {
+        let v = state.verifier.read().await;
+        let hash = match resolve_state_target_ledger(
+            &v,
+            selector,
+            unix_now_secs(),
+            state.config.max_tip_age_secs,
+        ) {
+            Ok(h) => h,
+            Err(resp) => return resp,
+        };
+        let Some(header) = v.header_by_hash(&hash).cloned() else {
+            return rpc_err("lgrNotFound", "verified ledger header not available yet");
+        };
+        if !v.is_quorum_validated(&header.hash) {
+            return rpc_err(
+                "lgrNotFound",
+                "requested ledger has not reached 80% UNL quorum",
+            );
+        }
+        header
+    };
+
+    let mut stats = tx_set::Stats::default();
+    let entries = match fetch_proven_tx_set(state, &header, &mut stats).await {
+        Ok(entries) => entries,
+        Err(e) => return rpc_err("txSetUnavailable", &e.to_string()),
+    };
+    let validated = true;
+    json_response(
+        StatusCode::OK,
+        json!({
+            "result": tx_set::tx_set_success_json(
+                header.ledger_seq,
+                &header.hash,
+                &header.tx_hash,
+                header.close_time,
+                validated,
+                &entries,
+                &stats,
+            )
         }),
     )
 }
@@ -3961,5 +4016,66 @@ mod tests {
         h.append(header::CONTENT_TYPE, "application/json".parse().unwrap());
         h.append(header::CONTENT_TYPE, "text/plain".parse().unwrap());
         assert!(validate_http_request_headers(&h, listen, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn tx_set_rpc_without_a_quorum_header_does_not_fetch() {
+        use axum::body::to_bytes;
+
+        let cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        let verifier = LightVerifier::new(&cfg.publisher_key).unwrap();
+        let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let overlay_cfg = OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
+        let (overlay, _rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let proposer = stateless::StatelessProposer::new(false, None, Some(0)).unwrap();
+        let mesh_metrics = Arc::new(mesh_relay::MeshMetrics::from_config(
+            &mesh_relay::MeshConfig::default(),
+        ));
+        let state = Arc::new(ClientState {
+            config: cfg,
+            overlay,
+            verifier: RwLock::new(verifier),
+            proposer: Mutex::new(proposer),
+            verify_stats: StatelessVerifyStats::new(false),
+            pending_proofs: Mutex::new(HashMap::new()),
+            cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
+            pending_raw_ledger_data: Arc::new(Mutex::new(HashMap::new())),
+            next_cookie: AtomicU64::new(1),
+            proof_rr: AtomicUsize::new(0),
+            discovered_peers: Mutex::new(VecDeque::new()),
+            rpc_requests: AtomicU64::new(0),
+            started_at: Instant::now(),
+            ledger_tx: tokio::sync::broadcast::channel(16).0,
+            last_broadcast_seq: AtomicU32::new(0),
+            fee_cache: RwLock::new(None),
+            fee_fetch_lock: Mutex::new(()),
+            account_objects_sem: tokio::sync::Semaphore::new(4),
+            object_proof_sem: tokio::sync::Semaphore::new(16),
+            recent_submits: Mutex::new(HashMap::new()),
+            mesh_metrics: Arc::clone(&mesh_metrics),
+            mesh_controller: Arc::new(mesh_relay::MeshRelayController::new(
+                mesh_relay::MeshConfig::default(),
+                "TxSet-Test".to_owned(),
+                mesh_metrics,
+            )),
+        });
+
+        let body_json = |resp: Response| async move {
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+
+        let tip = body_json(handle_tx_set(&state, &json!({})).await).await;
+        assert_eq!(tip["result"]["error"], "noCurrent");
+
+        let missing = body_json(handle_tx_set(&state, &json!({ "ledger_index": 1 })).await).await;
+        assert_eq!(missing["result"]["error"], "lgrNotFound");
+
+        let bad = body_json(handle_tx_set(&state, &json!({ "ledger_hash": "zz" })).await).await;
+        assert_eq!(bad["result"]["error"], "invalidParams");
+
+        let ws = wallet_ws::dispatch_wallet_command(&state, "tx_set", &json!({})).await;
+        assert_eq!(ws["error"], "noCurrent");
     }
 }

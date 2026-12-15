@@ -26,6 +26,7 @@ curl -s http://127.0.0.1:5005/ \
 - `account_info` — locally verified 16-way SHAMap Merkle proof for `AccountRoot` (`Balance`, `Sequence`, `OwnerCount`, `Flags`)
 - `ledger_entry` — locally verified 16-way SHAMap Merkle proof for any 32-byte `index` keylet
 - `tx` — locally verified 16-way SHAMap `transaction_hash` inclusion proof for transaction finality
+- `tx_set` — raw transaction and metadata bytes for one quorum-validated ledger (`tx_blob` and `meta_blob` hex)
 - `submit` — broadcast a pre-signed `tx_blob` directly to connected XRPL P2P hubs (`TMTransaction`)
 - `verify_witness` — verify a stateless state transition (`base_account_hash`, `LiAsNode` `proofs`, `mutations`, `expected_post_account_hash`) in memory via `xrpl_shamap::SparseSHAMap`
 

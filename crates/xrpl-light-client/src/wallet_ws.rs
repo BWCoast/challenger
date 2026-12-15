@@ -41,8 +41,9 @@ use xrpl_tx_engine::Keylet;
 
 use crate::{
     fetch_verified_proof_from_peers, handle_account_info, handle_ledger, handle_ledger_entry,
-    handle_server_info, handle_submit, handle_tx, handle_verify_witness, parse_ledger_selector,
-    resolve_state_target_ledger, rpc_err, unix_now_secs, ClientState, PeerProofFailure,
+    handle_server_info, handle_submit, handle_tx, handle_tx_set, handle_verify_witness,
+    parse_ledger_selector, resolve_state_target_ledger, rpc_err, unix_now_secs, ClientState,
+    PeerProofFailure,
 };
 
 /// Default bind address for `--wallet-ws`.
@@ -700,12 +701,13 @@ pub(crate) async fn dispatch_wallet_command(
         "ledger_entry" => response_to_result(handle_ledger_entry(state, param).await).await,
         "submit" => response_to_result(handle_submit(state, param).await).await,
         "tx" => response_to_result(handle_tx(state, param).await).await,
+        "tx_set" => response_to_result(handle_tx_set(state, param).await).await,
         "verify_witness" => response_to_result(handle_verify_witness(state, param).await).await,
         other => json!({
             "status": "error",
             "error": "unknownCmd",
             "error_message": format!(
-                "unsupported command '{other}' (supported: ping, fee, server_info, server_state, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, subscribe, unsubscribe, verify_witness)"
+                "unsupported command '{other}' (supported: ping, fee, server_info, server_state, ledger, ledger_closed, ledger_current, account_info, account_objects, account_lines, ledger_entry, submit, tx, tx_set, subscribe, unsubscribe, verify_witness)"
             )
         }),
     }
