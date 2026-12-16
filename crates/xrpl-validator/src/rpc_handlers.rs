@@ -348,6 +348,7 @@ impl NodeRuntime {
                 "converge_time_s": (cinfo.prev_round_ms as f64) / 1000.0,
                 "proposers": cinfo.peer_proposals,
             },
+            "load_factor": 1,
             "network_id": self.cfg.network_id.unwrap_or(0),
             "peers": peers,
             "pubkey_node": self.cfg.node_public_key.to_base58(),

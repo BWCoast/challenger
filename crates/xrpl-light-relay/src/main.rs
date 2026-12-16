@@ -3968,31 +3968,71 @@ async fn handle_rippled_rpc(
         "server_info" | "server_state" => {
             let peers = state.overlay.peer_count().await;
             let uptime = state.started_at.elapsed().as_secs();
+            let validation_quorum = state.edge_verifier.read().await.quorum_required();
             let tip = latest_quorum_ledger_info(state).await;
-            let (seq, hash_hex) = tip
+            let (seq, hash_hex, close_time) = tip
                 .as_ref()
-                .map(|(h, s, _)| (*s, hex::encode_upper(h.as_bytes())))
-                .unwrap_or((0, String::new()));
+                .map(|(h, s, raw_hdr)| {
+                    let ct = xrpl_light_core::decode_header_bytes(raw_hdr)
+                        .ok()
+                        .map(|hdr| hdr.close_time)
+                        .unwrap_or(0);
+                    (*s, hex::encode_upper(h.as_bytes()), ct)
+                })
+                .unwrap_or((0, String::new(), 0));
             let network_id = state.config.network.network_id().unwrap_or(0);
-            let info = serde_json::json!({
-                "build_version": "challenger-light-relay-0.1",
-                "complete_ledgers": if seq > 0 { format!("{seq}") } else { "empty".to_owned() },
-                "network_id": network_id,
-                "peers": peers,
-                "server_state": if seq > 0 { "full" } else { "connected" },
-                "uptime": uptime,
-                "validated_ledger": {
-                    "age": 2,
-                    "base_fee_xrp": 0.00001,
-                    "hash": hash_hex,
-                    "reserve_base_xrp": 1.0,
-                    "reserve_inc_xrp": 0.2,
-                    "seq": seq,
-                }
-            });
-            if cmd == "server_state" {
-                ok(serde_json::json!({ "state": info }))
+            let complete_ledgers = if seq > 0 {
+                format!("{seq}")
             } else {
+                "empty".to_owned()
+            };
+            let server_state_str = if seq > 0 { "full" } else { "connected" };
+            if cmd == "server_state" {
+                let state_obj = serde_json::json!({
+                    "build_version": "challenger-light-relay-0.1",
+                    "complete_ledgers": complete_ledgers,
+                    "io_latency_ms": 1,
+                    "load_base": 256,
+                    "load_factor": 256,
+                    "load_factor_fee_escalation": 256,
+                    "load_factor_fee_queue": 256,
+                    "load_factor_fee_reference": 256,
+                    "load_factor_server": 256,
+                    "network_id": network_id,
+                    "peers": peers,
+                    "server_state": server_state_str,
+                    "uptime": uptime,
+                    "validated_ledger": {
+                        "base_fee": 10,
+                        "close_time": close_time,
+                        "hash": hash_hex,
+                        "reserve_base": 1_000_000,
+                        "reserve_inc": 200_000,
+                        "seq": seq,
+                    },
+                    "validation_quorum": validation_quorum,
+                });
+                ok(serde_json::json!({ "state": state_obj }))
+            } else {
+                let info = serde_json::json!({
+                    "build_version": "challenger-light-relay-0.1",
+                    "complete_ledgers": complete_ledgers,
+                    "io_latency_ms": 1,
+                    "load_factor": 1,
+                    "network_id": network_id,
+                    "peers": peers,
+                    "server_state": server_state_str,
+                    "uptime": uptime,
+                    "validated_ledger": {
+                        "age": 2,
+                        "base_fee_xrp": 0.00001,
+                        "hash": hash_hex,
+                        "reserve_base_xrp": 1.0,
+                        "reserve_inc_xrp": 0.2,
+                        "seq": seq,
+                    },
+                    "validation_quorum": validation_quorum,
+                });
                 ok(serde_json::json!({ "info": info }))
             }
         }
@@ -4526,9 +4566,14 @@ fn try_sync_ws_cheap_cache(
 }
 
 async fn refresh_cheap_rpc_snapshot(state: &Arc<AppState>) -> Option<CheapRpcSnapshot> {
-    let (h, seq, _) = latest_quorum_ledger_info(state).await?;
+    let (h, seq, raw_hdr) = latest_quorum_ledger_info(state).await?;
     let peers = state.overlay.peer_count().await;
     let uptime = state.started_at.elapsed().as_secs();
+    let validation_quorum = state.edge_verifier.read().await.quorum_required();
+    let close_time = xrpl_light_core::decode_header_bytes(&raw_hdr)
+        .ok()
+        .map(|hdr| hdr.close_time)
+        .unwrap_or(0);
     let hash_hex = hex::encode_upper(h.as_bytes());
     let ledger_current = Arc::new(format!("{{\"ledger_current_index\":{}}}", seq + 1));
     let ledger_closed = Arc::new(format!(
@@ -4536,10 +4581,13 @@ async fn refresh_cheap_rpc_snapshot(state: &Arc<AppState>) -> Option<CheapRpcSna
     ));
     let network_id = state.config.network.network_id().unwrap_or(0);
     let info_json = format!(
-        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"age\":2,\"base_fee_xrp\":0.00001,\"hash\":\"{hash_hex}\",\"reserve_base_xrp\":1.0,\"reserve_inc_xrp\":0.2,\"seq\":{seq}}}}}"
+        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"io_latency_ms\":1,\"load_factor\":1,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"age\":2,\"base_fee_xrp\":0.00001,\"hash\":\"{hash_hex}\",\"reserve_base_xrp\":1.0,\"reserve_inc_xrp\":0.2,\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}"
+    );
+    let state_json = format!(
+        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"io_latency_ms\":1,\"load_base\":256,\"load_factor\":256,\"load_factor_fee_escalation\":256,\"load_factor_fee_queue\":256,\"load_factor_fee_reference\":256,\"load_factor_server\":256,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"base_fee\":10,\"close_time\":{close_time},\"hash\":\"{hash_hex}\",\"reserve_base\":1000000,\"reserve_inc\":200000,\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}"
     );
     let server_info = Arc::new(format!("{{\"info\":{info_json}}}"));
-    let server_state = Arc::new(format!("{{\"state\":{info_json}}}"));
+    let server_state = Arc::new(format!("{{\"state\":{state_json}}}"));
     let snap = CheapRpcSnapshot {
         ledger_current: Arc::clone(&ledger_current),
         ledger_closed: Arc::clone(&ledger_closed),
