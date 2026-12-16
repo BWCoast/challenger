@@ -81,6 +81,20 @@ test('a stale relay is skipped in favor of a current one', async () => {
   assert.equal(calls[0].url.origin, community.url)
 })
 
+test('/ws and /light route light-proof WebSockets to non-parity community relays', async () => {
+  const lightOnly = { ...community, id: 'comm-sa', url: 'https://sa.example', region: 'sa-east', rpc_parity: false }
+  const { send, calls } = await fixture([lightOnly])
+  const wsResp = await send('/ws', { headers: { Upgrade: 'websocket', 'CF-Connecting-IP': '192.0.2.9' } })
+  assert.equal(wsResp, upgrade)
+  assert.equal(calls[0].url.href, 'https://sa.example/ws')
+  assert.equal(calls[0].headers.has('X-Challenger-Edge-Key'), false)
+
+  const lightResp = await send('/light', { headers: { Upgrade: 'websocket', 'CF-Connecting-IP': '192.0.2.9' } })
+  assert.equal(lightResp, upgrade)
+  assert.equal(calls[1].url.href, 'https://sa.example/ws')
+  assert.equal(calls[1].headers.has('X-Challenger-Edge-Key'), false)
+})
+
 test('temporary failure retries a distinct relay', async () => {
   const { connect, calls } = await fixture(undefined, n => n === 1 ? new Response(null, { status: 503 }) : upgrade)
   assert.equal(await connect(), upgrade)

@@ -888,6 +888,40 @@ fn parse_fee_field(node: &Value, drops_key: &str, legacy_key: &str) -> Option<u6
     None
 }
 
+/// Formats the `fee` RPC payload from verified `FeeSettings` base fee drops.
+///
+/// Reports `open_ledger_fee` and `median_fee` equal to `base_fee` at reference level `256`
+/// so `drops` and `levels` always satisfy `toDrops(level, base_fee)` without a fabricated
+/// 1.2x markup (CARD-25).
+fn build_fee_response(tip_seq: u32, base_fee: u64, verified: bool) -> Value {
+    let base_fee = base_fee.max(10);
+    let base_str = base_fee.to_string();
+    json!({
+        "status": "success",
+        "current_ledger_size": "0",
+        "current_queue_size": "0",
+        "drops": {
+            "base_fee": base_str,
+            "median_fee": base_str,
+            "minimum_fee": base_str,
+            "open_ledger_fee": base_str,
+        },
+        "expected_ledger_size": "1000",
+        "ledger_current_index": tip_seq.saturating_add(1),
+        "levels": {
+            "median_level": "256",
+            "minimum_level": "256",
+            "open_ledger_level": "256",
+            "reference_level": "256",
+        },
+        "max_queue_size": "2000",
+        "challenger_proof": {
+            "verified_locally": verified,
+            "source": if verified { "shamap_fee_settings" } else { "default_fallback" },
+        }
+    })
+}
+
 /// Rippled-compatible `fee` command backed by cached SHAMap-verified `FeeSettings`.
 pub(crate) async fn handle_fee_value(state: &Arc<ClientState>) -> Value {
     let tip_seq = state
@@ -904,31 +938,7 @@ pub(crate) async fn handle_fee_value(state: &Arc<ClientState>) -> Value {
         });
     };
     let (base_fee, _reserve_base, _reserve_inc, verified) = get_cached_fee_settings(state).await;
-    let open_fee = ((base_fee.saturating_mul(12)).saturating_add(9) / 10).max(10);
-    json!({
-        "status": "success",
-        "current_ledger_size": "0",
-        "current_queue_size": "0",
-        "drops": {
-            "base_fee": base_fee.to_string(),
-            "median_fee": open_fee.to_string(),
-            "minimum_fee": base_fee.to_string(),
-            "open_ledger_fee": open_fee.to_string(),
-        },
-        "expected_ledger_size": "1000",
-        "ledger_current_index": tip_seq.saturating_add(1),
-        "levels": {
-            "median_level": "256",
-            "minimum_level": "256",
-            "open_ledger_level": "256",
-            "reference_level": "256",
-        },
-        "max_queue_size": "2000",
-        "challenger_proof": {
-            "verified_locally": verified,
-            "source": if verified { "shamap_fee_settings" } else { "default_fallback" },
-        }
-    })
+    build_fee_response(tip_seq, base_fee, verified)
 }
 
 /// Rippled-compatible `server_state` command (required by `xrpl.js` / Xaman / Crossmark).
@@ -1754,5 +1764,19 @@ mod tests {
             Some("127.0.0.1:6006".parse().unwrap())
         );
         assert_eq!(cfg3.tui, Some(false));
+    }
+
+    #[test]
+    fn fee_response_matches_base_fee_without_markup() {
+        let resp = build_fee_response(109_000_000, 10, true);
+        assert_eq!(resp["status"], "success");
+        assert_eq!(resp["drops"]["base_fee"], "10");
+        assert_eq!(resp["drops"]["minimum_fee"], "10");
+        assert_eq!(resp["drops"]["open_ledger_fee"], "10");
+        assert_eq!(resp["drops"]["median_fee"], "10");
+        assert_eq!(resp["levels"]["reference_level"], "256");
+        assert_eq!(resp["levels"]["open_ledger_level"], "256");
+        assert_eq!(resp["levels"]["median_level"], "256");
+        assert_eq!(resp["challenger_proof"]["verified_locally"], true);
     }
 }

@@ -627,7 +627,9 @@ export default {
       (request.headers.get("Upgrade") || "").toLowerCase() === "websocket";
     const targetPath = isWs && (url.pathname === "/" || url.pathname === "")
       ? "/rpc"
-      : url.pathname;
+      : isWs && url.pathname === "/light"
+        ? "/ws"
+        : url.pathname;
 
     if (isWs) {
       if (targetPath !== "/rpc" && targetPath !== "/ws") {
