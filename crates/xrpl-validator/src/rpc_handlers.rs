@@ -339,7 +339,7 @@ impl NodeRuntime {
             })
             .unwrap_or_else(|| "none".to_owned());
 
-        let mut info = json!({
+        let info = json!({
             "build_version": format!("challenger-{}", env!("CARGO_PKG_VERSION")),
             "complete_ledgers": self.ledger_mgr.complete_ledgers(),
             "hostid": "xrpl-validator",
@@ -348,6 +348,7 @@ impl NodeRuntime {
                 "converge_time_s": (cinfo.prev_round_ms as f64) / 1000.0,
                 "proposers": cinfo.peer_proposals,
             },
+            "network_id": self.cfg.network_id.unwrap_or(0),
             "peers": peers,
             "pubkey_node": self.cfg.node_public_key.to_base58(),
             "pubkey_validator": pubkey_validator,
@@ -365,11 +366,6 @@ impl NodeRuntime {
             "validation_quorum": self.engine.validation_tracker().quorum(),
             "quorum": self.engine.validation_tracker().quorum(),
         });
-        if let Some(nid) = self.cfg.network_id {
-            if let Some(obj) = info.as_object_mut() {
-                obj.insert("network_id".to_owned(), json!(nid));
-            }
-        }
 
         json!({
             "status": "success",
@@ -386,7 +382,7 @@ impl NodeRuntime {
         let cinfo = self.engine.consensus_info();
         let server_state = self.server_state_str(peers, val_seq);
 
-        let mut state = json!({
+        let state = json!({
             "build_version": format!("challenger-{}", env!("CARGO_PKG_VERSION")),
             "complete_ledgers": self.ledger_mgr.complete_ledgers(),
             "io_latency_ms": 0,
@@ -396,6 +392,7 @@ impl NodeRuntime {
             },
             "load_base": 256,
             "load_factor": 256,
+            "network_id": self.cfg.network_id.unwrap_or(0),
             "peers": peers,
             "pubkey_node": self.cfg.node_public_key.to_base58(),
             "server_state": server_state,
@@ -410,11 +407,6 @@ impl NodeRuntime {
             },
             "validation_quorum": self.engine.validation_tracker().quorum(),
         });
-        if let Some(nid) = self.cfg.network_id {
-            if let Some(obj) = state.as_object_mut() {
-                obj.insert("network_id".to_owned(), json!(nid));
-            }
-        }
         json!({
             "status": "success",
             "state": state,
