@@ -3973,9 +3973,11 @@ async fn handle_rippled_rpc(
                 .as_ref()
                 .map(|(h, s, _)| (*s, hex::encode_upper(h.as_bytes())))
                 .unwrap_or((0, String::new()));
+            let network_id = state.config.network.network_id().unwrap_or(0);
             let info = serde_json::json!({
                 "build_version": "challenger-light-relay-0.1",
                 "complete_ledgers": if seq > 0 { format!("{seq}") } else { "empty".to_owned() },
+                "network_id": network_id,
                 "peers": peers,
                 "server_state": if seq > 0 { "full" } else { "connected" },
                 "uptime": uptime,
@@ -4532,8 +4534,9 @@ async fn refresh_cheap_rpc_snapshot(state: &Arc<AppState>) -> Option<CheapRpcSna
     let ledger_closed = Arc::new(format!(
         "{{\"ledger_hash\":\"{hash_hex}\",\"ledger_index\":{seq}}}"
     ));
+    let network_id = state.config.network.network_id().unwrap_or(0);
     let info_json = format!(
-        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"age\":2,\"base_fee_xrp\":0.00001,\"hash\":\"{hash_hex}\",\"reserve_base_xrp\":1.0,\"reserve_inc_xrp\":0.2,\"seq\":{seq}}}}}"
+        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"age\":2,\"base_fee_xrp\":0.00001,\"hash\":\"{hash_hex}\",\"reserve_base_xrp\":1.0,\"reserve_inc_xrp\":0.2,\"seq\":{seq}}}}}"
     );
     let server_info = Arc::new(format!("{{\"info\":{info_json}}}"));
     let server_state = Arc::new(format!("{{\"state\":{info_json}}}"));

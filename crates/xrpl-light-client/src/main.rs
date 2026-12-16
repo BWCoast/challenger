@@ -2396,6 +2396,7 @@ async fn handle_server_info(state: &Arc<ClientState>) -> Response {
                     "complete_ledgers": complete_ledgers,
                     "load_factor": 1,
                     "network": state.config.network.as_str(),
+                    "network_id": state.config.network.tx_network_id(),
                     "peers": peers,
                     "server_state": if validated_ledger.is_some() { "full" } else { "syncing" },
                     "trust_model": "zero-trust-local",

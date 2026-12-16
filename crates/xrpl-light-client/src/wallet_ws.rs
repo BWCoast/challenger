@@ -975,6 +975,7 @@ pub(crate) async fn handle_server_state_value(state: &Arc<ClientState>) -> Value
             "load_factor_fee_queue": 256,
             "load_factor_fee_reference": 256,
             "load_factor_server": 256,
+            "network_id": state.config.network.tx_network_id(),
             "peers": peers,
             "server_state": if tip.is_some() { "full" } else { "syncing" },
             "uptime": state.started_at.elapsed().as_secs(),
