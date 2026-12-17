@@ -1296,13 +1296,21 @@ impl ConsensusEngine {
         let net_seq = preferred.map(|(s, _)| s);
 
         if net_lgr != self.prev_ledger_id || self.prev_ledger.hash256() != self.prev_ledger_id {
-            if net_lgr != self.prev_ledger_id || self.mode != ConsensusMode::WrongLedger {
+            if self.mode != ConsensusMode::WrongLedger {
                 warn!(
                     current = %self.prev_ledger.hash256(),
                     preferred = %net_lgr,
+                    preferred_seq = ?net_seq,
                     phase = %self.phase(),
                     mode = %self.mode,
-                    "wrong ledger detected"
+                    "local ledger differs from network consensus — switching to preferred ledger"
+                );
+            } else if net_lgr != self.prev_ledger_id {
+                info!(
+                    current = %self.prev_ledger.hash256(),
+                    preferred = %net_lgr,
+                    preferred_seq = ?net_seq,
+                    "catching up to newer network ledger (normal during sync)"
                 );
             } else {
                 debug!(
