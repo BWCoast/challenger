@@ -144,20 +144,21 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
     .brand-left {
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 8px;
       font-family: var(--display);
       font-weight: 700;
-      font-size: 14.5px;
-      letter-spacing: 0.02em;
+      font-size: 13px;
+      letter-spacing: 0.04em;
       text-transform: uppercase;
       min-width: 0;
     }
     .brand-logo {
-      width: 24px;
-      height: 24px;
+      width: 22px;
+      height: 22px;
       border-radius: 6px;
       object-fit: cover;
       display: block;
+      flex-shrink: 0;
       box-shadow: 0 0 14px var(--accent-glow);
     }
     .theme-btn {
@@ -165,9 +166,10 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
       border: 1px solid var(--border);
       color: var(--muted);
       border-radius: 6px;
-      padding: 3px 7px;
-      font-size: 10.5px;
+      padding: 3px 6px;
+      font-size: 10px;
       cursor: pointer;
+      flex-shrink: 0;
     }
     .theme-btn:hover { color: var(--text); border-color: var(--border-strong); }
 
