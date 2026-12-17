@@ -138,17 +138,19 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 2px 6px;
+      gap: 8px;
+      padding: 2px 4px;
     }
     .brand-left {
       display: flex;
       align-items: center;
-      gap: 9px;
+      gap: 7px;
       font-family: var(--display);
       font-weight: 700;
-      font-size: 18px;
-      letter-spacing: 0.04em;
+      font-size: 14.5px;
+      letter-spacing: 0.02em;
       text-transform: uppercase;
+      min-width: 0;
     }
     .brand-logo {
       width: 24px;
