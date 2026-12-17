@@ -1599,7 +1599,9 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         match transactor.do_apply(&mut apply_ctx) {
             Ok(ter) => ter,
             Err(TxEngineError::Codec(
-                xrpl_codec::CodecError::AmountOverflow | xrpl_codec::CodecError::InvalidAmount(_),
+                xrpl_codec::CodecError::AmountOverflow
+                | xrpl_codec::CodecError::InvalidAmount(_)
+                | xrpl_codec::CodecError::VlLengthTooLarge(_),
             )) => TER::TefException,
             Err(e) => return Err(e),
         }
@@ -1753,7 +1755,20 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     }
 
     let commit = sandbox.into_commit();
-    commit.apply_to_open_view_with_bytes(open_view, tx, tx_id, raw_tx, result, parent_batch_id)
+    match commit.apply_to_open_view_with_bytes(open_view, tx, tx_id, raw_tx, result, parent_batch_id)
+    {
+        Ok(apply_result) => Ok(apply_result),
+        // Match `rippled::Transactor::operator()` exception boundary: a single tx whose
+        // serialized metadata exceeds `MAX_VL_LEN` (918,744 bytes) fails per-transaction with
+        // `tefEXCEPTION` (leaving `open_view` untouched) rather than aborting the ledger close.
+        Err(TxEngineError::Codec(xrpl_codec::CodecError::VlLengthTooLarge(_))) => Ok(ApplyResult {
+            ter: TER::TefException,
+            applied: false,
+            meta: None,
+            tx_id,
+        }),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -1780,6 +1795,58 @@ mod tests {
             ctx.view.update(key.key, sle)?;
             Ok(TER::TesSuccess)
         }
+    }
+
+    struct OversizeMetaTx;
+
+    impl Transactor for OversizeMetaTx {
+        fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+            // Insert 200 synthetic objects each carrying a 5,000-byte VL field (> 1,000,000 bytes
+            // total metadata, exceeding `MAX_VL_LEN = 918_744` while staying far below
+            // `K_OVERSIZE_META_DATA_CAP = 5_200` entries).
+            let blob = vec![0xABu8; 5_000];
+            for i in 0u32..200 {
+                let mut key_bytes = [0u8; 32];
+                key_bytes[..4].copy_from_slice(&i.to_be_bytes());
+                key_bytes[31] = 0xEE;
+                let key = Hash256::from_bytes(key_bytes);
+                let mut sle = STObject::new();
+                sle.set_u16(
+                    sf::LEDGER_ENTRY_TYPE,
+                    xrpl_codec::LedgerEntryType::AccountRoot.as_u16(),
+                )?;
+                sle.set_vl(sf::DOMAIN, blob.clone())?;
+                ctx.view.insert(key, sle)?;
+            }
+            Ok(TER::TesSuccess)
+        }
+    }
+
+    #[test]
+    fn oversized_metadata_maps_to_tef_exception_without_mutating_open_view() {
+        let (open_view, tx, acct) = make_setup();
+        // Closed-ledger view (without ENFORCE_INVARIANTS so synthetic objects reach metadata VL
+        // encoding directly) so `build_metadata` -> `write_vl` hits `VlLengthTooLarge`.
+        let mut view = OpenView::genesis(Rules::default(), open_view.fees().clone(), false);
+        let sle = create_account_root(acct, 100_000_000, 1).unwrap();
+        view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+        view.header_mut().drops = 100_000_000;
+        view.header_mut().ledger_seq = 2;
+
+        let drops_before = view.header().drops;
+        let bal_before = read_account(&view, &acct).unwrap().unwrap();
+
+        let res =
+            apply_with_transactor(&OversizeMetaTx, &mut view, &tx, ApplyFlags::NONE, None, None)
+                .expect("oversized metadata must map to tefEXCEPTION, not Err");
+        assert_eq!(res.ter, TER::TefException);
+        assert!(!res.applied);
+        assert!(res.meta.is_none());
+
+        // OpenView must remain completely untouched (atomic rollback).
+        assert_eq!(view.header().drops, drops_before);
+        let bal_after = read_account(&view, &acct).unwrap().unwrap();
+        assert_eq!(bal_after, bal_before);
     }
 
     fn make_setup() -> (OpenView, STObject, AccountId) {
