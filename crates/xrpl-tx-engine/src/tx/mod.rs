@@ -307,8 +307,10 @@ fn apply_batch_transactions_with_flags(
     }
     let parent_batch_id = transaction_id(batch_tx)?;
     let mode = batch_tx.get_u32(&sf::FLAGS).unwrap_or(0);
-    let inner_flags = ApplyFlags::BATCH
-        | (outer_flags & (ApplyFlags::FAIL_HARD | ApplyFlags::RETRY | ApplyFlags::UNLIMITED));
+    // Match `rippled::applyBatchTransactions` (`apply.cpp:218`): inner batch transactions
+    // receive ONLY `ApplyFlags::BATCH` (never outer `RETRY`, `FAIL_HARD`, or `UNLIMITED`).
+    let _ = outer_flags;
+    let inner_flags = ApplyFlags::BATCH;
 
     // Mirror `rippled`'s `OpenView(kBatchView, view)` layered views via O(1) move-based
     // layers instead of `view.clone()`, eliminating O(N^2) full-ledger cloning on Batch-heavy

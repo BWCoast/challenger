@@ -1009,8 +1009,8 @@ pub fn is_mpt_individual_frozen(
 }
 
 /// Maximum recursion depth for vault-share underlying asset checks
-/// (`rippled` `kMaxAssetCheckDepth = 10`).
-pub(crate) const MAX_ASSET_CHECK_DEPTH: u8 = 10;
+/// (`rippled` `Protocol.h::kMaxAssetCheckDepth = 5`).
+pub(crate) const MAX_ASSET_CHECK_DEPTH: u8 = 5;
 
 /// Derives the underlying [`Issue`] from a vault share's `sfReferenceHolding` SLE
 /// (`MPToken` or `RippleState`), matching `rippled`'s `assetOfHolding`.
@@ -1769,6 +1769,20 @@ pub fn ticket_delete(
     view.update(acct_keylet.key, sle_acct)?;
 
     crate::tx::sponsor::decrease_owner_count_for_object(view, account, &sle_ticket, 1)?;
+    // Match `rippled::Transactor::ticketDelete` (`Transactor.cpp:949-956`): under `featureCosign`,
+    // deleting a ticket also removes any associated `TransactionProposal` SLE and releases its reserve.
+    if view.rules().enabled(&crate::amendments::feature_ids::COSIGN) {
+        if let Some(t_seq) = sle_ticket.get_u32(&sf::TICKET_SEQUENCE) {
+            let prop_k = Keylet::tx_proposal(account, t_seq);
+            if let Some(sle_prop) = view.peek(&prop_k)? {
+                let prop_owner = sle_prop.get_account(&sf::OWNER).unwrap_or(*account);
+                let prop_page = sle_prop.get_u64(&sf::OWNER_NODE).unwrap_or(0);
+                let _ = dir_remove(view, &Keylet::owner_dir(&prop_owner), prop_page, &prop_k.key, true)?;
+                crate::tx::sponsor::decrease_owner_count_for_object(view, &prop_owner, &sle_prop, 1)?;
+                view.erase(prop_k.key, sle_prop)?;
+            }
+        }
+    }
     view.erase(ticket_key, sle_ticket)?;
     Ok(TER::TesSuccess)
 }

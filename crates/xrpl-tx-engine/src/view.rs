@@ -1935,6 +1935,28 @@ impl SandboxCommit {
             (None, BTreeMap::new())
         };
 
+        // Match `rippled::ApplyStateTable::apply` (`ApplyStateTable.cpp:261-275`):
+        // serialize metadata and enforce the VL byte ceiling on BOTH closed ledgers and dry-runs.
+        let meta_bytes = meta
+            .as_ref()
+            .map(TransactionMetaData::to_bytes)
+            .transpose()?;
+        if let Some(mb) = meta_bytes.as_ref() {
+            let max_meta_bytes = if to
+                .rules()
+                .enabled(&crate::amendments::feature_ids::COMPACT_METADATA)
+            {
+                crate::metadata::K_OVERSIZE_META_DATA_BYTES
+            } else {
+                xrpl_codec::MAX_VL_LEN
+            };
+            if mb.len() > max_meta_bytes {
+                return Err(TxEngineError::Codec(
+                    xrpl_codec::CodecError::VlLengthTooLarge(mb.len()),
+                ));
+            }
+        }
+
         if !is_dry_run {
             enum PreparedWrite {
                 Insert(Hash256, STObject, Option<Vec<u8>>),
@@ -1943,22 +1965,6 @@ impl SandboxCommit {
             }
 
             let fees_touched = self.table.entries.contains_key(&Keylet::fees().key);
-            let meta_bytes = meta
-                .as_ref()
-                .map(TransactionMetaData::to_bytes)
-                .transpose()?;
-            if to
-                .rules()
-                .enabled(&crate::amendments::feature_ids::COMPACT_METADATA)
-            {
-                if let Some(mb) = meta_bytes.as_ref() {
-                    if mb.len() > crate::metadata::K_OVERSIZE_META_DATA_BYTES {
-                        return Err(TxEngineError::Codec(
-                            xrpl_codec::CodecError::VlLengthTooLarge(mb.len()),
-                        ));
-                    }
-                }
-            }
             let encode_now = !to.is_deferred();
             let mut writes = Vec::with_capacity(new_mods.len() + self.table.entries.len());
             for (k, sle) in new_mods {

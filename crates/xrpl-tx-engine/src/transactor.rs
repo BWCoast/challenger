@@ -824,6 +824,12 @@ pub fn check_seq_proxy(view: &dyn ReadView, tx: &STObject) -> Result<TER, TxEngi
         if !view.exists(&Keylet::ticket(&acct, ticket_seq))? {
             return Ok(TER::TefNoTicket);
         }
+        if view.rules().enabled(&feature_ids::COSIGN)
+            && !tx.contains(&sf::PROPOSAL_ID)
+            && view.exists(&Keylet::tx_proposal(&acct, ticket_seq))?
+        {
+            return Ok(TER::TerTicketReserved);
+        }
     } else if a_seq < t_seq {
         return Ok(TER::TerPreSeq);
     } else if a_seq > t_seq {
@@ -1377,10 +1383,12 @@ fn remove_deleted_amm_trustlines(
     view: &mut dyn ApplyView,
     line_keys: &[Hash256],
 ) -> Result<(), TxEngineError> {
-    for &key in line_keys
-        .iter()
-        .take(crate::tx::amm_math::MAX_DELETABLE_AMM_TRUSTLINES)
-    {
+    // Match `rippled::Transactor::removeDeletedTrustLines` (`Transactor.cpp:1385-1405`):
+    // if more than `kMaxDeletableAmmTrustLines` (512) were deleted, abort and delete NONE.
+    if line_keys.len() > crate::tx::amm_math::MAX_DELETABLE_AMM_TRUSTLINES {
+        return Ok(());
+    }
+    for &key in line_keys {
         if let Some(sle) = view.peek(&Keylet::new(key, LedgerEntryType::RippleState))? {
             let _ = delete_amm_trust_line(view, sle, None)?;
         }
@@ -1662,28 +1670,33 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         };
 
         sandbox.discard();
-        if !pseudo {
-            let (_, reset_fee) = consume_seq_proxy_and_pay_fee(
-                &mut sandbox,
-                &acct,
-                tx,
+        if pseudo {
+            // Match `rippled::Transactor::reset` (`Transactor.cpp:1414-1423`): pseudo-txs have
+            // no `AccountRoot`, so fee-claim reset returns `tefINTERNAL` (`applied = false`).
+            return Ok(ApplyResult {
+                ter: TER::TefInternal,
+                applied: false,
+                meta: None,
                 tx_id,
-                requested_fee,
-                false,
-            )?;
-            fee_charged = reset_fee;
+            });
         }
+        let (_, reset_fee) = consume_seq_proxy_and_pay_fee(
+            &mut sandbox,
+            &acct,
+            tx,
+            tx_id,
+            requested_fee,
+            false,
+        )?;
+        fee_charged = reset_fee;
 
-        for (offer_key, offer_sle) in persistent_offers {
-            let del_ter = delete_persistent_offer(&mut sandbox, offer_key, offer_sle)?;
-            if !del_ter.is_tes_success() {
-                sandbox.discard();
-                return Ok(ApplyResult {
-                    ter: del_ter,
-                    applied: false,
-                    meta: None,
-                    tx_id,
-                });
+        // Match `rippled::Transactor::removeUnfundedOffers` (`Transactor.cpp:1332-1346`):
+        // re-peek each offer in the reset sandbox and ignore `offerDelete` TER errors.
+        for (offer_key, _stale_sle) in persistent_offers {
+            if let Some(fresh_sle) =
+                sandbox.peek(&Keylet::new(offer_key, LedgerEntryType::Offer))?
+            {
+                let _ = delete_persistent_offer(&mut sandbox, offer_key, fresh_sle)?;
             }
         }
         if !persistent_credentials.is_empty() {
@@ -1719,17 +1732,23 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
             });
         }
         sandbox.discard();
-        if !pseudo {
-            let (_, reset_fee) = consume_seq_proxy_and_pay_fee(
-                &mut sandbox,
-                &acct,
-                tx,
+        if pseudo {
+            return Ok(ApplyResult {
+                ter: TER::TefInternal,
+                applied: false,
+                meta: None,
                 tx_id,
-                requested_fee,
-                false,
-            )?;
-            fee_charged = reset_fee;
+            });
         }
+        let (_, reset_fee) = consume_seq_proxy_and_pay_fee(
+            &mut sandbox,
+            &acct,
+            tx,
+            tx_id,
+            requested_fee,
+            false,
+        )?;
+        fee_charged = reset_fee;
         result = enforce_invariants(
             &sandbox,
             tx,
@@ -1763,19 +1782,23 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
         // untouched. Reset to a plain `tecOVERSIZE` fee claim; if even that metadata cannot fit,
         // reject without charging or applying anything (`tefTOO_BIG`).
         Err(TxEngineError::Codec(xrpl_codec::CodecError::VlLengthTooLarge(_))) => {
-            let mut reset_sandbox = Sandbox::new(open_view, flags);
-            let mut reset_fee = 0u64;
-            if !pseudo {
-                let (_, claimed) = consume_seq_proxy_and_pay_fee(
-                    &mut reset_sandbox,
-                    &acct,
-                    tx,
+            if pseudo {
+                return Ok(ApplyResult {
+                    ter: TER::TefInternal,
+                    applied: false,
+                    meta: None,
                     tx_id,
-                    requested_fee,
-                    false,
-                )?;
-                reset_fee = claimed;
+                });
             }
+            let mut reset_sandbox = Sandbox::new(open_view, flags);
+            let (_, reset_fee) = consume_seq_proxy_and_pay_fee(
+                &mut reset_sandbox,
+                &acct,
+                tx,
+                tx_id,
+                requested_fee,
+                false,
+            )?;
             let reset_result = enforce_invariants(
                 &reset_sandbox,
                 tx,

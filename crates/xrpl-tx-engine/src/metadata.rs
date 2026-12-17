@@ -93,7 +93,10 @@ pub fn is_stvalue_default(val: &STValue) -> bool {
         STValue::Hash192(h) => h.0 == [0u8; 24],
         STValue::Hash256(h) => h.is_zero(),
         STValue::Amount(a) => a.is_native() && a.is_zero(),
-        STValue::Account(opt) => opt.is_none() || *opt == Some(AccountId::ZERO),
+        // Match `rippled::STAccount::isDefault()` (`STAccount.cpp:49,92-95`):
+        // only an empty 0-byte VL (`None`) is default; an explicit 20-byte AccountID
+        // (including `AccountId::ZERO`) is non-default and must be emitted in `NewFields`.
+        STValue::Account(opt) => opt.is_none(),
         STValue::Vl(v) => v.is_empty(),
         STValue::Vector256(v) => v.is_empty(),
         STValue::PathSet(p) => p.0.is_empty(),
@@ -447,24 +450,15 @@ pub(crate) fn build_metadata(
                 }
 
                 let mut prevs = STObject::new();
-                let mut has_prev_change = false;
                 for (field, val) in orig.iter() {
                     if (field_smd(field) & smd::CHANGE_ORIG) != 0 && cur.get(field) != Some(val) {
                         prevs.insert(*field, val.clone())?;
-                        has_prev_change = true;
                     }
                 }
-                if !has_prev_change {
-                    for (field, val) in cur.iter() {
-                        if (field_smd(field) & smd::CHANGE_ORIG) != 0
-                            && orig.get(field) != Some(val)
-                        {
-                            has_prev_change = true;
-                            break;
-                        }
-                    }
-                }
-                if has_prev_change {
+                // Match `rippled::ApplyStateTable::apply` (`ApplyStateTable.cpp:205-215`):
+                // emit `sfPreviousFields` strictly iff `!prevs.is_empty()` (never emit an empty
+                // `PreviousFields: {}` when only new optional fields were added to `cur`).
+                if !prevs.is_empty() {
                     if let Some(entry) = nodes.get_mut(&key) {
                         entry.inner.set_object(sf::PREVIOUS_FIELDS, prevs)?;
                     }

@@ -439,8 +439,11 @@ impl DisputedTx {
             return false;
         }
 
+        // Match `rippled::DisputedTx::stalled` (`DisputedTx.h:106-108`):
+        // when observing (`!proposing`), RHS is `false` so stall is allowed once `av_min_rounds`
+        // is met instead of waiting for `peers_unchanged >= av_stalled_rounds`.
         if peers_unchanged < parms.av_stalled_rounds
-            && (!proposing || self.current_vote_counter < parms.av_stalled_rounds)
+            && (proposing && self.current_vote_counter < parms.av_stalled_rounds)
         {
             return false;
         }
@@ -612,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn disputed_tx_stalled_when_observing_requires_peers_unchanged() {
+    fn disputed_tx_stalled_when_observing_matches_rippled() {
         let parms = ConsensusParms::default();
         let mut d = DisputedTx::new(Hash256([0xBB; 32]), vec![1, 2, 3], false);
         for i in 0..9u8 {
@@ -624,9 +627,10 @@ mod tests {
             let _ = d.update_vote(pct, false, &parms);
         }
         assert_eq!(d.avalanche_state(), AvalancheState::Stuck);
-        // Must NOT stall when observing with peers_unchanged < av_stalled_rounds
-        assert!(!d.stalled(&parms, false, 0));
-        assert!(!d.stalled(&parms, false, parms.av_stalled_rounds - 1));
+        // Matches `rippled::DisputedTx::stalled` (`DisputedTx.h:106-108`): when observing
+        // (`!proposing`), stall is allowed once `av_min_rounds` is met without waiting for
+        // `peers_unchanged >= av_stalled_rounds`.
+        assert!(d.stalled(&parms, false, 0));
         assert!(d.stalled(&parms, false, parms.av_stalled_rounds));
     }
 }

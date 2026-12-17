@@ -2941,9 +2941,26 @@ impl CloseLedgerJob {
                 } else {
                     base_flags
                 };
-                let res = engine
-                    .apply_precomputed(view, &ptx.tx_obj, ptx.tx_id, Some(ptx.raw_tx), flags)
-                    .map_err(|e| ConsensusError::ExecutionFailed(e.to_string()))?;
+                // Match `rippled::BuildLedger` (`BuildLedger.cpp:168-173`): isolate per-tx
+                // execution errors into `failed_txs` instead of aborting the entire ledger close.
+                let res = match engine.apply_precomputed(
+                    view,
+                    &ptx.tx_obj,
+                    ptx.tx_id,
+                    Some(ptx.raw_tx),
+                    flags,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(
+                            tx_id = %ptx.tx_id,
+                            error = %e,
+                            "per-tx execution error isolated into failed_txs"
+                        );
+                        failed_txs.push(ptx.tx_id);
+                        return Ok(());
+                    }
+                };
                 if res.applied {
                     applied_txs.push(ptx.tx_id);
                     *changes += 1;

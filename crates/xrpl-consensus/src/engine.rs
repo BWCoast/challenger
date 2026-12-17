@@ -1570,7 +1570,10 @@ impl ConsensusEngine {
             .phase_state
             .round()
             .map_or(ConsensusState::No, |r| r.state);
-        if state == ConsensusState::Yes && !self.have_close_time_consensus {
+        // Match `rippled::Consensus::stateEstablish` (`Consensus.h:1448-1453`):
+        // block ledger acceptance whenever `!have_close_time_consensus`, regardless of
+        // whether `state` is `Yes`, `MovedOn`, or `Expired`.
+        if !self.have_close_time_consensus {
             return;
         }
 
@@ -1703,15 +1706,14 @@ impl ConsensusEngine {
             self.have_close_time_consensus = true;
             consensus_close_time = our_raw_ct;
         } else {
-            let ct_rounds = self
-                .phase_state
-                .round()
-                .map_or(0, |r| r.close_time_avalanche_rounds);
+            // Match `rippled::Consensus::updateOurPositions` (`Consensus.h:1615-1630`):
+            // close-time avalanche is not gated on `av_min_rounds` (`(0, 0)`) and uses
+            // `needed_weight` unclamped (reaching 95% in `Stuck`).
             let (needed_weight, new_state) = parms.get_needed_weight(
                 self.close_time_avalanche_state,
                 self.converge_percent,
-                ct_rounds,
-                parms.av_min_rounds,
+                0,
+                0,
             );
             if let Some(s) = new_state {
                 self.close_time_avalanche_state = s;
@@ -1726,8 +1728,7 @@ impl ConsensusEngine {
                 participants += 1;
             }
 
-            let effective_ct_weight = needed_weight.min(parms.av_ct_consensus_pct);
-            let mut thresh_vote = participants_needed(participants, effective_ct_weight);
+            let mut thresh_vote = participants_needed(participants, needed_weight);
             let thresh_consensus = participants_needed(participants, parms.av_ct_consensus_pct);
 
             // Walk in reverse time order so ties break to the earliest close time
