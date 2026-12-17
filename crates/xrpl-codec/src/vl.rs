@@ -7,6 +7,9 @@ use crate::error::CodecError;
 /// Maximum byte length representable by a 3-byte XRPL VL prefix.
 pub const MAX_VL_LEN: usize = 918_744;
 
+/// Maximum byte length representable by a 4-byte `0xFF` extended VL prefix (`featureCompactMetadata`).
+pub const MAX_VL_LEN_EXTENDED: usize = 16_777_215;
+
 /// Encodes a VL length prefix (`0..=918_744`) into `out`.
 ///
 /// - `0..=192`: 1 byte `[len]`
@@ -62,6 +65,44 @@ pub fn decode_vl_len(input: &mut &[u8]) -> Result<usize, CodecError> {
     } else {
         Err(CodecError::InvalidVlLength)
     }
+}
+
+/// Encodes a VL length prefix (`0..=16_777_215`) into `out` under `featureCompactMetadata`.
+///
+/// - `0..=918_744`: identical to [`encode_vl_len`] (shortest canonical header).
+/// - `918_745..=16_777_215`: 4 bytes `[0xFF, (len >> 16) & 0xFF, (len >> 8) & 0xFF, len & 0xFF]`.
+pub fn encode_vl_len_extended(len: usize, out: &mut Vec<u8>) -> Result<(), CodecError> {
+    if len <= MAX_VL_LEN {
+        encode_vl_len(len, out)
+    } else if len <= MAX_VL_LEN_EXTENDED {
+        out.push(0xFF);
+        out.push(((len >> 16) & 0xFF) as u8);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push((len & 0xFF) as u8);
+        Ok(())
+    } else {
+        Err(CodecError::VlLengthTooLarge(len))
+    }
+}
+
+/// Decodes a VL length prefix (`0..=16_777_215`) under `featureCompactMetadata`.
+///
+/// Rejects non-canonical `0xFF` headers where the decoded length `<= 918_744` so every
+/// valid length has a unique canonical encoding (zero hash malleability).
+pub fn decode_vl_len_extended(input: &mut &[u8]) -> Result<usize, CodecError> {
+    let b0 = *input.first().ok_or(CodecError::UnexpectedEof)?;
+    if b0 != 0xFF {
+        return decode_vl_len(input);
+    }
+    if input.len() < 4 {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let len = (usize::from(input[1]) << 16) | (usize::from(input[2]) << 8) | usize::from(input[3]);
+    if len <= MAX_VL_LEN {
+        return Err(CodecError::InvalidVlLength);
+    }
+    *input = &input[4..];
+    Ok(len)
 }
 
 /// Writes a VL-prefixed byte slice (`encode_vl_len(bytes.len()) || bytes`) to `out`.
@@ -139,5 +180,58 @@ mod tests {
 
         let mut trunc_payload = [0x05u8, 1, 2, 3].as_slice();
         assert_eq!(read_vl(&mut trunc_payload), Err(CodecError::UnexpectedEof));
+    }
+
+    #[test]
+    fn extended_vl_0xff_roundtrip_and_canonical_rejection() {
+        for len in [
+            0usize,
+            192,
+            193,
+            12_480,
+            12_481,
+            MAX_VL_LEN,
+            MAX_VL_LEN + 1,
+            1_048_576,
+            MAX_VL_LEN_EXTENDED,
+        ] {
+            let mut buf = Vec::new();
+            encode_vl_len_extended(len, &mut buf).unwrap();
+            if len > MAX_VL_LEN {
+                assert_eq!(buf.len(), 4);
+                assert_eq!(buf[0], 0xFF);
+            }
+            let mut slice = buf.as_slice();
+            assert_eq!(decode_vl_len_extended(&mut slice).unwrap(), len);
+            assert!(slice.is_empty());
+        }
+
+        // Overflow above 16 MiB - 1
+        let mut buf = Vec::new();
+        assert_eq!(
+            encode_vl_len_extended(MAX_VL_LEN_EXTENDED + 1, &mut buf),
+            Err(CodecError::VlLengthTooLarge(MAX_VL_LEN_EXTENDED + 1))
+        );
+
+        // Non-canonical 0xFF encoding of 918_744 (0x0E04D8) MUST be rejected
+        let mut non_canon = [0xFFu8, 0x0E, 0x04, 0xD8].as_slice();
+        assert_eq!(
+            decode_vl_len_extended(&mut non_canon),
+            Err(CodecError::InvalidVlLength)
+        );
+
+        // Non-canonical 0xFF encoding of 0 MUST be rejected
+        let mut non_canon_zero = [0xFFu8, 0x00, 0x00, 0x00].as_slice();
+        assert_eq!(
+            decode_vl_len_extended(&mut non_canon_zero),
+            Err(CodecError::InvalidVlLength)
+        );
+
+        // Truncated 0xFF header
+        let mut trunc = [0xFFu8, 0x0E, 0x04].as_slice();
+        assert_eq!(
+            decode_vl_len_extended(&mut trunc),
+            Err(CodecError::UnexpectedEof)
+        );
     }
 }

@@ -39,4 +39,7 @@ pub use types::{
     STType, TransactionType,
 };
 pub use value::{STArray, STObject, STObjectIter, STValue, MAX_DEPTH};
-pub use vl::{decode_vl_len, encode_vl_len, read_vl, write_vl, MAX_VL_LEN};
+pub use vl::{
+    decode_vl_len, decode_vl_len_extended, encode_vl_len, encode_vl_len_extended, read_vl,
+    write_vl, MAX_VL_LEN, MAX_VL_LEN_EXTENDED,
+};

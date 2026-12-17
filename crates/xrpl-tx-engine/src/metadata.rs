@@ -18,6 +18,10 @@ use crate::keylet::Keylet;
 use crate::ter::TER;
 use crate::view::{OpenView, OverlayAction, ReadView};
 
+/// Hard serialized metadata byte ceiling under `featureCompactMetadata` (`768 KiB`),
+/// enforcing `POLICY_CAP < CODEC_CAP` (`786,432 < 918,744 < 16,777,215`).
+pub const K_OVERSIZE_META_DATA_BYTES: usize = 768 * 1024;
+
 /// Metadata field inclusion flags (`SField::kSmd*` in `rippled`).
 pub mod smd {
     /// Never include in metadata (`kSmdNever`).
@@ -32,8 +36,29 @@ pub mod smd {
     pub const CREATE: u8 = 0x08;
     /// Always include in `NewFields`/`FinalFields` (`kSmdAlways`).
     pub const ALWAYS: u8 = 0x10;
+    /// Identity/routing field always included in compact `ModifiedNode::FinalFields` (`featureCompactMetadata`).
+    pub const IDENTITY: u8 = 0x20;
     /// Default metadata flags for standard fields (`kSmdDefault`).
     pub const DEFAULT: u8 = CHANGE_ORIG | CHANGE_NEW | DELETE_FINAL | CREATE;
+}
+
+/// Returns `true` if `field` is a minimal identity/routing key retained in compact
+/// `ModifiedNode::FinalFields` under `featureCompactMetadata`.
+#[must_use]
+pub fn is_identity_field(field: &SField) -> bool {
+    *field == sf::ACCOUNT
+        || *field == sf::OWNER
+        || *field == sf::LOW_LIMIT
+        || *field == sf::HIGH_LIMIT
+        || *field == sf::ASSET
+        || *field == sf::ASSET2
+        || *field == sf::SEQUENCE
+        || *field == sf::ROOT_INDEX
+        || *field == sf::MPTOKEN_ISSUANCE_ID
+        || *field == sf::NFTOKEN_ID
+        || *field == sf::VAULT_ID
+        || *field == sf::LOAN_ID
+        || *field == sf::LOAN_BROKER_ID
 }
 
 /// Returns the `Smd` metadata inclusion bitmask for `field` (`sfields.macro`).
@@ -445,15 +470,35 @@ pub(crate) fn build_metadata(
                     }
                 }
 
+                let compact_meta = rules.enabled(&feature_ids::COMPACT_METADATA);
                 let mut finals = STObject::new();
                 for (field, val) in cur.iter() {
-                    if (field_smd(field) & (smd::ALWAYS | smd::CHANGE_NEW)) != 0 {
+                    let smd_flags = field_smd(field);
+                    let include = if compact_meta {
+                        (smd_flags & smd::ALWAYS) != 0
+                            || is_identity_field(field)
+                            || ((smd_flags & smd::CHANGE_NEW) != 0 && orig.get(field) != Some(val))
+                    } else {
+                        (smd_flags & (smd::ALWAYS | smd::CHANGE_NEW)) != 0
+                    };
+                    if include {
                         finals.insert(*field, val.clone())?;
                     }
                 }
                 if !finals.is_empty() {
                     if let Some(entry) = nodes.get_mut(&key) {
                         entry.inner.set_object(sf::FINAL_FIELDS, finals)?;
+                    }
+                }
+                if compact_meta {
+                    let orig_bytes = serialize(&orig)?;
+                    let mut hash_buf = Vec::with_capacity(4 + orig_bytes.len() + 32);
+                    hash_buf.extend_from_slice(b"MLN\0");
+                    hash_buf.extend_from_slice(&orig_bytes);
+                    hash_buf.extend_from_slice(key.as_bytes());
+                    let prev_hash = Hash256(xrpl_crypto::sha512_half(&hash_buf));
+                    if let Some(entry) = nodes.get_mut(&key) {
+                        entry.inner.set_h256(sf::PREVIOUS_OBJECT_HASH, prev_hash)?;
                     }
                 }
             }

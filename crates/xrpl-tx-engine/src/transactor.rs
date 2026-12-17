@@ -1901,6 +1901,114 @@ mod tests {
         assert!(view.read(&Keylet::unchecked(Hash256::from_bytes(synthetic_key))).unwrap().is_none());
     }
 
+    #[test]
+    fn compact_metadata_omits_unchanged_fields_and_emits_previous_object_hash() {
+        let (open_view, tx, acct) = make_setup();
+        let make_view = |compact: bool| {
+            let rules = if compact {
+                Rules::from_ids([feature_ids::COMPACT_METADATA])
+            } else {
+                Rules::default()
+            };
+            let mut v = OpenView::genesis(rules, open_view.fees().clone(), false);
+            let mut sle = create_account_root(acct, 100_000_000, 1).unwrap();
+            sle.set_vl(sf::DOMAIN, vec![0x61u8; 256]).unwrap();
+            sle.set_h128(sf::EMAIL_HASH, xrpl_codec::Hash128([0x42u8; 16]))
+                .unwrap();
+            v.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+            v.header_mut().drops = 100_000_000;
+            v.header_mut().ledger_seq = 2;
+            v
+        };
+
+        struct NoopTx;
+        impl Transactor for NoopTx {
+            fn do_apply(&self, _ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+                Ok(TER::TesSuccess)
+            }
+        }
+
+        let mut legacy_view = make_view(false);
+        let legacy_res =
+            apply_with_transactor(&NoopTx, &mut legacy_view, &tx, ApplyFlags::NONE, None, None)
+                .unwrap();
+        let legacy_bytes = legacy_res.meta.as_ref().unwrap().to_bytes().unwrap();
+
+        let mut compact_view = make_view(true);
+        let compact_res =
+            apply_with_transactor(&NoopTx, &mut compact_view, &tx, ApplyFlags::NONE, None, None)
+                .unwrap();
+        let compact_meta = compact_res.meta.as_ref().unwrap();
+        let compact_bytes = compact_meta.to_bytes().unwrap();
+
+        // Compact metadata must be dramatically smaller (omits 256-byte unchanged Domain + EmailHash).
+        assert!(
+            compact_bytes.len() + 200 < legacy_bytes.len(),
+            "expected compact ({}) << legacy ({})",
+            compact_bytes.len(),
+            legacy_bytes.len()
+        );
+
+        // Verify ModifiedNode has identity fields (Account, Sequence), changed Balance,
+        // PreviousObjectHash, and omits unchanged Domain/EmailHash.
+        let affected = compact_meta.object.get_array(&sf::AFFECTED_NODES).unwrap();
+        let (_, node) = &affected.0[0];
+        assert!(node.get_h256(&sf::PREVIOUS_OBJECT_HASH).is_some());
+        let finals = node.get_object(&sf::FINAL_FIELDS).unwrap();
+        assert_eq!(finals.get_account(&sf::ACCOUNT), Some(acct));
+        assert_eq!(finals.get_u32(&sf::SEQUENCE), Some(2));
+        assert!(finals.get_amount(&sf::BALANCE).is_some());
+        assert!(finals.get(&sf::DOMAIN).is_none());
+        assert!(finals.get(&sf::EMAIL_HASH).is_none());
+    }
+
+    #[test]
+    fn compact_metadata_enforces_768kib_byte_cap_below_vl_limit() {
+        struct MediumOversizeTx;
+        impl Transactor for MediumOversizeTx {
+            fn do_apply(&self, ctx: &mut ApplyContext<'_, '_>) -> Result<TER, TxEngineError> {
+                // 165 * 5,000 = ~825 KB (> 768 KiB byte cap, but < 918,744 legacy VL limit!)
+                let blob = vec![0xCDu8; 5_000];
+                for i in 0u32..165 {
+                    let mut key_bytes = [0u8; 32];
+                    key_bytes[..4].copy_from_slice(&i.to_be_bytes());
+                    key_bytes[31] = 0xDD;
+                    let mut sle = STObject::new();
+                    sle.set_u16(
+                        sf::LEDGER_ENTRY_TYPE,
+                        xrpl_codec::LedgerEntryType::AccountRoot.as_u16(),
+                    )?;
+                    sle.set_vl(sf::DOMAIN, blob.clone())?;
+                    ctx.view.insert(Hash256::from_bytes(key_bytes), sle)?;
+                }
+                Ok(TER::TesSuccess)
+            }
+        }
+
+        let (open_view, tx, acct) = make_setup();
+        let mut view = OpenView::genesis(
+            Rules::from_ids([feature_ids::COMPACT_METADATA]),
+            open_view.fees().clone(),
+            false,
+        );
+        let sle = create_account_root(acct, 100_000_000, 1).unwrap();
+        view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
+        view.header_mut().drops = 100_000_000;
+        view.header_mut().ledger_seq = 2;
+
+        let res = apply_with_transactor(
+            &MediumOversizeTx,
+            &mut view,
+            &tx,
+            ApplyFlags::NONE,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.ter, TER::TecOversize);
+        assert!(res.applied);
+    }
+
     fn make_setup() -> (OpenView, STObject, AccountId) {
         let seed = Seed::from_bytes([7u8; 16]);
         let (apk, ask) = seed.derive_account_keypair(KeyType::Secp256k1).unwrap();

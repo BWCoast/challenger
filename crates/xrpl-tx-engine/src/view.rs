@@ -1947,6 +1947,18 @@ impl SandboxCommit {
                 .as_ref()
                 .map(TransactionMetaData::to_bytes)
                 .transpose()?;
+            if to
+                .rules()
+                .enabled(&crate::amendments::feature_ids::COMPACT_METADATA)
+            {
+                if let Some(mb) = meta_bytes.as_ref() {
+                    if mb.len() > crate::metadata::K_OVERSIZE_META_DATA_BYTES {
+                        return Err(TxEngineError::Codec(
+                            xrpl_codec::CodecError::VlLengthTooLarge(mb.len()),
+                        ));
+                    }
+                }
+            }
             let encode_now = !to.is_deferred();
             let mut writes = Vec::with_capacity(new_mods.len() + self.table.entries.len());
             for (k, sle) in new_mods {

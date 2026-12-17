@@ -384,6 +384,7 @@ define_sfields! {
     (BLINDING_FACTOR, Hash256, 40, "BlindingFactor", true, false),
     (OBJECT_ID, Hash256, 41, "ObjectID", true, false),
     (PROPOSAL_ID, Hash256, 42, "ProposalID", true, false),
+    (PREVIOUS_OBJECT_HASH, Hash256, 43, "PreviousObjectHash", true, false),
 
     // STI_AMOUNT = 6
     (AMOUNT, Amount, 1, "Amount", true, false),
@@ -611,7 +612,7 @@ mod tests {
 
     #[test]
     fn registry_is_strictly_sorted_and_complete() {
-        assert_eq!(ALL_FIELDS.len(), 343);
+        assert_eq!(ALL_FIELDS.len(), 344);
         for w in ALL_FIELDS.windows(2) {
             assert!(
                 w[0].sort_key() < w[1].sort_key(),
