@@ -1295,6 +1295,29 @@ impl ConsensusEngine {
         let net_lgr = preferred.map_or(self.prev_ledger_id, |(_, h)| h);
         let net_seq = preferred.map(|(s, _)| s);
 
+        // If we are in `WrongLedger` and already hold `net_lgr` as our local `prev_ledger`
+        // (e.g. `on_ledger_acquired` advanced `prev_ledger` to a newer UNL-validated ledger
+        // milliseconds before `get_preferred` updated to it), exit `WrongLedger` immediately
+        // instead of re-requesting a ledger we already have.
+        if self.mode == ConsensusMode::WrongLedger && self.prev_ledger.hash256() == net_lgr {
+            let header = self.prev_ledger.clone();
+            info!(
+                hash = %net_lgr,
+                seq = header.ledger_seq,
+                "local base ledger matches preferred network ledger; switching from WrongLedger to SwitchedLedger"
+            );
+            actions.push(ConsensusAction::SwitchedLedger(header.clone()));
+            self.start_round_internal(
+                now_s,
+                now_mono_ms,
+                net_lgr,
+                header,
+                ConsensusMode::SwitchedLedger,
+                actions,
+            );
+            return;
+        }
+
         if net_lgr != self.prev_ledger_id || self.prev_ledger.hash256() != self.prev_ledger_id {
             if self.mode != ConsensusMode::WrongLedger {
                 warn!(
