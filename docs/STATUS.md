@@ -52,7 +52,7 @@ Ledger views (`ReadView`, `OpenView`, `ApplyView`, `Sandbox`, `PaymentSandbox`),
 
 `transactor_for` in `crates/xrpl-tx-engine/src/tx/mod.rs` wires all supported XRPL transaction types including `Vault*`, `Loan*`, `Sponsorship*`, `TransactionProposal*`, `AMM*`, `MPToken*`, `ConfidentialMPT*`, `TokenEscrow`, `PermissionedDomain*`, `Credential*`, `DelegateSet`, and `Batch`.
 
-Payment path execution for a transaction that already carries paths is in `src/tx/flow.rs`. That is not a path-finding RPC.
+Payment path execution for a transaction that already carries paths is in `src/tx/flow.rs`. One-shot path-finding RPC (`ripple_path_find`) lives in `crates/xrpl-validator/src/pathfind_rpc.rs`.
 
 Depends on `xrpl-crypto`, `xrpl-codec`, and `xrpl-shamap` only.
 
@@ -63,7 +63,7 @@ The node process (`crates/xrpl-validator/src/main.rs`, `src/node.rs`):
 - CLI (`--conf`, `--standalone`, `--start`, `--quorum`, `--peer-tls`, `init`, `peer-probe`, and the other flags in `CliArgs::help_text`) and an `xrpld.cfg` INI parser (`src/config.rs`).
 - Genesis ledger 1 with the standard genesis account, or reload of an existing store (`src/ledger_store.rs`, `open_or_init`). `type=` must be `bonneville`. Any other type is refused. State-object diffs for each validated close go to `xrpl-bonneville`. The transaction tree stays in the file log (`nodes.log`). A rippled NuDB or RocksDB directory is not opened.
 - Overlay plus consensus loop, signed validations, flag-ledger amendment voting, and a sync engine that can fetch a ledger or tx-set by hash from already-connected peers and backfill missing ancestors (`src/sync.rs`).
-- JSON-RPC (HTTP `POST /`) and RFC 6455 WebSocket RPC (`GET /ws` & `GET /` with `Upgrade: websocket`, including `subscribe`/`unsubscribe` for `streams: ["ledger"]` `ledgerClosed` events) on `[port_rpc_admin_local]`: 18 methods (`ping`, `server_info`, `server_state`, `consensus_info`, `fee`, `ledger`, `ledger_closed`, `ledger_current`, `ledger_data`, `ledger_entry`, `tx`, `account_info`, `account_tx`, `account_objects`, `account_lines`, `book_offers`, `submit`, `feature`; `ValidatorHandle::call_rpc` in `src/node.rs`). `ledger_data` refuses an open ledger. There is no `sign` or path-finding RPC method.
+- JSON-RPC (HTTP `POST /`) and RFC 6455 WebSocket RPC (`GET /ws` & `GET /` with `Upgrade: websocket`, including `subscribe`/`unsubscribe` for `streams: ["ledger"]` `ledgerClosed` events) on `[port_rpc_admin_local]`: 34 methods (`ping`, `server_info`, `server_state`, `consensus_info`, `fee`, `ledger`, `ledger_closed`, `ledger_current`, `ledger_data`, `ledger_entry`, `tx`, `transaction_entry`, `account_info`, `account_tx`, `account_objects`, `account_lines`, `account_offers`, `account_channels`, `account_currencies`, `account_nfts`, `book_offers`, `ripple_path_find`, `simulate`, `amm_info`, `vault_info`, `oracle_get`, `gateway_balances`, `deposit_authorized`, `noripple_check`, `nft_buy_offers`, `nft_sell_offers`, `submit`, `submit_multisigned`, `feature`; `ValidatorHandle::call_rpc` in `src/handle.rs`, `src/pathfind_rpc.rs`, `src/simulate_rpc.rs`, and `src/niche_rpc.rs`). `ledger_data` refuses an open ledger. Streaming WebSocket `path_find` and server-side `sign` RPC are not implemented.
 - On that same HTTP port: `GET /` and `GET /dashboard` (HTML), `GET /api/telemetry`, `GET /api/events` (real-time SSE stream), `GET /metrics` (`src/rpc.rs`).
 - `challenger init` writes a config and key material for one node or a local mesh (`src/init.rs`).
 - `challenger peer-probe <host:port>` dials one peer over TLS with a throwaway node key, listens, and reports the handshake, message counts, decode errors, and signature checks (`src/probe.rs`). It is a diagnostic. It does not sync, relay, or submit.
@@ -90,7 +90,7 @@ The following matrix combines workspace tests, `rippled` vectors, live Devnet & 
 
 - Multi-day/multi-month Mainnet validator operation and Mainnet network partitions/disputes (reproducible offline Pitwall coverage is currently the 62 committed golden fixtures, 10 Mainnet; multi-ledger live Mainnet runs are not yet packaged in the repository).
 - TLS 1.2 against `rippled` (live outbound & inbound sessions negotiated TLS 1.3) and LZ4-compressed overlay frames from `rippled`.
-- Path-finding RPC (`ripple_path_find` / `path_find`) and admin/signing RPCs beyond the 18 implemented JSON-RPC + WebSocket methods.
+- Streaming WebSocket `path_find` (one-shot `ripple_path_find` is implemented) and server-side `sign`/admin RPCs beyond the 34 implemented JSON-RPC + WebSocket methods.
 - Opening a `rippled` NuDB or RocksDB directory (Challenger uses `xrpl-bonneville` for state objects and `FileNodeStore` for the transaction tree).
 - Live fee-queue escalation under extreme Mainnet congestion spikes (`fee` RPC metrics and quadratic escalation parameters `reference_level=256`, `median_level=128000` match live Mainnet `fee` snapshots).
 - HTTP Basic/Bearer authentication (read/write timeouts, 64-connection cap, and IP/CIDR admin allowlist are implemented and unit-tested; loopback-only by default).
@@ -173,15 +173,15 @@ When the node is not standalone, `handle_peer_message` accepts `mtENDPOINTS` ver
 
 `[bootstrap_ledger]` holds one published hash (`src/config.rs`). An empty database without `--start` and without that hash is an error. With the hash, and without `--start` or `--standalone`, the node stays in `syncing` until that hash is acquired (`finish_bootstrap` in `src/node.rs`). `tests/network_start.rs` acquires a hash from a local peer and reopens on it. `switch_lcl` still refuses to replace an already-validated sequence with a different hash. A node that has validated its own ledger 1 cannot adopt a public network's ledger 1. No public ledger has been acquired.
 
-### (e) JSON-RPC, WebSocket, `[port_ws_admin_local]` — partial
+### (e) JSON-RPC, WebSocket, `[port_ws_admin_local]` — implemented on HTTP/WS port, separate `[port_ws_admin_local]` listener absent
 
 | Surface | Verdict | Evidence |
 |---|---|---|
-| JSON-RPC methods `server_info`, `consensus_info`, `ledger`, `ledger_data`, `account_tx`, `account_info`, `submit`, `feature` | present | `ValidatorHandle::call_rpc` in `crates/xrpl-validator/src/node.rs`. Unknown methods return `unknownCmd`. `ledger_data` refuses an open ledger |
-| HTTP dashboard, telemetry, Prometheus text | present | `GET /`, `/dashboard`, `/api/telemetry`, `/metrics` in `src/rpc.rs` |
-| WebSocket server | absent | No upgrade handling. `ValidatorNode::start` binds `cfg.rpc_addr` and never `ws_addr` |
-| `[port_ws_admin_local]` | absent (parsed only) | Stored on `ValidatorConfig::ws_addr`. The unit test checks parsing, not a listen socket |
-| `tx`, `book_offers`, `ripple_path_find`, `subscribe`, `sign`, and the rest | absent | Not in the `call_rpc` match |
+| 34 JSON-RPC methods (core, history, DeFi/NFT, `ripple_path_find`, XLS-69 `simulate`) | present | `ValidatorHandle::call_rpc` in `crates/xrpl-validator/src/handle.rs` plus `pathfind_rpc.rs`, `simulate_rpc.rs`, and `niche_rpc.rs`. Unknown methods return `unknownCmd`. `ledger_data` refuses an open ledger |
+| HTTP dashboard, telemetry, SSE, Prometheus text | present | `GET /`, `/dashboard`, `/api/telemetry`, `/api/events`, `/metrics` in `src/rpc.rs` |
+| WebSocket server (`GET /ws` & `Upgrade: websocket` on `[port_rpc_admin_local]`) | present | RFC 6455 upgrade handling with `subscribe` / `unsubscribe` for `streams: ["ledger"]` `ledgerClosed` events in `src/rpc.rs` |
+| Dedicated `[port_ws_admin_local]` listener | absent (parsed only) | Stored on `ValidatorConfig::ws_addr`; WebSocket upgrades are served on `cfg.rpc_addr` instead |
+| Streaming `path_find`, server-side `sign`, and remaining admin RPCs | absent | Not in the `call_rpc` match |
 
 `fixtures/xrpld.cfg` contains a `[port_ws_admin_local]` section. That shows the parser accepts the section. It does not show that the port is served.
 
