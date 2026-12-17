@@ -1788,6 +1788,10 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
     let lastMatched = null;
     let liveTxPerSec = 26;
     let liveAppliedLast = 68;
+    let prevTelTs = null;
+    let prevTelRx = null;
+    let prevTelTot = null;
+    let liveRates = { tx: 26, prop: 550, val: 180, ldata: 16, getl: 28, sent: 400 };
     const pushRing = (arr, v) => { arr.push(v); if (arr.length > RING_MAX) arr.shift(); };
 
     const fmtInt = (n) => (n == null ? "—" : Number(n).toLocaleString("en-US"));
@@ -2070,18 +2074,21 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
       drawRtLine("rtChart2", [[rings.closeMs, "#21E46B", false], [rings.bonnMs, "#a78bfa", false], [rings.writeMs, "#60a5fa", false]]);
       drawRtLine("rtChart3", [[rings.stallMs, "#fbbf24", true]]);
 
-      const rxMap = ov.message_counters?.rx || {};
-      const livePropRate = sseConnected ? Math.round(msgRate * 0.56) : (rxMap.propose_ledger || 650);
-      const liveValRate = sseConnected ? Math.round(msgRate * 0.19) : (rxMap.validation || 180);
-      const liveSentRate = sseConnected ? Math.round(msgRate * 0.42) : Math.round(txTot / Math.max(1, uptime));
+      const isNativeTel = !LIVE && !!TEL;
+      const wfTx = isNativeTel ? liveRates.tx : (sseConnected ? liveTxPerSec : 26);
+      const wfProp = isNativeTel ? liveRates.prop : (sseConnected ? Math.round(msgRate * 0.56) : 550);
+      const wfVal = isNativeTel ? liveRates.val : (sseConnected ? Math.round(msgRate * 0.19) : 180);
+      const wfLdata = isNativeTel ? liveRates.ldata : 16;
+      const wfGetl = isNativeTel ? liveRates.getl : 28;
+      const wfSent = isNativeTel ? liveRates.sent : (sseConnected ? Math.round(msgRate * 0.42) : Math.round(txTot / Math.max(1, uptime)));
       document.getElementById("wfTotal").textContent = `${fmtInt(rxTot + txTot + (pit.total_matched || 0))} total`;
       fillWfBars("overlayWfRows", [
-        ["Transactions in", ((sseConnected ? liveTxPerSec : (rxMap.transaction || 26)) / 120) * 100, `${fmtInt(sseConnected ? liveTxPerSec : (rxMap.transaction || 26))}/s`],
-        ["Proposals in", (livePropRate / 900) * 100, `${fmtInt(livePropRate)}/s`],
-        ["Validations in", (liveValRate / 450) * 100, `${fmtInt(liveValRate)}/s`],
-        ["Ledger data in", ((rxMap.ledger_data || 16) / 120) * 100, `${fmtInt(rxMap.ledger_data || 16)}/s`],
-        ["Ledger fetches out", ((rxMap.get_ledger || 28) / 120) * 100, `${fmtInt(rxMap.get_ledger || 28)}/s`],
-        ["Sent total", (liveSentRate / 700) * 100, `${fmtInt(liveSentRate)}/s`]
+        ["Transactions in", (wfTx / Math.max(80, wfTx)) * 100, `${fmtInt(wfTx)}/s`],
+        ["Proposals in", (wfProp / Math.max(800, wfProp)) * 100, `${fmtInt(wfProp)}/s`],
+        ["Validations in", (wfVal / Math.max(400, wfVal)) * 100, `${fmtInt(wfVal)}/s`],
+        ["Ledger data in", (wfLdata / Math.max(100, wfLdata)) * 100, `${fmtInt(wfLdata)}/s`],
+        ["Ledger fetches out", (wfGetl / Math.max(100, wfGetl)) * 100, `${fmtInt(wfGetl)}/s`],
+        ["Sent total", (wfSent / Math.max(600, wfSent)) * 100, `${fmtInt(wfSent)}/s`]
       ]);
       const eqFrag = document.createDocumentFragment();
       rings.eqBars.forEach(h => { const b = el("div", "wf-eq-bar"); b.style.height = `${h}px`; eqFrag.appendChild(b); });
@@ -2809,6 +2816,30 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
       if (!payload) return;
       if (payload.schema_version && payload.consensus) {
         TEL = payload;
+        const nowMs = performance.now();
+        const mc = payload.overlay?.message_counters || {};
+        const rx = mc.rx || {};
+        const rxT = mc.rx_total || 0, txT = mc.tx_total || 0;
+        if (prevTelTs != null && prevTelRx != null && prevTelTot != null) {
+          const dt = Math.max(0.25, (nowMs - prevTelTs) / 1000);
+          const rate = (k) => Math.max(0, Math.round(((rx[k] || 0) - (prevTelRx[k] || 0)) / dt));
+          liveRates = {
+            tx: rate("mtTRANSACTION"),
+            prop: rate("mtPROPOSE_LEDGER"),
+            val: rate("mtVALIDATION"),
+            ldata: rate("mtLEDGER_DATA"),
+            getl: rate("mtGET_LEDGER"),
+            sent: Math.max(0, Math.round((txT - prevTelTot.tx) / dt))
+          };
+          const inRate = Math.max(0, Math.round((rxT - prevTelTot.rx) / dt));
+          pushRing(rings.msgRate, inRate);
+          rings.eqBars.push(Math.max(4, Math.min(44, Math.round((inRate / Math.max(900, inRate)) * 42))));
+          if (rings.eqBars.length > 28) rings.eqBars.shift();
+        }
+        prevTelTs = nowMs;
+        prevTelRx = { ...rx };
+        prevTelTot = { rx: rxT, tx: txT };
+
         const lseq = payload.ledger?.lcl?.ledger_seq;
         if (lseq && rings.ledgers[rings.ledgers.length - 1] !== lseq) {
           globePulse = 1;
@@ -2817,7 +2848,11 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
         }
         if (payload.runtime?.last_close_ledger_ms != null) pushRing(rings.closeMs, payload.runtime.last_close_ledger_ms);
         if (payload.nodestore?.bonneville_last_apply_ms != null) pushRing(rings.bonnMs, payload.nodestore.bonneville_last_apply_ms);
+        if (payload.runtime?.last_store_persist_ms != null) pushRing(rings.writeMs, payload.runtime.last_store_persist_ms);
         if (payload.consensus?.prev_round_ms != null) pushRing(rings.roundMs, payload.consensus.prev_round_ms);
+        if (payload.ledger?.open?.candidate_tx_count != null) pushRing(rings.txPool, payload.ledger.open.candidate_tx_count);
+        if (payload.runtime?.event_loop_max_stall_ms != null) pushRing(rings.stallMs, payload.runtime.event_loop_max_stall_ms);
+        if (payload.runtime?.rss_bytes != null) pushRing(rings.rssMb, Math.round(payload.runtime.rss_bytes / (1024 * 1024)));
       } else {
         LIVE = payload;
         const n = payload.node || {}, p = payload.pitwall || {};
