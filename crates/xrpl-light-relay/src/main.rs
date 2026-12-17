@@ -91,7 +91,7 @@ const WS_WRITE_BUFFER_BYTES: usize = 8 * 1024;
 const WS_MAX_WRITE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-const STATIC_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; connect-src 'self' https: wss: https://challenger.lukejudges.com https://livenet.xrpl.org https://testnet.xrpl.org; img-src 'self' data: blob: https://light.lukejudges.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'";
+const STATIC_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; connect-src 'self' https: wss: https://challenger.sh https://challenger.lukejudges.com https://livenet.xrpl.org https://testnet.xrpl.org; img-src 'self' data: blob: https://light.challenger.sh https://light.lukejudges.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'";
 
 const BIN_TAG_VALIDATION: u8 = 0x01;
 const BIN_TAG_MANIFEST: u8 = 0x02;

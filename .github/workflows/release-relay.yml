@@ -154,7 +154,7 @@ jobs:
           COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
           COPY --chmod=755 bin/${BIN_DIR}/xrpl-light-relay /usr/local/bin/xrpl-light-relay
           COPY light /srv/light
-          ENV LAKEHOUSE_PUBLIC_URL=https://archive.lukejudges.com
+          ENV LAKEHOUSE_PUBLIC_URL=https://archive.challenger.sh
           ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
           USER 65534:65534
           EXPOSE 8080

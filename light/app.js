@@ -787,6 +787,7 @@ function defaultRelayList() {
   }
   const primary = fallbackOriginRelay();
   const isOfficialHost =
+    primary.origin === "https://light.challenger.sh" ||
     primary.origin === "https://light.lukejudges.com" ||
     location.hostname.endsWith(".pages.dev");
   if (isOfficialHost) {
@@ -799,7 +800,7 @@ function defaultRelayList() {
     } catch {}
     try {
       return [
-        normalizeRelay("https://mesh.lukejudges.com"),
+        normalizeRelay("https://mesh.challenger.sh"),
         normalizeRelay("https://us-east.light.lukejudges.com"),
         normalizeRelay("https://us-west.light.lukejudges.com"),
         normalizeRelay("https://apac.light.lukejudges.com"),
@@ -815,11 +816,12 @@ function defaultRelayList() {
   try {
     if ((localStorage.getItem("challenger_relay_url") || "").trim()) return;
     if (
+      location.origin !== "https://light.challenger.sh" &&
       location.origin !== "https://light.lukejudges.com" &&
       !location.hostname.endsWith(".pages.dev")
     ) return;
     if (sessionStorage.getItem("challenger_fastest_relays_v2")) return;
-    const r = await fetch("https://challenger.lukejudges.com/network.json", { cache: "no-store" });
+    const r = await fetch("https://challenger.sh/network.json", { cache: "no-store" });
     if (!r.ok) return;
     const data = await r.json();
     const nodes = (data?.nodes || []).filter(
@@ -1105,7 +1107,7 @@ function connectRelays(rawList) {
   if (!payController) {
     payController = initChallengerPay({
       client,
-      apiBase: "https://challenger.lukejudges.com",
+      apiBase: "https://challenger.sh",
       pushFeed,
       onSwitchToPay: () => switchTab("pay"),
     });
@@ -1915,7 +1917,7 @@ connectRelays(defaultRelayList());
 inspectPendingQueryRelay();
 
 /* ---------- Light Node Identity, Unique SVG PFP & Uptime Leaderboard ---------- */
-const LB_API_BASE = "https://challenger.lukejudges.com";
+const LB_API_BASE = "https://challenger.sh";
 const LB_ADJS = [
   "Quorum", "Merkle", "ShaMap", "Ledger", "Apex", "Turbo", "Salt", "Zero",
   "Pulse", "Beacon", "Proof", "Delta", "Vortex", "Vector", "Prism", "Cipher",
@@ -2194,7 +2196,7 @@ function myRefCode() {
 }
 
 function myInviteUrl() {
-  return `https://light.lukejudges.com/?ref=${encodeURIComponent(myRefCode())}`;
+  return `https://light.challenger.sh/?ref=${encodeURIComponent(myRefCode())}`;
 }
 
 function myAvatarSeed() {
@@ -4318,7 +4320,7 @@ if (el("lb-pair-copy-code")) {
 if (el("lb-pair-copy-link")) {
   el("lb-pair-copy-link").addEventListener("click", () => {
     if (!currentPairRawCode) return;
-    const link = `https://light.lukejudges.com/#pair=${encodeURIComponent(currentPairRawCode)}`;
+    const link = `https://light.challenger.sh/#pair=${encodeURIComponent(currentPairRawCode)}`;
     navigator.clipboard?.writeText(link).then(() => {
       setPairStatus("Copied 1-click sync link — open it on your desktop browser.", "ok");
     }).catch(() => {});

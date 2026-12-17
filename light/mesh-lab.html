@@ -2,12 +2,27 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://challenger.lukejudges.com https: wss: ws://127.0.0.1:* ws://localhost:*; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://challenger.sh https://challenger.lukejudges.com https: wss: ws://127.0.0.1:* ws://localhost:*; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <link rel="canonical" href="https://challenger.sh/mesh">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0D0C0B">
   <meta name="color-scheme" content="dark">
   <title>Challenger Mesh · Free public XRPL endpoint, verified on your device</title>
   <meta name="description" content="One free public XRP Ledger endpoint for wallets, apps and AI agents. Live routing, live community verifiers and a real-time ledger pulse.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Challenger Mesh">
+  <meta property="og:url" content="https://challenger.sh/mesh">
+  <meta property="og:title" content="Challenger Mesh · Free public XRPL endpoint, verified on your device">
+  <meta property="og:description" content="One free public XRP Ledger endpoint for wallets, apps and AI agents. Live routing, community verifiers, and zero-trust ledger proofs.">
+  <meta property="og:image" content="https://challenger.sh/assets/og-zero-trust-xrpl-mesh.jpg?v=2">
+  <meta property="og:image:secure_url" content="https://challenger.sh/assets/og-zero-trust-xrpl-mesh.jpg?v=2">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:alt" content="Challenger Mesh — Zero-trust global XRP Ledger endpoint">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Challenger Mesh · Free public XRPL endpoint">
+  <meta name="twitter:description" content="One free public XRP Ledger endpoint for wallets, apps and AI agents, verified on your device.">
+  <meta name="twitter:image" content="https://challenger.sh/assets/og-zero-trust-xrpl-mesh.jpg?v=2">
+  <meta name="twitter:image:alt" content="Challenger Mesh — Zero-trust global XRP Ledger endpoint">
   <meta name="robots" content="noindex, nofollow">
   <link rel="icon" href="./icon-192.png?v=5">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -978,21 +993,72 @@
       .hist-kpis > div:nth-child(3) { border-right: 0; }
       .hist-kpis > div:nth-child(n+4) { border-top: 1px solid var(--rule); }
     }
+    /* Responsive Suite Topbar */
+    .topbar.suite-mesh { height: auto; min-height: 60px; }
+    .topbar.suite-mesh .topbar-inner {
+      max-width: 1360px; height: 60px; margin: 0 auto; padding: 0 24px;
+      display: flex; align-items: center; gap: 20px; justify-content: flex-start; min-width: 0;
+    }
+    .mesh-brand {
+      display: inline-flex; align-items: center; gap: 10px; flex: none;
+      font-family: var(--display); font-weight: 700; font-size: 23px;
+      letter-spacing: 0.035em; text-transform: uppercase; text-decoration: none; color: var(--ink);
+    }
+    .mesh-brand img { width: 28px; height: 28px; border-radius: 3px; border: 1px solid var(--rule2); flex: none; }
+    .mesh-nav {
+      display: flex; align-items: stretch; height: 100%; margin-left: 16px;
+      min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; white-space: nowrap;
+    }
+    .mesh-nav::-webkit-scrollbar { display: none; }
+    .mesh-nav a {
+      position: relative; display: inline-flex; align-items: center; padding: 0 13px; flex: none;
+      font-family: var(--mono); font-size: 11.5px; font-weight: 500; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--muted); text-decoration: none;
+    }
+    .mesh-nav a:hover { color: var(--ink); }
+    .mesh-nav a.active { color: var(--ink); box-shadow: inset 0 -2px 0 var(--warn); }
+    .mesh-meta { margin-left: auto; display: flex; align-items: center; gap: 14px; flex: none; }
+    @media (max-width: 960px) {
+      .topbar.suite-mesh .topbar-inner { padding: 0 14px; gap: 12px; }
+      .mesh-nav { margin-left: 4px; }
+      .mesh-nav a { padding: 0 9px; font-size: 11px; letter-spacing: 0.05em; }
+    }
+    @media (max-width: 780px) {
+      .topbar.suite-mesh .topbar-inner {
+        height: auto; flex-wrap: wrap; padding: 10px 14px 0; gap: 6px 10px;
+      }
+      .mesh-brand { font-size: 20px; gap: 8px; }
+      .mesh-brand img { width: 24px; height: 24px; }
+      .mesh-nav {
+        order: 3; width: calc(100% + 28px); margin: 4px -14px 0; padding: 0 10px;
+        height: 38px; border-top: 1px solid var(--rule);
+      }
+      .mesh-nav a { padding: 0 10px; }
+      .mesh-meta { gap: 8px; font-size: 11px; }
+      .mesh-meta .opt { display: none; }
+    }
   </style>
 </head>
 <body>
-  <header class="topbar">
+  <header class="topbar suite-mesh">
     <div class="topbar-inner">
-      <a class="brand" href="./" aria-label="Challenger Light home">
-        <img src="./icon-192.png?v=5" alt="">
-        <span>Challenger</span><span class="slash">/</span><span class="sub">Mesh</span>
+      <a class="brand mesh-brand" href="https://challenger.sh/" aria-label="Challenger home">
+        <img src="./icon-192.png?v=5" alt="Challenger">
+        <span>CHALLENGER</span>
       </a>
-      <nav class="top-meta" aria-label="Network status">
+      <nav class="mesh-nav" aria-label="Primary">
+        <a href="https://dex.challenger.sh">DEX</a>
+        <a href="https://light.challenger.sh">Light</a>
+        <a href="https://challenger.sh/mesh" class="active">Mesh</a>
+        <a href="https://challenger.sh/benchmarks">Benchmarks</a>
+        <a href="https://challenger.sh/ai">AI / MCP</a>
+        <a href="https://challenger.sh/blog/">Blog</a>
+        <a href="https://challenger.sh/#install">Install</a>
+      </nav>
+      <div class="top-meta mesh-meta">
         <span><i class="led" id="top-led"></i><span id="top-status">Connecting</span></span>
         <span class="opt" id="top-ledger">Ledger —</span>
-        <a class="opt" href="https://challenger.lukejudges.com/network.json" target="_blank" rel="noopener">network.json</a>
-        <a class="cta" href="./">Light app →</a>
-      </nav>
+      </div>
     </div>
   </header>
 
@@ -1017,7 +1083,7 @@
               <p class="label"><b>Free</b> · No API key</p>
             </div>
             <div class="ep-main" id="ep-panel" role="tabpanel" aria-labelledby="tab-ws">
-              <code class="ep-url" id="public-endpoint-url">wss://mesh.lukejudges.com/</code>
+              <code class="ep-url" id="public-endpoint-url">wss://mesh.challenger.sh/</code>
               <button type="button" class="btn-copy" id="btn-copy-endpoint">Copy URL</button>
             </div>
             <p class="ep-hint" id="ep-hint">Paste this wherever a wallet, app or agent asks for a server address.</p>
@@ -1050,7 +1116,7 @@
             <div class="rtt"><span class="rtt-num" id="rtt-num">—</span><span class="rtt-unit">ms</span></div>
             <div class="rtt-copy">
               <strong id="rtt-word">Measuring</strong>
-              <span id="rtt-sub">Round trip from this browser to light.lukejudges.com/ready</span>
+              <span id="rtt-sub">Round trip from this browser to light.challenger.sh/ready</span>
             </div>
             <div class="rtt-hist" id="rtt-hist" role="img" aria-label="Recent round-trip measurements"></div>
           </div>
@@ -1094,7 +1160,7 @@
             </div>
 
             <div class="contrib-cmd">
-              <code id="native-relay-cmd">curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash</code>
+              <code id="native-relay-cmd">curl -fsSL https://challenger.sh/install-relay.sh | bash</code>
               <button type="button" id="btn-copy-relay-cmd">Copy</button>
             </div>
 
@@ -1116,7 +1182,7 @@
 
                 <div class="contrib-meta-row"><span>Stop anytime</span></div>
                 <div class="contrib-cmd">
-                  <code id="native-relay-stop">curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop</code>
+                  <code id="native-relay-stop">curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --stop</code>
                   <button type="button" id="btn-copy-stop-cmd">Copy</button>
                 </div>
 
@@ -1282,7 +1348,7 @@
         </div>
         <div class="hist-controls">
           <select id="hist-region" class="hist-select" aria-label="Select relay region">
-            <option value="https://mesh.lukejudges.com/histograms">Auto (Closest Relay)</option>
+            <option value="https://mesh.challenger.sh/histograms">Auto (Closest Relay)</option>
             <option value="https://eu-origin.light.lukejudges.com/histograms">EU (Frankfurt)</option>
             <option value="https://us-east.light.lukejudges.com/histograms">US-East (Ashburn)</option>
             <option value="https://us-west.light.lukejudges.com/histograms">US-West (Hillsboro)</option>
@@ -1333,7 +1399,52 @@
           <span><i class="hd-slow"></i>&gt;250ms</span>
           <span id="hist-mode-label">Mode: Cumulative since relay start</span>
         </div>
-        <span>API: <a id="hist-api-link" href="https://mesh.lukejudges.com/histograms" target="_blank" rel="noopener">GET /histograms</a></span>
+        <span>API: <a id="hist-api-link" href="https://mesh.challenger.sh/histograms" target="_blank" rel="noopener">GET /histograms</a></span>
+      </div>
+    </section>
+
+    <!-- 05 // MERGED PUBLIC RPC QUICKSTART -->
+    <section class="hist-sec" id="rpc-quickstart" aria-labelledby="rpc-title" style="margin-top:24px;">
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:12px; margin-bottom:14px;">
+        <div>
+          <p class="kicker" style="margin-bottom:4px;"><span class="kn">05</span><span>Public Mainnet RPC</span><span class="kr">Zero API Key · Full History</span></p>
+          <h2 id="rpc-title" style="margin:0; font-size:22px; letter-spacing:0.02em;">Drop-In XRPL WebSocket RPC (<code>wss://mesh.challenger.sh/</code>)</h2>
+        </div>
+        <a class="cta" href="https://challenger.sh/rpc" style="text-decoration:none;">Interactive Browser RPC Tester →</a>
+      </div>
+      <p style="color:var(--muted, #9C948A); font-size:13.5px; margin:0 0 14px; max-width:78ch;">
+        Standard XRPL JSON-RPC over WebSocket routed across 5 global Bonneville relays with R2 Lakehouse full history (genesis <code>#32,570</code> to tip, 23/24 parity vs <code>s2.ripple.com</code>, 3,000 req/min per IP, 8 MiB buffer).
+      </p>
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:14px;">
+        <div style="background:#0D0C0B; border:1px solid #26231F; border-radius:4px; padding:12px 14px;">
+          <div style="font-family:monospace; font-size:11px; color:#FFB23E; text-transform:uppercase; margin-bottom:8px;">JavaScript (xrpl.js v4)</div>
+          <pre style="margin:0; font-size:12px; overflow-x:auto; color:#F3EFE6;"><code>import { Client } from "xrpl";
+const client = new Client("wss://mesh.challenger.sh/");
+await client.connect();
+const res = await client.request({
+  command: "account_tx",
+  account: "rGRUZfeqTrwizmiT4fZdVYgEWdoac2WBQ",
+  limit: 20, api_version: 2,
+});</code></pre>
+        </div>
+        <div style="background:#0D0C0B; border:1px solid #26231F; border-radius:4px; padding:12px 14px;">
+          <div style="font-family:monospace; font-size:11px; color:#FFB23E; text-transform:uppercase; margin-bottom:8px;">Python (xrpl-py)</div>
+          <pre style="margin:0; font-size:12px; overflow-x:auto; color:#F3EFE6;"><code>from xrpl.clients import WebsocketClient
+from xrpl.models.requests import AccountTx
+with WebsocketClient("wss://mesh.challenger.sh/") as c:
+    r = c.request(AccountTx(
+        account="rGRUZfeqTrwizmiT4fZdVYgEWdoac2WBQ",
+        limit=20, forward=True,
+    ))</code></pre>
+        </div>
+        <div style="background:#0D0C0B; border:1px solid #26231F; border-radius:4px; padding:12px 14px;">
+          <div style="font-family:monospace; font-size:11px; color:#FFB23E; text-transform:uppercase; margin-bottom:8px;">Rust Pitwall Parity Check</div>
+          <pre style="margin:0; font-size:12px; overflow-x:auto; color:#F3EFE6;"><code>git clone https://github.com/LJ-XRPL/challenger
+cd challenger
+cargo run -p xrpl-pitwall -- parity \
+  --target wss://mesh.challenger.sh/ \
+  --ref wss://s2.ripple.com/</code></pre>
+        </div>
       </div>
     </section>
 

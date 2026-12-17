@@ -168,7 +168,7 @@ pub struct LakehouseReader {
 impl LakehouseReader {
     /// Initializes an R2 Lakehouse reader from either:
     /// 1. Authenticated R2 S3 credentials (`R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`,
-    ///    `R2_SECRET_ACCESS_KEY`) + optional `LAKEHOUSE_PUBLIC_URL` (default `https://archive.lukejudges.com`), OR
+    ///    `R2_SECRET_ACCESS_KEY`) + optional `LAKEHOUSE_PUBLIC_URL` (default `https://archive.challenger.sh`), OR
     /// 2. Public read-only mode via `LAKEHOUSE_PUBLIC_URL` alone (zero credentials — ideal for community relays).
     pub fn from_env(http: reqwest::Client) -> Option<Self> {
         let s3_creds = (|| {
@@ -192,7 +192,7 @@ impl LakehouseReader {
         let public_base_url = match explicit_public.as_deref() {
             Some(v) if v.trim().eq_ignore_ascii_case("none") || v.trim().is_empty() => None,
             Some(v) => Some(v.trim().trim_end_matches('/').to_owned()),
-            None if s3_creds.is_some() => Some("https://archive.lukejudges.com".to_owned()),
+            None if s3_creds.is_some() => Some("https://archive.challenger.sh".to_owned()),
             None => None,
         };
 

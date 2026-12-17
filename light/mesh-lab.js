@@ -3,17 +3,17 @@
 // and /ready + /health of the public relay. Simulated nodes only appear when
 // switched on in the developer drawer, and are tagged as simulated everywhere.
 
-const NETWORK_URL = "https://challenger.lukejudges.com/network.json";
-const LEADERBOARD_URL = "https://challenger.lukejudges.com/api/light/leaderboard?window=all";
-const WS_URL = "wss://mesh.lukejudges.com/";
+const NETWORK_URL = "https://challenger.sh/network.json";
+const LEADERBOARD_URL = "https://challenger.sh/api/light/leaderboard?window=all";
+const WS_URL = "wss://mesh.challenger.sh/";
 
 // Used only if network.json cannot be fetched; it is the documented public relay.
 const DEFAULT_RELAY = {
   id: "eu-relayer",
-  url: "https://light.lukejudges.com",
+  url: "https://light.challenger.sh",
   ws_url: WS_URL,
-  ready_url: "https://light.lukejudges.com/health",
-  health_url: "https://light.lukejudges.com/health",
+  ready_url: "https://light.challenger.sh/health",
+  health_url: "https://light.challenger.sh/health",
   kind: "relay",
   region: "eu-central",
   tier: "free",
@@ -1035,7 +1035,7 @@ function renderRouting() {
       : `Round trip from this browser to ${hostPath(best.ready_url)}`
     : S.ranked.length
       ? "No relay answered. Retrying every 10 seconds."
-      : "Round trip from this browser to light.lukejudges.com/ready";
+      : "Round trip from this browser to light.challenger.sh/ready";
 
   const hist = $("rtt-hist");
   const real = S.rttHist.filter((v) => v != null);
@@ -1447,7 +1447,7 @@ function renderEndpoint() {
 }
 
 function renderSnippet() {
-  $("sdk-snippet").textContent = `import { createAutoClient } from "https://light.lukejudges.com/embed/challenger-xrpl.js";
+  $("sdk-snippet").textContent = `import { createAutoClient } from "https://light.challenger.sh/embed/challenger-xrpl.js";
 
 const client = await createAutoClient({
   networkUrl: "${NETWORK_URL}",
@@ -1703,8 +1703,8 @@ function wireUi() {
 
 /* ───────────────────────── contribute to mesh (WebRTC + Native Relay) ───────────────────────── */
 
-const SIGNAL_URL = "https://challenger.lukejudges.com/api/mesh/signal";
-const REGISTER_URL = "https://challenger.lukejudges.com/api/mesh/register";
+const SIGNAL_URL = "https://challenger.sh/api/mesh/signal";
+const REGISTER_URL = "https://challenger.sh/api/mesh/register";
 
 function initContributeMesh() {
   const btnCopyCmd = $("btn-copy-relay-cmd");
@@ -1732,15 +1732,15 @@ function initContributeMesh() {
       if (label) envParts.push(`$env:CHALLENGER_LABEL="${label}"`);
       if (region && region !== "community") envParts.push(`$env:CHALLENGER_REGION="${region}"`);
       const prefix = envParts.length ? envParts.join("; ") + "; " : "";
-      if (cmdEl) cmdEl.textContent = `${prefix}irm https://challenger.lukejudges.com/install-relay.ps1 | iex`;
-      if (stopEl) stopEl.textContent = `$env:CHALLENGER_STOP="1"; irm https://challenger.lukejudges.com/install-relay.ps1 | iex`;
+      if (cmdEl) cmdEl.textContent = `${prefix}irm https://challenger.sh/install-relay.ps1 | iex`;
+      if (stopEl) stopEl.textContent = `$env:CHALLENGER_STOP="1"; irm https://challenger.sh/install-relay.ps1 | iex`;
     } else {
       const envParts = [];
       if (label) envParts.push(`CHALLENGER_LABEL="${label}"`);
       if (region && region !== "community") envParts.push(`CHALLENGER_REGION=${region}`);
       const envPrefix = envParts.length ? envParts.join(" ") + " " : "";
-      if (cmdEl) cmdEl.textContent = `curl -fsSL https://challenger.lukejudges.com/install-relay.sh | ${envPrefix}bash`;
-      if (stopEl) stopEl.textContent = `curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop`;
+      if (cmdEl) cmdEl.textContent = `curl -fsSL https://challenger.sh/install-relay.sh | ${envPrefix}bash`;
+      if (stopEl) stopEl.textContent = `curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --stop`;
     }
   }
 
