@@ -31,6 +31,8 @@ pub struct Catalog {
     pub ranges: Vec<CatalogRange>,
 }
 
+// Mirrors the on-disk catalog schema; not every field is read yet.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct CatalogRange {
     pub kind: String,
@@ -55,6 +57,7 @@ pub struct XrppSegment {
     pub digest: [u8; 32],
 }
 
+#[allow(dead_code)] // `first`/`last` mirror the directory header; not read yet.
 #[derive(Debug, Clone)]
 pub struct XrppDirectory {
     pub first: u32,
@@ -589,6 +592,8 @@ pub fn decode_xrph_segment(
 
     // 1. Decode all tx pages upfront (needed for hash recipes 1 & 10).
     let mut tx_pages: Vec<TxPageOwned> = Vec::with_capacity(n);
+    #[allow(clippy::needless_range_loop)]
+    // `i` also indexes sections; must panic if pages.len() < n.
     for i in 0..n {
         let mut raw = decompress_section(1 + 2 * i)?;
         if version == 3 {
@@ -743,8 +748,8 @@ pub fn decode_xrph_segment(
                 return Err("recipe nargs overflow".into());
             }
             let mut args = [0usize; 6];
-            for j in 0..nargs {
-                args[j] = ar.var(ITEMS_MAX)?;
+            for slot in &mut args[..nargs] {
+                *slot = ar.var(ITEMS_MAX)?;
             }
             let mut page_num: u64 = 0;
             if mode == 9 {
@@ -754,8 +759,8 @@ pub fn decode_xrph_segment(
                 8 => {
                     let mut input = Vec::with_capacity(82);
                     input.extend_from_slice(b"\0B");
-                    for j in 0..4 {
-                        input.extend_from_slice(self.val(args[j])?);
+                    for &a in &args[..4] {
+                        input.extend_from_slice(self.val(a)?);
                     }
                     let mut out = sha512_half(&input);
                     let tail = self.val(args[4])?;
@@ -835,8 +840,8 @@ pub fn decode_xrph_segment(
                     let mut input = Vec::with_capacity(64);
                     input.push(0);
                     input.push(ns);
-                    for j in 0..nargs {
-                        input.extend_from_slice(self.val(args[j])?);
+                    for &a in &args[..nargs] {
+                        input.extend_from_slice(self.val(a)?);
                     }
                     sha512_half(&input)
                 }
@@ -896,7 +901,7 @@ pub fn decode_xrph_segment(
         ) -> Result<(), String> {
             let sh_idx = r.var(self.shapes.len())?;
             let shape = self.shapes[sh_idx].clone();
-            let mask = r.take((shape.len() + 7) / 8)?;
+            let mask = r.take(shape.len().div_ceil(8))?;
             let hlen = self.headers.len();
             let entry = cache.entry(key).or_insert_with(|| vec![usize::MAX; hlen]);
             let mut aids = Vec::with_capacity(shape.len());
@@ -960,7 +965,7 @@ pub fn decode_xrph_segment(
         ) -> Result<(), String> {
             let sh_idx = r.var(self.shapes.len())?;
             let shape = &self.shapes[sh_idx];
-            let mask = r.take((shape.len() + 7) / 8)?;
+            let mask = r.take(shape.len().div_ceil(8))?;
             let hlen = self.headers.len();
             let entry = cache.entry(key).or_insert_with(|| vec![usize::MAX; hlen]);
             for (j, &hid) in shape.iter().enumerate() {
@@ -1042,7 +1047,7 @@ pub fn decode_xrph_segment(
                     }
                 }
             }
-            let txs = row.txs.iter().cloned().zip(metas.into_iter()).collect();
+            let txs = row.txs.iter().cloned().zip(metas).collect();
             out_ledgers.push(BinaryLedger {
                 seq: row.seq,
                 header: row.header.clone(),

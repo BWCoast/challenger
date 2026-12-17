@@ -478,7 +478,9 @@ pub async fn run_pay_cli(args: &[String]) -> Result<(), String> {
                         .and_then(Value::as_str)
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(15);
-                    ((base.saturating_mul(12) + 9) / 10).clamp(10, MAX_PAY_FEE_DROPS)
+                    base.saturating_mul(12)
+                        .div_ceil(10)
+                        .clamp(10, MAX_PAY_FEE_DROPS)
                 }
                 Err(_) => 15,
             };

@@ -406,6 +406,7 @@ mod tests {
             .unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_v1_envelope(
         pub_master: &NodePublicKey,
         pub_master_sec: &xrpl_crypto::NodePrivateKey,

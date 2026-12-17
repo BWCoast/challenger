@@ -42,6 +42,7 @@ struct DecodedPackOps {
     ledgers: Vec<(u32, Vec<StateOp>)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_build_checkpoints(
     store: Arc<ObjectStore>,
     archive_base: String,

@@ -746,16 +746,10 @@ impl RelayNodeTelemetry {
     /// Proof cache hit percentage (`0..=100`), or `None` when no proofs have been served.
     #[must_use]
     pub fn cache_hit_pct(&self) -> Option<u64> {
-        if self.proofs_served == 0 {
-            None
-        } else {
-            Some(
-                self.proof_cache_hits
-                    .min(self.proofs_served)
-                    .saturating_mul(100)
-                    / self.proofs_served,
-            )
-        }
+        self.proof_cache_hits
+            .min(self.proofs_served)
+            .saturating_mul(100)
+            .checked_div(self.proofs_served)
     }
 }
 
@@ -3407,13 +3401,12 @@ fn render_mesh_fleet_summary_line(
         .sum();
     let total_hedged: u64 = relays.iter().map(|r| r.proof_hedged).sum();
 
-    let cache_str = if total_proofs > 0 {
-        format!(
-            "{}% cache",
-            total_cache_hits.saturating_mul(100) / total_proofs
-        )
-    } else {
-        "- cache".to_owned()
+    let cache_str = match total_cache_hits
+        .saturating_mul(100)
+        .checked_div(total_proofs)
+    {
+        Some(pct) => format!("{pct}% cache"),
+        None => "- cache".to_owned(),
     };
     let health_color = if live == total && total > 0 {
         palette.primary
@@ -3469,10 +3462,12 @@ fn render_mesh_fleet_card(
         .map(|r| r.proof_cache_hits.min(r.proofs_served))
         .sum();
     let total_hedged: u64 = relays.iter().map(|r| r.proof_hedged).sum();
-    let agg_cache_str = if total_proofs > 0 {
-        format!("{}%", total_cache_hits.saturating_mul(100) / total_proofs)
-    } else {
-        "-".to_owned()
+    let agg_cache_str = match total_cache_hits
+        .saturating_mul(100)
+        .checked_div(total_proofs)
+    {
+        Some(pct) => format!("{pct}%"),
+        None => "-".to_owned(),
     };
     let health_color = if live == total {
         palette.primary
@@ -4278,7 +4273,7 @@ fn format_commas(n: u64) -> String {
     let len = s.len();
     let mut out = String::with_capacity(len + len / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

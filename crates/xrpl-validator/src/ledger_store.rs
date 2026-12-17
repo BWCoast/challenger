@@ -1641,7 +1641,7 @@ impl LedgerManager {
         let atomic_seq = self
             .store_metrics
             .bonneville_latest_seq
-            .load(Ordering::Relaxed) as u32;
+            .load(Ordering::Relaxed);
         let tip_seq = if atomic_seq > 0 {
             atomic_seq
         } else {
@@ -6036,7 +6036,7 @@ mod tests {
             .try_get(Keylet::account(&first).key.as_bytes())
             .expect("lookup genesis account")
             .expect("genesis account root must exist");
-        let sle = STObject::from_bytes(&raw).expect("decode genesis account SLE");
+        let sle = STObject::from_bytes(raw).expect("decode genesis account SLE");
         assert_eq!(sle.get_account(&sf::ACCOUNT), Some(first));
         assert_eq!(
             sle.get_amount(&sf::BALANCE),

@@ -1408,7 +1408,7 @@ fn vault_deposit_succeeds_when_wide_total_mantissa_exceeds_i64_max() {
         &depositor,
         2,
         key.key,
-        STAmount::xrp(1 * XRP).unwrap(),
+        STAmount::xrp(XRP).unwrap(),
     );
     assert_eq!(run(&mut view, dep2, &depositor), TER::TesSuccess);
 }

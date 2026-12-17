@@ -6,6 +6,9 @@
 //! raw signed UNL JSON at `/unl` (so mobile browsers avoid CORS while still verifying the
 //! publisher's signature locally in WASM), and optionally serves the static Challenger Light PWA.
 
+// Tuple-heavy caches and channels; aliases would not make them clearer.
+#![allow(clippy::type_complexity)]
+
 mod lakehouse;
 mod peer_model;
 use peer_model::{PeerContext, PeerDecisionModel};
@@ -1464,7 +1467,7 @@ impl AppState {
                     .filter(|(k, _)| k.as_str() != FEE_SETTINGS_KEYLET_HEX)
                     .map(|(k, (_, c))| (k.clone(), *c))
                     .collect();
-                ranked.sort_by(|a, b| b.1.cmp(&a.1));
+                ranked.sort_by_key(|e| std::cmp::Reverse(e.1));
                 for (k, _) in ranked.into_iter().take(16) {
                     keys_to_warm.push(k);
                 }
@@ -1480,7 +1483,7 @@ impl AppState {
                         .values()
                         .map(|(_, c, cmd, req)| (*c, cmd.clone(), req.clone()))
                         .collect();
-                    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+                    ranked.sort_by_key(|e| std::cmp::Reverse(e.0));
                     for (_, cmd, req) in ranked.into_iter().take(16) {
                         hub_rpcs_to_warm.push((cmd, req));
                     }
@@ -2431,7 +2434,7 @@ async fn run_overlay_loop(state: Arc<AppState>, mut event_rx: xrpl_overlay::Over
                             continue;
                         }
                         if let Some(cookie64) = data.request_cookie {
-                            let cookie = cookie64 as u32;
+                            let cookie = cookie64;
                             if u64::from(cookie) != u64::from(cookie64) {
                                 continue;
                             }

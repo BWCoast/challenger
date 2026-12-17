@@ -1390,6 +1390,8 @@ impl LightVerifier {
     }
 
     /// Verifies a 16-way SHAMap Merkle proof for an XRPL `AMM` pool against `header.account_hash`.
+    // Public API mirrored by the FFI and WASM bindings; keep the flat signature.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_amm_proof_bytes(
         &self,
         ledger_hash: &[u8; 32],
