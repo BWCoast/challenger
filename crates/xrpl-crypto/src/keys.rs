@@ -413,7 +413,7 @@ impl PublicKey {
         let Ok(parsed_sig) = K256Signature::from_scalars(r_be, s_be) else {
             return false;
         };
-        let normalized = parsed_sig.normalize_s().unwrap_or(parsed_sig);
+        let normalized = parsed_sig.normalize_s();
         vk.verify_prehash(digest, &normalized).is_ok()
     }
 }
@@ -586,7 +586,7 @@ impl SecretKey {
                 let sk = K256SigningKey::from_slice(&self.0)
                     .map_err(|_| CryptoError::InvalidSecretKey)?;
                 let vk = sk.verifying_key();
-                let point = vk.to_encoded_point(true);
+                let point = vk.to_sec1_point(true);
                 PublicKey::from_slice(point.as_bytes())
             }
             KeyType::Ed25519 => {
@@ -663,7 +663,7 @@ impl SecretKey {
         let sig: K256Signature = sk
             .sign_prehash(digest)
             .map_err(|_| CryptoError::InvalidSecretKey)?;
-        let low_s = sig.normalize_s().unwrap_or(sig);
+        let low_s = sig.normalize_s();
         Ok(Signature(low_s.to_der().as_bytes().to_vec()))
     }
 }
