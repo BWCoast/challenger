@@ -3219,7 +3219,7 @@ async fn run_peer_connector(
                 }
             }
         }
-        let delay = if first {
+        let _delay = if first {
             first = false;
             Duration::from_millis(350)
         } else {

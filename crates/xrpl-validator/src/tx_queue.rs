@@ -49,6 +49,7 @@ pub(crate) struct TxQueue {
 }
 
 impl TxQueue {
+    #[allow(dead_code)]
     pub(crate) fn new(standalone: bool) -> Self {
         Self::with_config(standalone, &TransactionQueueConfig::default())
     }

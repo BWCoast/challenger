@@ -1705,6 +1705,7 @@ pub(crate) fn apply_v2_payment_deliver_max(tx_json: &mut Value) {
     }
 }
 
+#[cfg(test)]
 fn format_tx_entry(
     header: &LedgerHeader,
     tx_hash: &Hash256,
@@ -2133,6 +2134,7 @@ pub(crate) fn tx_lookup_from_store(
 
 /// Formats a single transaction entry for `ledger(transactions: true)` using `rippled`'s
 /// API v1 flat tx + `"metaData"` JSON schema (or hex hash / binary blob when requested).
+#[cfg(test)]
 pub(crate) fn format_ledger_tx_entry(
     key: &[u8; 32],
     payload: &[u8],
@@ -2642,6 +2644,7 @@ pub fn sign_rpc(
     }))
 }
 
+#[allow(dead_code)]
 fn amount_to_f64(amt: &STAmount) -> f64 {
     match amt {
         STAmount::Xrp { drops, negative } => {
@@ -2656,6 +2659,7 @@ fn amount_to_f64(amt: &STAmount) -> f64 {
     }
 }
 
+#[allow(dead_code)]
 fn f64_to_amount(val: f64, issue: &Issue) -> Option<STAmount> {
     if !val.is_finite() || val <= 0.0 {
         return None;
@@ -2679,6 +2683,7 @@ fn f64_to_amount(val: f64, issue: &Issue) -> Option<STAmount> {
     }
 }
 
+#[allow(dead_code)]
 fn account_trustline_issues<S: StateRead>(
     state: &S,
     acct: &AccountId,
@@ -2742,6 +2747,7 @@ fn account_trustline_issues<S: StateRead>(
     Ok(out)
 }
 
+#[allow(dead_code)]
 fn quote_book_one_hop<S: StateRead>(
     state: &S,
     src_issue: &Issue,
@@ -2801,6 +2807,7 @@ fn quote_book_one_hop<S: StateRead>(
     Ok((rem_dest <= 1e-12 && total_src > 0.0).then_some(total_src))
 }
 
+#[allow(dead_code)]
 fn ripple_path_find_impl<S: StateRead>(state: &S, params: &Value) -> Result<Value, ReadErr> {
     let src_str = params
         .get("source_account")
@@ -2918,10 +2925,12 @@ fn ripple_path_find_impl<S: StateRead>(state: &S, params: &Value) -> Result<Valu
     }))
 }
 
+#[allow(dead_code)]
 pub fn ripple_path_find(snap: &LedgerSnapshot, params: &Value) -> Result<Value, RpcError> {
     unwrap_no_miss(ripple_path_find_impl(snap, params))
 }
 
+#[allow(dead_code)]
 pub fn ripple_path_find_from_snapshot(
     header: &LedgerHeader,
     snap: &StateSnapshot,
