@@ -4310,7 +4310,6 @@ fn sanitize_forwarded_rpc_params(ws_req: &serde_json::Value) -> serde_json::Map<
             if matches!(
                 k.as_str(),
                 "id" | "command"
-                    | "api_version"
                     | "accounts"
                     | "full"
                     | "vetoed"
@@ -4320,6 +4319,14 @@ fn sanitize_forwarded_rpc_params(ws_req: &serde_json::Value) -> serde_json::Map<
                     | "seed_hex"
                     | "key_type"
             ) {
+                continue;
+            }
+            if k == "api_version" {
+                if let Some(n) = v.as_u64() {
+                    if n == 1 || n == 2 {
+                        param_obj.insert(k.clone(), serde_json::json!(n));
+                    }
+                }
                 continue;
             }
             if k == "limit" {
