@@ -9,7 +9,7 @@ pub const DASHBOARD_ICON_PNG: &[u8] = include_bytes!("../assets/icon-192.png");
 /// Complete self-contained HTML/CSS/JS operator dashboard served on `GET /` and `GET /dashboard`.
 ///
 /// Strict CSP/XSS compliant: zero external URLs, strict `createElement`/`textContent` DOM
-/// rendering, 9-page Pitwall cockpit with 3D Mesh Globe, 4 TUI themes, Pipeline Waterfall,
+/// rendering, 9-page validator dashboard with 3D Mesh Globe, 4 TUI themes, Pipeline Waterfall,
 /// RCPA Consensus State Machine, Validator Identity/nUNL, Deep Bonneville & SHAMap State
 /// Visibility, RPC v1/v2 Console, Alert Bell, and Live SSE Logs.
 pub const DASHBOARD_HTML: &str = r####"<!doctype html>
@@ -20,7 +20,7 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
   <meta name="color-scheme" content="dark" />
   <meta name="theme-color" content="#141414" />
   <meta property="og:image" content="/assets/hero.jpg" />
-  <title>Challenger Pitwall · Merged Dashboard</title>
+  <title>Challenger · XRPL Validator Dashboard</title>
 
 
   <style>
@@ -1184,7 +1184,7 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
                 </div>
               </div>
               <div class="kpi-cell">
-                <div class="kpi-label">Pitwall matched txs</div>
+                <div class="kpi-label">Applied txs / ledger</div>
                 <div class="kpi-val" id="kpiMatched">—</div>
                 <div class="kpi-foot">
                   <div class="kpi-delta" id="kpiMatchedD">—</div>
@@ -1921,8 +1921,9 @@ pub const DASHBOARD_HTML: &str = r####"<!doctype html>
       renderAgreementKpi();
       document.getElementById("kpiLat").textContent = `${closeMs} ms`;
       document.getElementById("kpiLatD").textContent = `Exec ${ns.close_last_tx_exec_ms ?? Math.max(1, Math.round(closeMs * 0.55))}ms · Bonn ${ns.bonneville_last_apply_ms ?? Math.max(1, Math.round(closeMs * 0.3))}ms`;
-      document.getElementById("kpiMatched").textContent = fmtInt(pit.total_matched ?? ns.bonneville_last_diff_entries ?? 0);
-      setStrongTail("kpiMatchedD", `${pit.total_diverged ?? 0} diverged`, ` · lag ${pit.lag ?? rt.validated_tip_lag_ledgers ?? 0}`);
+      const lastTxCount = lgr.history?.[0]?.tx_leaf_count ?? liveAppliedLast ?? 0;
+      document.getElementById("kpiMatched").textContent = `${fmtInt(lastTxCount)} tx`;
+      setStrongTail("kpiMatchedD", `${fmtInt(ns.bonneville_last_diff_entries ?? 0)} diff`, ` · lag ${rt.validated_tip_lag_ledgers ?? pit.lag ?? 0}`);
       document.getElementById("kpiPeers").textContent = `${peers} TLS`;
       document.getElementById("kpiPeersD").textContent = `${fmtInt(rt.rpc_requests_total)} RPC · ${rt.rpc_requests_rejected_overload_total ?? 0} err`;
       document.getElementById("ovMapSub").textContent = `Frankfurt · ${peers} TLSv1.3 peers · ${MESH_RELAYS.length} global relays (${MESH_RELAYS.filter(r => r.community).length} community)`;
