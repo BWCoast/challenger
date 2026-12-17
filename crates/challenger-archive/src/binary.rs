@@ -109,6 +109,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ledger_decoder_preserves_wire_format_and_rejects_truncation() {
+        let wire = [
+            1, 0, 0, 0, // seq
+            1, 0, 0, 0, 0xaa, // header
+            1, 0, 0, 0, // transaction count
+            2, 0, 0, 0, 0xbb, 0xcc, // transaction
+            1, 0, 0, 0, 0xdd, // metadata
+        ];
+        let ledger = decode_binary_ledger(&wire).unwrap();
+        assert_eq!(ledger.seq, 1);
+        assert_eq!(ledger.header, [0xaa]);
+        assert_eq!(ledger.txs, [(vec![0xbb, 0xcc], vec![0xdd])]);
+        assert_eq!(encode_binary_ledger(&ledger), wire);
+        for end in 0..wire.len() {
+            assert!(decode_binary_ledger(&wire[..end]).is_err());
+        }
+        let mut oversized = wire;
+        oversized[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_binary_ledger(&oversized).is_err());
+    }
+
+    #[test]
     fn binary_ledger_and_roaring_index_roundtrip() {
         let l = BinaryLedger {
             seq: 108_782_010,

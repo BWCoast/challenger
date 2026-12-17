@@ -1,0 +1,2283 @@
+use super::close::collect_block_stm_prefetch_keys;
+use super::*;
+use xrpl_codec::{serialize, sign_transaction, transaction_id, TransactionType};
+use xrpl_consensus::canonical_tx_order;
+use xrpl_tx_engine::load_mainnet_features_str;
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/validator_unit_tmp")
+        .join(format!(
+            "{}_{}_{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    fs::create_dir_all(&base).unwrap();
+    base
+}
+
+#[test]
+fn genesis_account_and_96_amendments_are_deterministic() {
+    assert_eq!(
+        genesis_account_id().to_base58(),
+        "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    );
+    let features_txt = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/mainnet-features.txt"
+    ));
+    let pairs: Vec<(Hash256, String)> = load_mainnet_features_str(features_txt)
+        .into_iter()
+        .map(|(name, id)| (id, name))
+        .collect();
+    assert_eq!(pairs.len(), 96);
+
+    let m1 = LedgerManager::new_in_memory_genesis(&pairs, FeeSettings::default(), None).unwrap();
+    let m2 = LedgerManager::new_in_memory_genesis(&pairs, FeeSettings::default(), None).unwrap();
+    assert_eq!(m1.lcl(), m2.lcl());
+    assert_eq!(m1.complete_ledgers(), "1");
+}
+
+#[test]
+fn restart_restores_flags_complete_ledgers_and_state() {
+    let dir = temp_dir("restart_flags");
+    let mut cfg = ValidatorConfig::default_for_standalone();
+    cfg.resolved_node_db_path = dir.clone();
+    cfg.start_fresh = true;
+
+    let l2_hash;
+    {
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let (l1_seq, l1_hash) = mgr.lcl();
+        assert_eq!(l1_seq, 1);
+
+        // Build signed payment from genesis
+        let genesis_seed = Seed::from_passphrase("masterpassphrase");
+        let (pk, sk) = genesis_seed
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let dst = Seed::from_passphrase("dst")
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id();
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+        tx.set_account(sf::DESTINATION, dst).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(25_000_000).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        let mut tx_signed = tx.clone();
+        sign_transaction(&mut tx_signed, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let raw_tx = serialize(&tx_signed).unwrap();
+        let _txid = transaction_id(&tx_signed).unwrap();
+
+        let mut tx_set = TxSet::new();
+        tx_set.insert_raw(raw_tx).unwrap();
+        let ordered_txs = canonical_tx_order(&tx_set).unwrap();
+        let l1_hdr = mgr.get_snapshot(&l1_hash).unwrap().unwrap().header;
+        let req = CloseLedgerRequest {
+            parent_header: l1_hdr,
+            tx_set,
+            ordered_txs,
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let closed = mgr.close_ledger(&req).unwrap();
+        l2_hash = closed.hash256();
+        assert_eq!(closed.drops, K_MAX_NATIVE_N - 10);
+        mgr.mark_validated(l2_hash, 2).unwrap();
+        mgr.sync_on_shutdown().unwrap();
+    }
+
+    // Restart without --start
+    cfg.start_fresh = false;
+    let mut mgr2 = LedgerManager::open_or_init(&cfg).unwrap();
+    assert_eq!(mgr2.lcl(), (2, l2_hash));
+    assert_eq!(mgr2.validated(), (2, l2_hash));
+    assert_eq!(mgr2.complete_ledgers(), "1-2");
+    let snap2 = mgr2.get_snapshot_by_seq(2).unwrap().unwrap();
+    assert!(snap2.header.accepted);
+    assert!(snap2.header.validated);
+    assert_eq!(snap2.header.drops, K_MAX_NATIVE_N - 10);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn restart_does_not_promote_unvalidated_closed_ledger_to_validated() {
+    let dir = temp_dir("unvalidated_restart");
+    let mut cfg = ValidatorConfig::default_for_standalone();
+    cfg.resolved_node_db_path = dir.clone();
+    cfg.start_fresh = true;
+
+    let l1_hash;
+    let l2_hash;
+    let l3_unvalidated_hash;
+    {
+        let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        let (_l1_seq, h1) = mgr.lcl();
+        l1_hash = h1;
+        let l1_hdr = mgr.get_snapshot(&l1_hash).unwrap().unwrap().header;
+
+        // Close and validate ledger 2
+        let req2 = CloseLedgerRequest {
+            parent_header: l1_hdr,
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let l2_hdr = mgr.close_ledger(&req2).unwrap();
+        l2_hash = l2_hdr.hash256();
+        mgr.mark_validated(l2_hash, 2).unwrap();
+
+        // Close ledger 3 locally WITHOUT marking it validated (e.g., isolated/SIGTERM)
+        let req3 = CloseLedgerRequest {
+            parent_header: l2_hdr,
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 110,
+            close_time_agreed: false,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let l3_hdr = mgr.close_ledger(&req3).unwrap();
+        l3_unvalidated_hash = l3_hdr.hash256();
+        assert!(!mgr.is_seq_validated(3));
+        mgr.sync_on_shutdown().unwrap();
+    }
+
+    // Restart without --start: must restore validated tip at seq=2, NOT seq=3
+    cfg.start_fresh = false;
+    let mut mgr2 = LedgerManager::open_or_init(&cfg).unwrap();
+    assert_eq!(mgr2.validated(), (2, l2_hash));
+    assert_eq!(mgr2.lcl(), (2, l2_hash));
+    assert_eq!(mgr2.complete_ledgers(), "1-2");
+    assert!(mgr2.is_seq_validated(1));
+    assert!(mgr2.is_seq_validated(2));
+    assert!(!mgr2.is_seq_validated(3));
+
+    // Even if the unvalidated ledger 3 snapshot exists in NodeStore, it stays unvalidated
+    let snap3 = mgr2.get_snapshot(&l3_unvalidated_hash).unwrap().unwrap();
+    assert!(!snap3.header.validated);
+    assert_eq!(
+        mgr2.get_snapshot_by_seq(1).unwrap().unwrap().header.hash,
+        l1_hash.0
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn sign_payment(
+    pk: &xrpl_crypto::AccountPublicKey,
+    sk: &xrpl_crypto::AccountPrivateKey,
+    dst: AccountId,
+    drops: u64,
+    seq: u32,
+) -> (Hash256, Vec<u8>) {
+    let mut tx = STObject::new();
+    tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+        .unwrap();
+    tx.set_account(sf::ACCOUNT, pk.account_id()).unwrap();
+    tx.set_account(sf::DESTINATION, dst).unwrap();
+    tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+        .unwrap();
+    tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+        .unwrap();
+    tx.set_u32(sf::SEQUENCE, seq).unwrap();
+    tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+        .unwrap();
+    let mut tx_signed = tx;
+    sign_transaction(&mut tx_signed, pk.as_public_key(), sk.as_secret_key()).unwrap();
+    let raw_tx = serialize(&tx_signed).unwrap();
+    let tx_id = transaction_id(&tx_signed).unwrap();
+    (tx_id, raw_tx)
+}
+
+#[test]
+fn close_ledger_multipass_retries_unfunded_dependency_and_tracks_outcomes() {
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let (l1_seq, l1_hash) = mgr.lcl();
+    assert_eq!(l1_seq, 1);
+    let l1_hdr = mgr.get_snapshot(&l1_hash).unwrap().unwrap().header;
+
+    let (gpk, gsk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let (apk, ask) = Seed::from_passphrase("alice-multipass")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let (bpk, _) = Seed::from_passphrase("bob-multipass")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+
+    // Ordered deliberately with Alice -> Bob BEFORE Genesis -> Alice:
+    // Pass 0 (ApplyFlags::RETRY): Alice->Bob gets TerNoAccount -> retried; Genesis->Alice applies (creates Alice at seq=2).
+    // Pass 1: Alice->Bob now succeeds!
+    // Also include a future-seq tx from Genesis (seq=99 -> TerPreSeq -> retried_txs)
+    // and a stale-seq tx from Genesis (seq=1 duplicate or seq=0 without ticket -> failed_txs).
+    let (id_alice_to_bob, raw_alice_to_bob) =
+        sign_payment(&apk, &ask, bpk.account_id(), 20_000_000, 2);
+    let (id_gen_to_alice, raw_gen_to_alice) =
+        sign_payment(&gpk, &gsk, apk.account_id(), 50_000_000, 1);
+    let (id_future, raw_future) = sign_payment(&gpk, &gsk, bpk.account_id(), 10_000_000, 99);
+    let (id_self_tem, raw_self_tem) = sign_payment(&gpk, &gsk, gpk.account_id(), 10_000_000, 2);
+
+    let mut tx_set = TxSet::new();
+    for (id, raw) in [
+        (id_alice_to_bob, &raw_alice_to_bob),
+        (id_gen_to_alice, &raw_gen_to_alice),
+        (id_future, &raw_future),
+        (id_self_tem, &raw_self_tem),
+    ] {
+        tx_set.insert(id, raw.clone()).unwrap();
+    }
+    let ordered_txs = vec![
+        OrderedTx {
+            tx_id: id_alice_to_bob,
+            account_key: [0x01; 32],
+            seq_proxy: xrpl_consensus::SeqProxy::seq(2),
+            raw_tx: raw_alice_to_bob,
+            decoded_tx: None,
+        },
+        OrderedTx {
+            tx_id: id_gen_to_alice,
+            account_key: [0x02; 32],
+            seq_proxy: xrpl_consensus::SeqProxy::seq(1),
+            raw_tx: raw_gen_to_alice,
+            decoded_tx: None,
+        },
+        OrderedTx {
+            tx_id: id_future,
+            account_key: [0x03; 32],
+            seq_proxy: xrpl_consensus::SeqProxy::seq(99),
+            raw_tx: raw_future,
+            decoded_tx: None,
+        },
+        OrderedTx {
+            tx_id: id_self_tem,
+            account_key: [0x04; 32],
+            seq_proxy: xrpl_consensus::SeqProxy::seq(2),
+            raw_tx: raw_self_tem,
+            decoded_tx: None,
+        },
+    ];
+
+    let req = CloseLedgerRequest {
+        parent_header: l1_hdr,
+        tx_set,
+        ordered_txs,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let outcome = mgr.close_ledger_with_outcome(&req).unwrap();
+    assert!(outcome.applied_txs.contains(&id_gen_to_alice));
+    assert!(outcome.applied_txs.contains(&id_alice_to_bob));
+    assert_eq!(outcome.applied_txs.len(), 2);
+    assert_eq!(outcome.failed_txs, vec![id_self_tem]);
+    assert_eq!(outcome.retried_txs, vec![id_future]);
+    assert!(outcome.validation_amendments.is_empty());
+    // Two transactions applied with Fee=10 each
+    assert_eq!(outcome.header.drops, K_MAX_NATIVE_N - 20);
+}
+
+fn pseudo_tx_base(tx_type: TransactionType) -> STObject {
+    let mut tx = STObject::new();
+    tx.set_u16(sf::TRANSACTION_TYPE, tx_type.as_u16()).unwrap();
+    tx.set_account(sf::ACCOUNT, AccountId::ZERO).unwrap();
+    tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(0).unwrap())
+        .unwrap();
+    tx.set_u32(sf::SEQUENCE, 0).unwrap();
+    tx
+}
+
+fn close_with_pseudo_txs(
+    mgr: &mut LedgerManager,
+    parent_header: LedgerHeader,
+    pseudo_txs: &[STObject],
+) -> CloseLedgerResult {
+    let mut tx_set = TxSet::new();
+    let mut ordered_txs = Vec::new();
+    for (i, tx) in pseudo_txs.iter().enumerate() {
+        let tx_id = transaction_id(tx).unwrap();
+        let raw_tx = serialize(tx).unwrap();
+        tx_set.insert(tx_id, raw_tx.clone()).unwrap();
+        ordered_txs.push(OrderedTx {
+            tx_id,
+            account_key: [u8::try_from(i).unwrap(); 32],
+            seq_proxy: xrpl_consensus::SeqProxy::seq(0),
+            raw_tx,
+            decoded_tx: None,
+        });
+    }
+    let seq = parent_header.ledger_seq + 1;
+    let req = CloseLedgerRequest {
+        parent_header,
+        tx_set,
+        ordered_txs,
+        close_time: 100 + seq * 10,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let outcome = mgr.close_ledger_with_outcome(&req).unwrap();
+    assert_eq!(outcome.header.ledger_seq, seq);
+    assert_eq!(outcome.applied_txs.len(), pseudo_txs.len());
+    outcome
+}
+
+#[test]
+fn close_ledger_syncs_fees_after_set_fee() {
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let before = mgr.fees();
+    let hdr = mgr.lcl_snapshot().unwrap().header;
+
+    let mut set_fee = pseudo_tx_base(TransactionType::SetFee);
+    for (field, drops) in [
+        (sf::BASE_FEE_DROPS, before.base_drops + 15),
+        (
+            sf::RESERVE_BASE_DROPS,
+            before.reserve_base_drops + 1_000_000,
+        ),
+        (
+            sf::RESERVE_INCREMENT_DROPS,
+            before.reserve_increment_drops + 200_000,
+        ),
+    ] {
+        set_fee
+            .set_amount(field, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+    }
+    let outcome = close_with_pseudo_txs(&mut mgr, hdr, &[set_fee]);
+
+    // The manager's fee schedule follows the ledger it just closed, so the next
+    // open and closing views are built with the new fees without waiting for validation.
+    let after = mgr.fees();
+    assert_eq!(after.base_drops, before.base_drops + 15);
+    assert_eq!(
+        after.reserve_base_drops,
+        before.reserve_base_drops + 1_000_000
+    );
+    assert_eq!(
+        after.reserve_increment_drops,
+        before.reserve_increment_drops + 200_000
+    );
+    assert_eq!(*mgr.new_open_view().unwrap().fees(), after);
+
+    // An empty follow-up ledger keeps the new schedule.
+    close_with_pseudo_txs(&mut mgr, outcome.header, &[]);
+    assert_eq!(mgr.fees(), after);
+}
+
+#[test]
+fn close_ledger_updates_negative_unl_on_flag_ledgers() {
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let (validator_pk, _) = Seed::from_passphrase("nunl-validator")
+        .derive_node_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let validator_bytes = validator_pk.as_bytes().to_vec();
+
+    let read_nunl = |mgr: &mut LedgerManager, hash: [u8; 32]| -> Option<STObject> {
+        let snap = mgr.get_snapshot(&Hash256(hash)).unwrap().unwrap();
+        snap.state_map
+            .try_get(Keylet::negative_unl().key.as_bytes())
+            .unwrap()
+            .map(|raw| xrpl_codec::deserialize(raw).unwrap())
+    };
+
+    let mut hdr = mgr.lcl_snapshot().unwrap().header;
+    for seq in 2..=512u32 {
+        let pseudo_txs = if seq == 256 {
+            let mut unl_modify = pseudo_tx_base(TransactionType::UNLModify);
+            unl_modify.set_u8(sf::UNL_MODIFY_DISABLING, 1).unwrap();
+            unl_modify.set_u32(sf::LEDGER_SEQUENCE, 256).unwrap();
+            unl_modify
+                .set_vl(sf::UNL_MODIFY_VALIDATOR, validator_bytes.clone())
+                .unwrap();
+            vec![unl_modify]
+        } else {
+            Vec::new()
+        };
+        hdr = close_with_pseudo_txs(&mut mgr, hdr, &pseudo_txs).header;
+
+        if seq == 256 || seq == 511 {
+            // Flag ledger 256 records the pending change; it stays pending until 512.
+            let nunl = read_nunl(&mut mgr, hdr.hash).expect("NegativeUNL after UNLModify");
+            assert_eq!(
+                nunl.get_vl(&sf::VALIDATOR_TO_DISABLE),
+                Some(validator_bytes.as_slice())
+            );
+            assert!(nunl.get_array(&sf::DISABLED_VALIDATORS).is_none());
+        }
+    }
+
+    // Flag ledger 512 folds the pending entry into DisabledValidators before applying txs.
+    let nunl = read_nunl(&mut mgr, hdr.hash).expect("NegativeUNL at 512");
+    assert!(!nunl.contains(&sf::VALIDATOR_TO_DISABLE));
+    let disabled = nunl.get_array(&sf::DISABLED_VALIDATORS).unwrap();
+    assert_eq!(disabled.len(), 1);
+    assert_eq!(
+        disabled.0[0].1.get_vl(&sf::PUBLIC_KEY),
+        Some(validator_bytes.as_slice())
+    );
+    assert_eq!(
+        disabled.0[0].1.get_u32(&sf::FIRST_LEDGER_SEQUENCE),
+        Some(512)
+    );
+}
+
+#[test]
+fn close_ledger_with_outcome_supplies_amendments_on_voting_ledger_255() {
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    // Seed a supported DefaultYes, unenabled amendment so do_validation returns >= 1 vote
+    let unenabled_id = feature_ids::FIX_CLEANUP3_1_3;
+    assert!(!mgr.rules().enabled(&unenabled_id));
+
+    let mut hdr = mgr.lcl_snapshot().unwrap().header;
+    for seq in 2..=255u32 {
+        let req = CloseLedgerRequest {
+            parent_header: hdr,
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100 + seq * 10,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let outcome = mgr.close_ledger_with_outcome(&req).unwrap();
+        assert_eq!(outcome.header.ledger_seq, seq);
+        if seq == 255 {
+            assert!(
+                outcome.validation_amendments.contains(&unenabled_id),
+                "voting ledger 255 must supply do_validation votes"
+            );
+        } else {
+            assert!(outcome.validation_amendments.is_empty());
+        }
+        hdr = outcome.header;
+    }
+}
+
+#[test]
+fn store_acquired_ledger_does_not_unvalidate_validated_snapshot() {
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+
+    let req2 = CloseLedgerRequest {
+        parent_header: l1_hdr.clone(),
+        tx_set: TxSet::new(),
+        ordered_txs: Vec::new(),
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let mut h2_hdr = mgr.close_ledger(&req2).unwrap();
+    let h2 = h2_hdr.hash256();
+    mgr.mark_validated(h2, 2).unwrap();
+    let snap2_orig = mgr.get_snapshot(&h2).unwrap().unwrap();
+    assert!(snap2_orig.header.validated);
+
+    // Delayed network TMLedgerData arrives with validated=false for h2
+    h2_hdr.validated = false;
+    mgr.store_acquired_ledger(
+        h2_hdr.clone(),
+        snap2_orig.state_map.clone(),
+        snap2_orig.tx_map.clone(),
+    )
+    .unwrap();
+
+    // Closing and validating ledger 3 (exercises mark_validated early-break at seq 2)
+    let req3 = CloseLedgerRequest {
+        parent_header: snap2_orig.header.clone(),
+        tx_set: TxSet::new(),
+        ordered_txs: Vec::new(),
+        close_time: 110,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let h3_hdr = mgr.close_ledger(&req3).unwrap();
+    let h3 = h3_hdr.hash256();
+    mgr.mark_validated(h3, 3).unwrap();
+
+    assert!(
+        mgr.get_snapshot(&h2).unwrap().unwrap().header.validated,
+        "get_snapshot(&h_2) must keep validated == true"
+    );
+    assert!(
+        mgr.get_snapshot_by_seq(2)
+            .unwrap()
+            .unwrap()
+            .header
+            .validated,
+        "get_snapshot_by_seq(2) must keep validated == true"
+    );
+    assert!(ConsensusAdaptor::get_ledger(&mgr, &h2).unwrap().validated);
+    assert_eq!(mgr.complete_ledgers(), "1-3");
+
+    // A conflicting fork ledger at already-validated seq=2 must NOT overwrite seq_to_hash[2]
+    let req2_fork = CloseLedgerRequest {
+        parent_header: l1_hdr,
+        tx_set: TxSet::new(),
+        ordered_txs: Vec::new(),
+        close_time: 120,
+        close_time_agreed: false,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let mut fork_hdr = req2_fork.parent_header;
+    fork_hdr.ledger_seq = 2;
+    fork_hdr.close_time = 120;
+    fork_hdr.parent_hash = snap2_orig.header.parent_hash;
+    fork_hdr.account_hash = snap2_orig.header.account_hash;
+    fork_hdr.tx_hash = snap2_orig.header.tx_hash;
+    fork_hdr.update_hash();
+    let fork_hash = fork_hdr.hash256();
+    assert_ne!(fork_hash, h2);
+    mgr.store_acquired_ledger(fork_hdr, snap2_orig.state_map, snap2_orig.tx_map)
+        .unwrap();
+    assert_eq!(
+        mgr.get_snapshot_by_seq(2).unwrap().unwrap().header.hash,
+        h2.0
+    );
+    assert!(
+        mgr.get_snapshot_by_seq(2)
+            .unwrap()
+            .unwrap()
+            .header
+            .validated
+    );
+    assert!(
+        !mgr.get_snapshot(&fork_hash)
+            .unwrap()
+            .unwrap()
+            .header
+            .validated
+    );
+}
+
+#[test]
+fn close_ledger_with_outcome_does_not_unvalidate_already_validated_snapshot() {
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+    let req2 = CloseLedgerRequest {
+        parent_header: l1_hdr,
+        tx_set: TxSet::new(),
+        ordered_txs: Vec::new(),
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let h2 = mgr
+        .close_ledger_with_outcome(&req2)
+        .unwrap()
+        .header
+        .hash256();
+    mgr.mark_validated(h2, 2).unwrap();
+    assert!(mgr.get_snapshot(&h2).unwrap().unwrap().header.validated);
+
+    // Re-closing the exact same request must not clobber validated == true
+    let outcome2 = mgr.close_ledger_with_outcome(&req2).unwrap();
+    assert!(outcome2.header.validated);
+    assert!(mgr.get_snapshot(&h2).unwrap().unwrap().header.validated);
+    assert!(
+        mgr.get_snapshot_by_seq(2)
+            .unwrap()
+            .unwrap()
+            .header
+            .validated
+    );
+}
+
+#[test]
+fn switch_lcl_does_not_overwrite_validated_seq_hash() {
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+    let req2 = CloseLedgerRequest {
+        parent_header: l1_hdr.clone(),
+        tx_set: TxSet::new(),
+        ordered_txs: Vec::new(),
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let h2 = mgr
+        .close_ledger_with_outcome(&req2)
+        .unwrap()
+        .header
+        .hash256();
+    mgr.mark_validated(h2, 2).unwrap();
+
+    let snap2 = mgr.get_snapshot(&h2).unwrap().unwrap();
+    let mut fork_hdr = l1_hdr;
+    fork_hdr.ledger_seq = 2;
+    fork_hdr.close_time = 120;
+    fork_hdr.parent_hash = snap2.header.parent_hash;
+    fork_hdr.account_hash = snap2.header.account_hash;
+    fork_hdr.tx_hash = snap2.header.tx_hash;
+    fork_hdr.update_hash();
+    let fork_hash = fork_hdr.hash256();
+    assert_ne!(fork_hash, h2);
+
+    mgr.store_acquired_ledger(fork_hdr, snap2.state_map, snap2.tx_map)
+        .unwrap();
+    mgr.switch_lcl(fork_hash, 2);
+
+    assert_eq!(mgr.lcl(), (2, h2));
+    assert_eq!(
+        mgr.get_snapshot_by_seq(2).unwrap().unwrap().header.hash,
+        h2.0
+    );
+    assert!(
+        mgr.get_snapshot_by_seq(2)
+            .unwrap()
+            .unwrap()
+            .header
+            .validated
+    );
+}
+
+#[test]
+fn unacquired_bootstrap_shutdown_does_not_brick_restart() {
+    let dir = temp_dir("bootstrap_tip");
+    let mut cfg = ValidatorConfig::default_for_standalone();
+    cfg.start_fresh = false;
+    cfg.standalone = false;
+    cfg.resolved_node_db_path = dir;
+    cfg.bootstrap_ledger = Some(Hash256([0x11; 32]));
+
+    let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+    assert_eq!(mgr.validated(), (0, Hash256::ZERO));
+    mgr.sync_on_shutdown().unwrap();
+    drop(mgr);
+
+    let mgr = LedgerManager::open_or_init(&cfg).expect("restart after unacquired bootstrap");
+    assert_eq!(mgr.validated(), (0, Hash256::ZERO));
+    drop(mgr);
+
+    write_validated_tip(
+        &cfg.resolved_node_db_path.join(VALIDATED_TIP_FILENAME),
+        0,
+        Hash256::ZERO,
+    )
+    .unwrap();
+    let mgr = LedgerManager::open_or_init(&cfg).expect("seq 0 tip is not a ledger");
+    assert_eq!(mgr.validated(), (0, Hash256::ZERO));
+}
+
+#[test]
+fn deferred_close_pins_snapshot_and_defers_validated_tip_until_persisted() {
+    let dir = temp_dir("deferred_close");
+    let mut cfg = ValidatorConfig::default_for_standalone();
+    cfg.start_fresh = true;
+    cfg.standalone = true;
+    cfg.resolved_node_db_path = dir.clone();
+
+    let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+    let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+    let req2 = CloseLedgerRequest {
+        parent_header: l1_hdr,
+        tx_set: TxSet::new(),
+        ordered_txs: Vec::new(),
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let (outcome, prepared) = mgr.close_ledger_deferred(&req2).unwrap();
+    let h2 = outcome.header.hash256();
+    let job = prepared.expect("closed ledger should produce off-loop persist job");
+    assert_eq!(job.kind, StoreJobKind::Closed);
+
+    // Ledger 2 is immediately readable via Bonneville + lightweight tx cache even
+    // before `job.persist()` runs, without allocating an in-RAM state `SHAMap`.
+    assert!(mgr.has_ledger(&h2));
+    assert!(mgr.get_resident_tx_map(&h2).is_some());
+    assert!(mgr.flat_retains_header(&outcome.header));
+    assert!(!mgr.resident_snapshots().contains(&h2));
+    assert!(mgr.get_header(&h2).is_some());
+
+    // Validating before disk persistence updates in-memory state but defers `validated.dat`.
+    mgr.mark_validated(h2, 2).unwrap();
+    assert_eq!(mgr.validated(), (2, h2));
+    let tip_before = read_validated_tip(&dir.join(VALIDATED_TIP_FILENAME))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tip_before.0, 1,
+        "validated.dat must not advance before persist"
+    );
+
+    // Once the off-loop writer persists the ledger, `mark_closed_persisted` flushes `validated.dat`.
+    let persisted = job.persist().unwrap();
+    mgr.mark_closed_persisted(persisted.hash).unwrap();
+    let tip_after = read_validated_tip(&dir.join(VALIDATED_TIP_FILENAME))
+        .unwrap()
+        .unwrap();
+    assert_eq!(tip_after, (2, h2));
+}
+
+#[test]
+fn bonneville_fast_forwards_across_sequence_gap() {
+    // Build ledgers 1..=5 on a source manager, then store ledger 5 directly on a
+    // destination manager anchored at ledger 1 (skipping 2..=4) using ledger 1 as base.
+    let mut src = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+        .expect("src genesis");
+    let mut hdr = src.lcl_snapshot().unwrap().header;
+    for seq in 2..=5u32 {
+        let req = CloseLedgerRequest {
+            parent_header: hdr,
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100 + seq * 10,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        hdr = src.close_ledger(&req).unwrap();
+    }
+    let snap5 = src.get_snapshot(&hdr.hash256()).unwrap().unwrap();
+
+    let dir = temp_dir("bonneville_gap_ff");
+    let mut cfg = ValidatorConfig::default_for_standalone();
+    cfg.start_fresh = true;
+    cfg.standalone = true;
+    cfg.resolved_node_db_path = dir;
+    let mut dst = LedgerManager::open_or_init(&cfg).unwrap();
+    assert_eq!(dst.nodestore_stats().bonneville_latest_seq, 1);
+
+    let base1 = dst.lcl_snapshot().unwrap().state_map;
+    dst.store_acquired_ledger_with_base(
+        snap5.header.clone(),
+        snap5.state_map.clone(),
+        snap5.tx_map.clone(),
+        Some(&base1),
+    )
+    .unwrap();
+
+    let stats = dst.nodestore_stats();
+    assert_eq!(
+        stats.bonneville_latest_seq, 5,
+        "Bonneville should fast-forward from seq 1 to seq 5 across a sequence gap"
+    );
+    assert_eq!(
+        stats.load_ledger_from_disk_total, 0,
+        "fast-forward from resident base should require zero disk reloads"
+    );
+}
+
+#[test]
+fn finalize_acquired_store_caches_same_seq_fork_recovery_snapshot() {
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let l1_hdr = mgr.lcl_snapshot().unwrap().header;
+    let req2 = CloseLedgerRequest {
+        parent_header: l1_hdr.clone(),
+        tx_set: TxSet::new(),
+        ordered_txs: Vec::new(),
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let local_h2 = mgr.close_ledger(&req2).unwrap().hash256();
+    let snap2 = mgr.get_snapshot(&local_h2).unwrap().unwrap();
+    assert_eq!(mgr.lcl(), (2, local_h2));
+
+    // Acquire a competing preferred ledger at the exact same sequence (seq == lcl_seq == 2).
+    let mut preferred_hdr = l1_hdr;
+    preferred_hdr.ledger_seq = 2;
+    preferred_hdr.close_time = 110;
+    preferred_hdr.parent_hash = snap2.header.parent_hash;
+    preferred_hdr.account_hash = snap2.header.account_hash;
+    preferred_hdr.tx_hash = snap2.header.tx_hash;
+    preferred_hdr.update_hash();
+    let preferred_hash = preferred_hdr.hash256();
+    assert_ne!(preferred_hash, local_h2);
+
+    mgr.store_acquired_ledger(preferred_hdr, snap2.state_map, snap2.tx_map)
+        .unwrap();
+    assert!(
+        mgr.get_resident_snapshot(&preferred_hash).is_some(),
+        "same-seq fork recovery ledger must remain cached in RAM"
+    );
+
+    // Switching LCL and opening a new view must hit RAM with zero full-ledger disk reloads.
+    mgr.switch_lcl(preferred_hash, 2);
+    let _ = mgr.new_open_view().unwrap();
+    assert_eq!(mgr.nodestore_stats().load_ledger_from_disk_total, 0);
+}
+
+#[test]
+fn close_ledger_1000_tx_parallel_throughput_and_determinism() {
+    use std::time::Instant;
+    use xrpl_codec::{serialize, sf, STAmount};
+    use xrpl_crypto::{KeyType, Seed};
+
+    const N: usize = 1_000;
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let base_snap = mgr.lcl_snapshot().unwrap();
+    let mut state_map = base_snap.state_map.snapshot();
+
+    // Fund N distinct sender accounts + 1 receiver account in parent state.
+    let (dst_pk, _) = Seed::from_passphrase("pitwall-bench-dst")
+        .derive_account_keypair(KeyType::Ed25519)
+        .unwrap();
+    let dst_acct = dst_pk.account_id();
+    let mut dst_sle = STObject::new();
+    dst_sle
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+        .unwrap();
+    dst_sle.set_account(sf::ACCOUNT, dst_acct).unwrap();
+    dst_sle
+        .set_amount(sf::BALANCE, STAmount::xrp(50_000_000).unwrap())
+        .unwrap();
+    dst_sle.set_u32(sf::FLAGS, 0).unwrap();
+    dst_sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+    dst_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+    state_map
+        .upsert(
+            Keylet::account(&dst_acct).key.0,
+            serialize(&dst_sle).unwrap(),
+        )
+        .unwrap();
+
+    let mut ordered_txs: Vec<OrderedTx> = Vec::with_capacity(N);
+    for i in 0..N {
+        let (pk, sk) = Seed::from_passphrase(&format!("bench-sender-{i}"))
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let acct = pk.account_id();
+        let mut sle = STObject::new();
+        sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        sle.set_account(sf::ACCOUNT, acct).unwrap();
+        sle.set_amount(sf::BALANCE, STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+        sle.set_u32(sf::FLAGS, 0).unwrap();
+        sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+        sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        state_map
+            .upsert(Keylet::account(&acct).key.0, serialize(&sle).unwrap())
+            .unwrap();
+
+        let (tx_id, raw_tx) = sign_payment(&pk, &sk, dst_acct, 1_000, 1);
+        ordered_txs.push(OrderedTx {
+            tx_id,
+            account_key: Keylet::account(&acct).key.0,
+            seq_proxy: xrpl_consensus::SeqProxy::seq(1),
+            raw_tx,
+            decoded_tx: None,
+        });
+    }
+
+    let mut parent_hdr = base_snap.header.clone();
+    parent_hdr.ledger_seq = 2;
+    parent_hdr.account_hash = state_map.root_hash();
+    parent_hdr.update_hash();
+    let parent_hash = parent_hdr.hash256();
+    mgr.store_acquired_ledger(
+        parent_hdr.clone(),
+        state_map.clone(),
+        SHAMap::new(SHAMapKind::TransactionWithMeta),
+    )
+    .unwrap();
+    mgr.switch_lcl(parent_hash, 2);
+
+    // 1. Serial baseline (single-threaded decode + sig verify + apply + close)
+    let t_serial = Instant::now();
+    let lcl_snap = mgr.lcl_snapshot().unwrap();
+    let rules = mgr.rules_for_snapshot(&lcl_snap).unwrap();
+    let mut serial_view =
+        OpenView::new_closing(&parent_hdr, &state_map, rules, FeeSettings::default());
+    update_skip_list(&mut serial_view, &parent_hdr).unwrap();
+    let engine = TransactionEngine::new();
+    let mut serial_applied = 0usize;
+    for otx in &ordered_txs {
+        let tx_obj = xrpl_codec::deserialize_with_options(&otx.raw_tx, false).unwrap();
+        let res = engine
+            .apply(&mut serial_view, &tx_obj, ApplyFlags::RETRY)
+            .unwrap();
+        if res.applied {
+            serial_applied += 1;
+        }
+    }
+    let serial_hdr = serial_view.close(100, 10, 0);
+    let serial_ms = t_serial.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(serial_applied, N);
+
+    // 2. Parallel close_ledger_inner (rayon decode + sig pre-verify + 16-branch SHAMap)
+    let req = CloseLedgerRequest {
+        parent_header: parent_hdr,
+        tx_set: TxSet::new(),
+        ordered_txs,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let t_par = Instant::now();
+    let (outcome, prepared) = mgr.close_ledger_deferred(&req).unwrap();
+    let close_only_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+    if let Some(job) = prepared {
+        let persisted = job.persist().unwrap();
+        mgr.mark_closed_persisted(persisted.hash).unwrap();
+    }
+    let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+
+    assert_eq!(outcome.applied_txs.len(), N);
+    assert_eq!(
+        outcome.header.hash, serial_hdr.hash,
+        "parallel close must produce bit-for-bit identical ledger hash"
+    );
+    assert_eq!(outcome.header.account_hash, serial_hdr.account_hash);
+    assert_eq!(outcome.header.tx_hash, serial_hdr.tx_hash);
+
+    let serial_tps = (N as f64) / (serial_ms / 1000.0);
+    let par_tps = (N as f64) / (par_ms / 1000.0);
+    let close_only_tps = (N as f64) / (close_only_ms / 1000.0);
+    eprintln!(
+        "1000-TX BENCH: serial={serial_ms:.2}ms ({serial_tps:.0} TPS) | close_only={close_only_ms:.2}ms ({close_only_tps:.0} TPS) | with_persist={par_ms:.2}ms ({par_tps:.0} TPS) | speedup={:.2}x",
+        serial_ms / close_only_ms
+    );
+}
+
+#[test]
+fn bonneville_background_compaction_preserves_active_snapshot_and_root() {
+    let dir = temp_dir("bonneville_bg_compact");
+    let ini = format!(
+        "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+        dir.display(),
+        dir.display()
+    );
+    let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+    cfg.start_fresh = true;
+    let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+    assert!(mgr.has_bonneville());
+
+    let (hdr_before, snap_before) = mgr
+        .validated_state_snapshot()
+        .expect("bonneville snapshot available");
+    let acct_key = Keylet::account(&genesis_account_id()).key.0;
+    let raw_before = snap_before
+        .get(&acct_key)
+        .unwrap()
+        .expect("genesis account present");
+
+    let job = mgr
+        .begin_bonneville_compaction(CompactOptions {
+            min_dead_ratio: 0.0,
+            force_all: true,
+            ..CompactOptions::default()
+        })
+        .unwrap()
+        .expect("forced compaction job");
+    let output = std::thread::spawn(move || job.execute())
+        .join()
+        .unwrap()
+        .unwrap();
+    let stats = mgr.commit_bonneville_compaction(output).unwrap();
+    assert!(stats.segments_compacted >= 1);
+
+    // Pre-compaction snapshot remains readable with identical bytes and root.
+    assert_eq!(
+        snap_before.get(&acct_key).unwrap().as_deref(),
+        Some(raw_before.as_slice())
+    );
+    assert_eq!(snap_before.root_hash(), hdr_before.account_hash);
+    drop(snap_before);
+
+    // Post-compaction snapshot matches exact account root and bytes.
+    let (hdr_after, snap_after) = mgr
+        .validated_state_snapshot()
+        .expect("post-compaction snapshot");
+    assert_eq!(hdr_after.account_hash, hdr_before.account_hash);
+    assert_eq!(snap_after.root_hash(), hdr_before.account_hash);
+    assert_eq!(
+        snap_after.get(&acct_key).unwrap().as_deref(),
+        Some(raw_before.as_slice())
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn external_state_base_returns_none_for_target_at_or_below_tip() {
+    let dir = temp_dir("ext_state_base_tip");
+    let ini = format!(
+        "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+        dir.display(),
+        dir.display()
+    );
+    let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+    cfg.start_fresh = true;
+    let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+    assert!(mgr.has_bonneville());
+    // At genesis (tip_seq == 1), external_state_base is always None.
+    assert!(mgr.external_state_base(2).is_none());
+
+    // Close ledger 2 so Bonneville tip advances to 2.
+    let parent = mgr.lcl_snapshot().unwrap().header;
+    let req = CloseLedgerRequest {
+        parent_header: parent,
+        tx_set: TxSet::new(),
+        ordered_txs: Vec::new(),
+        close_time: 10,
+        close_time_resolution: 10,
+        close_time_agreed: true,
+        consensus_fail: false,
+    };
+    mgr.close_ledger(&req).unwrap();
+    assert_eq!(mgr.lcl_seq, 2);
+
+    // Historical / same-seq targets must NOT prune against tip_seq == 2.
+    assert!(mgr.external_state_base(1).is_none());
+    assert!(mgr.external_state_base(2).is_none());
+    // Newer target_seq > tip_seq uses Bonneville external base.
+    assert!(mgr.external_state_base(3).is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn local_node_source_is_lockfree_from_flat_mutex() {
+    let dir = temp_dir("local_node_source_lockfree");
+    let ini = format!(
+        "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+        dir.display(),
+        dir.display()
+    );
+    let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+    cfg.start_fresh = true;
+    let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+    assert!(mgr.has_bonneville());
+
+    let hdr = mgr.lcl_snapshot().unwrap().header;
+    let root_hash = hdr.account_hash;
+    let source = mgr.local_node_source();
+
+    // Hold Mutex<FlatState> on the current thread while another thread queries
+    // local_node_source(). If local_node_source() tried to lock Mutex<FlatState>,
+    // this would deadlock immediately.
+    let flat_lock = mgr.flat.as_ref().expect("bonneville enabled");
+    let _held = flat_lock.lock().unwrap();
+
+    let bytes = std::thread::spawn(move || source(&root_hash))
+        .join()
+        .unwrap()
+        .expect("genesis state root must be served by local_node_source");
+    assert_eq!(&bytes[..4], b"MIN\0");
+    assert_eq!(bytes.len(), 4 + 16 * 32);
+
+    drop(_held);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn close_ledger_deferred_predecoded_matches_raw_decode() {
+    const N: usize = 40;
+    let mut mgr_predecoded =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let mut mgr_raw =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+
+    let base_snap = mgr_predecoded.lcl_snapshot().unwrap();
+    let mut state_map = base_snap.state_map.snapshot();
+
+    let (dst_pk, _) = Seed::from_passphrase("predecode-dst")
+        .derive_account_keypair(KeyType::Ed25519)
+        .unwrap();
+    let dst_acct = dst_pk.account_id();
+    let mut dst_sle = STObject::new();
+    dst_sle
+        .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+        .unwrap();
+    dst_sle.set_account(sf::ACCOUNT, dst_acct).unwrap();
+    dst_sle
+        .set_amount(sf::BALANCE, xrpl_codec::STAmount::xrp(50_000_000).unwrap())
+        .unwrap();
+    dst_sle.set_u32(sf::FLAGS, 0).unwrap();
+    dst_sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+    dst_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+    state_map
+        .upsert(
+            Keylet::account(&dst_acct).key.0,
+            serialize(&dst_sle).unwrap(),
+        )
+        .unwrap();
+
+    let mut tx_set = TxSet::new();
+    for i in 0..N {
+        let (pk, sk) = Seed::from_passphrase(&format!("predecode-sender-{i}"))
+            .derive_account_keypair(KeyType::Ed25519)
+            .unwrap();
+        let acct = pk.account_id();
+        let mut sle = STObject::new();
+        sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        sle.set_account(sf::ACCOUNT, acct).unwrap();
+        sle.set_amount(sf::BALANCE, xrpl_codec::STAmount::xrp(50_000_000).unwrap())
+            .unwrap();
+        sle.set_u32(sf::FLAGS, 0).unwrap();
+        sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+        sle.set_u32(sf::SEQUENCE, 1).unwrap();
+        state_map
+            .upsert(Keylet::account(&acct).key.0, serialize(&sle).unwrap())
+            .unwrap();
+
+        let (tx_id, raw_tx) = sign_payment(&pk, &sk, dst_acct, 1_000, 1);
+        tx_set.insert(tx_id, raw_tx).unwrap();
+    }
+
+    let mut parent_hdr = base_snap.header.clone();
+    parent_hdr.ledger_seq = 2;
+    parent_hdr.account_hash = state_map.root_hash();
+    parent_hdr.update_hash();
+    let parent_hash = parent_hdr.hash256();
+
+    for mgr in [&mut mgr_predecoded, &mut mgr_raw] {
+        mgr.store_acquired_ledger(
+            parent_hdr.clone(),
+            state_map.clone(),
+            SHAMap::new(SHAMapKind::TransactionWithMeta),
+        )
+        .unwrap();
+        mgr.switch_lcl(parent_hash, 2);
+    }
+
+    let ordered_predecoded = canonical_tx_order(&tx_set).unwrap();
+    assert_eq!(ordered_predecoded.len(), N);
+    assert!(ordered_predecoded.iter().all(|o| o.decoded_tx.is_some()));
+
+    let ordered_raw: Vec<OrderedTx> = ordered_predecoded
+        .iter()
+        .cloned()
+        .map(|mut o| {
+            o.decoded_tx = None;
+            o
+        })
+        .collect();
+
+    let req_predecoded = CloseLedgerRequest {
+        parent_header: parent_hdr.clone(),
+        tx_set: tx_set.clone(),
+        ordered_txs: ordered_predecoded,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let req_raw = CloseLedgerRequest {
+        parent_header: parent_hdr,
+        tx_set,
+        ordered_txs: ordered_raw,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+
+    let (outcome_predecoded, _) = mgr_predecoded
+        .close_ledger_deferred(&req_predecoded)
+        .unwrap();
+    let (outcome_raw, _) = mgr_raw.close_ledger_deferred(&req_raw).unwrap();
+
+    assert_eq!(outcome_predecoded.applied_txs.len(), N);
+    assert_eq!(outcome_predecoded.applied_txs, outcome_raw.applied_txs);
+    assert_eq!(outcome_predecoded.header.hash, outcome_raw.header.hash);
+    assert_eq!(
+        outcome_predecoded.header.account_hash,
+        outcome_raw.header.account_hash
+    );
+    assert_eq!(
+        outcome_predecoded.header.tx_hash,
+        outcome_raw.header.tx_hash
+    );
+}
+
+#[test]
+fn block_stm_parallel_matches_sequential_bit_for_bit() {
+    let dir_seq = temp_dir("block_stm_seq");
+    let dir_par = temp_dir("block_stm_par");
+
+    let make_mgr = |dir: &Path| {
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        assert!(mgr.has_bonneville());
+        mgr
+    };
+
+    let mut mgr_seq = make_mgr(&dir_seq);
+    let mut mgr_par = make_mgr(&dir_par);
+
+    let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gen_id = gen_pk.account_id();
+
+    let sign_raw = |mut tx: STObject,
+                    pk: &xrpl_crypto::AccountPublicKey,
+                    sk: &xrpl_crypto::AccountPrivateKey|
+     -> (Hash256, Vec<u8>) {
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let raw = serialize(&tx).unwrap();
+        let id = transaction_id(&tx).unwrap();
+        (id, raw)
+    };
+
+    let make_payment = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let usd = xrpl_codec::Currency::from_bytes([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'U', b'S', b'D', 0, 0, 0, 0, 0,
+    ]);
+
+    // Derive 40 funded accounts + 1 USD issuer + 30 fresh destinations.
+    let accounts: Vec<_> = (0..40u32)
+        .map(|i| {
+            Seed::from_passphrase(&format!("block_stm_acct_{i}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+        })
+        .collect();
+    let (issuer_pk, issuer_sk) = Seed::from_passphrase("block_stm_usd_issuer")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let issuer_id = issuer_pk.account_id();
+    let destinations: Vec<AccountId> = (0..30u32)
+        .map(|i| {
+            Seed::from_passphrase(&format!("block_stm_dst_{i}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+                .0
+                .account_id()
+        })
+        .collect();
+
+    // Ledger 2: fund all 40 accounts + issuer from Genesis (100 XRP each).
+    let mut fund_set = TxSet::new();
+    let mut gen_seq = 1u32;
+    for (pk, _) in &accounts {
+        let tx = make_payment(gen_id, pk.account_id(), 100_000_000, gen_seq);
+        let (_, raw) = sign_raw(tx, &gen_pk, &gen_sk);
+        fund_set.insert_raw(raw).unwrap();
+        gen_seq += 1;
+    }
+    {
+        let tx = make_payment(gen_id, issuer_id, 100_000_000, gen_seq);
+        let (_, raw) = sign_raw(tx, &gen_pk, &gen_sk);
+        fund_set.insert_raw(raw).unwrap();
+    }
+    let fund_ordered = canonical_tx_order(&fund_set).unwrap();
+    let l1_hdr = mgr_seq.lcl_snapshot().unwrap().header;
+    let fund_req = CloseLedgerRequest {
+        parent_header: l1_hdr,
+        tx_set: fund_set,
+        ordered_txs: fund_ordered,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l2_seq = mgr_seq.close_ledger(&fund_req).unwrap();
+    let l2_par = mgr_par.close_ledger(&fund_req).unwrap();
+    assert_eq!(l2_seq.hash, l2_par.hash);
+
+    let base_seq = {
+        let snap = mgr_seq.flat_snapshot_for(&l2_seq).unwrap();
+        let raw = snap
+            .get(&Keylet::account(&accounts[0].0.account_id()).key.0)
+            .unwrap()
+            .expect("funded account exists");
+        STObject::from_bytes(&raw)
+            .unwrap()
+            .get_u32(&sf::SEQUENCE)
+            .unwrap()
+    };
+
+    // Ledger 3: mixed 64-tx workload:
+    // - 30 disjoint XRP Payments (accounts[0..30] -> destinations[0..30], seq base_seq)
+    // - 10 conflicting same-account sequences (accounts[30]: +0..4, accounts[31]: +0..3, accounts[32]: +0..3)
+    // - 6 terPRE_SEQ / retry cases:
+    //     accounts[33]: +0, +1, +2 (in-ledger chain)
+    //     accounts[34]: +0 and +4 (+4 triggers terPRE_SEQ and stays retried)
+    //     accounts[35]: +2 (triggers terPRE_SEQ and stays retried)
+    // - 8 TrustSets (accounts[36..40] at +0 + accounts[0..4] at +1, all trusting issuer USD)
+    // - 10 OfferCreates (accounts[36..40] at +1 + issuer at +0..6, creating & crossing USD/XRP offers)
+    let mut tx_set = TxSet::new();
+
+    // 1) 30 disjoint XRP Payments
+    for i in 0..30usize {
+        let (ref pk, ref sk) = accounts[i];
+        let tx = make_payment(pk.account_id(), destinations[i], 25_000_000, base_seq);
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    // 2) 10 conflicting same-account sequences
+    for offset in 0..4u32 {
+        let (ref pk, ref sk) = accounts[30];
+        let tx = make_payment(
+            pk.account_id(),
+            destinations[0],
+            1_000_000,
+            base_seq + offset,
+        );
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+    for offset in 0..3u32 {
+        let (ref pk, ref sk) = accounts[31];
+        let tx = make_payment(
+            pk.account_id(),
+            destinations[1],
+            1_000_000,
+            base_seq + offset,
+        );
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+    for offset in 0..3u32 {
+        let (ref pk, ref sk) = accounts[32];
+        let tx = make_payment(
+            pk.account_id(),
+            destinations[2],
+            1_000_000,
+            base_seq + offset,
+        );
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    // 3) 6 terPRE_SEQ / retry cases
+    for offset in 0..3u32 {
+        let (ref pk, ref sk) = accounts[33];
+        let tx = make_payment(
+            pk.account_id(),
+            destinations[3],
+            1_000_000,
+            base_seq + offset,
+        );
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+    for offset in [0u32, 4u32] {
+        let (ref pk, ref sk) = accounts[34];
+        let tx = make_payment(
+            pk.account_id(),
+            destinations[4],
+            1_000_000,
+            base_seq + offset,
+        );
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+    {
+        let (ref pk, ref sk) = accounts[35];
+        let tx = make_payment(pk.account_id(), destinations[5], 1_000_000, base_seq + 2);
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    // 4) 8 TrustSets
+    let make_trust_set = |acct: AccountId, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_amount(
+            sf::LIMIT_AMOUNT,
+            xrpl_codec::STAmount::iou_from_u64(1_000, 0, false, usd, issuer_id).unwrap(),
+        )
+        .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+    for (pk, sk) in &accounts[36..40] {
+        let tx = make_trust_set(pk.account_id(), base_seq);
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+    for (pk, sk) in &accounts[0..4] {
+        let tx = make_trust_set(pk.account_id(), base_seq + 1);
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    // 5) 10 OfferCreates (triggers OpenView::succ book scans & crossing)
+    let make_offer_create = |acct: AccountId,
+                             taker_pays: xrpl_codec::STAmount,
+                             taker_gets: xrpl_codec::STAmount,
+                             seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+        tx.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+    // 4 buyers offering XRP for USD
+    for (pk, sk) in &accounts[36..40] {
+        let tx = make_offer_create(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(10, 0, false, usd, issuer_id).unwrap(),
+            xrpl_codec::STAmount::xrp(5_000_000).unwrap(),
+            base_seq + 1,
+        );
+        let (_, raw) = sign_raw(tx, pk, sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+    // 6 issuer offers selling USD for XRP (crossing the book above)
+    for offset in 0..6u32 {
+        let tx = make_offer_create(
+            issuer_id,
+            xrpl_codec::STAmount::xrp(5_000_000).unwrap(),
+            xrpl_codec::STAmount::iou_from_u64(10, 0, false, usd, issuer_id).unwrap(),
+            base_seq + offset,
+        );
+        let (_, raw) = sign_raw(tx, &issuer_pk, &issuer_sk);
+        tx_set.insert_raw(raw).unwrap();
+    }
+
+    let ordered_txs = canonical_tx_order(&tx_set).unwrap();
+    assert_eq!(ordered_txs.len(), 64);
+
+    let req = CloseLedgerRequest {
+        parent_header: l2_seq.clone(),
+        tx_set,
+        ordered_txs,
+        close_time: 110,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+
+    let (res_seq, prep_seq) = mgr_seq
+        .close_ledger_deferred_with_mode(&req, false)
+        .unwrap();
+    let (res_par, prep_par) = mgr_par.close_ledger_deferred_with_mode(&req, true).unwrap();
+
+    assert!(res_seq.applied_txs.len() >= 60);
+    assert_eq!(res_seq.retried_txs.len(), 2);
+
+    // Bit-for-bit ledger header & outcome equality
+    assert_eq!(res_par.header.hash, res_seq.header.hash);
+    assert_eq!(res_par.header.account_hash, res_seq.header.account_hash);
+    assert_eq!(res_par.header.tx_hash, res_seq.header.tx_hash);
+    assert_eq!(res_par.header.drops, res_seq.header.drops);
+    assert_eq!(res_par.applied_txs, res_seq.applied_txs);
+    assert_eq!(res_par.failed_txs, res_seq.failed_txs);
+    assert_eq!(res_par.retried_txs, res_seq.retried_txs);
+
+    // Bit-for-bit equality of every single tx + TxMeta blob in tx_map
+    let tx_map_seq = prep_seq.expect("seq prepared").tx_map;
+    let tx_map_par = prep_par.expect("par prepared").tx_map;
+    let leaves_seq: Vec<([u8; 32], Vec<u8>)> =
+        tx_map_seq.iter().map(|(k, v)| (*k, v.to_vec())).collect();
+    let leaves_par: Vec<([u8; 32], Vec<u8>)> =
+        tx_map_par.iter().map(|(k, v)| (*k, v.to_vec())).collect();
+    assert_eq!(leaves_par.len(), res_seq.applied_txs.len());
+    assert_eq!(leaves_par, leaves_seq);
+
+    let _ = std::fs::remove_dir_all(dir_seq);
+    let _ = std::fs::remove_dir_all(dir_par);
+}
+
+#[test]
+fn block_stm_prefetch_extracts_trustlines_amm_and_singletons() {
+    let acct = |label: &str| {
+        Seed::from_passphrase(label)
+            .derive_account_keypair(KeyType::Secp256k1)
+            .unwrap()
+            .0
+            .account_id()
+    };
+    let alice = acct("prefetch_alice");
+    let bob = acct("prefetch_bob");
+    let carol = acct("prefetch_carol");
+    let usd_issuer = acct("prefetch_usd_issuer");
+    let eur_issuer = acct("prefetch_eur_issuer");
+    let usd = xrpl_codec::Currency::from_bytes([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'U', b'S', b'D', 0, 0, 0, 0, 0,
+    ]);
+    let eur = xrpl_codec::Currency::from_bytes([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'E', b'U', b'R', 0, 0, 0, 0, 0,
+    ]);
+
+    // 1) Cross-currency IOU Payment (Amount=USD, SendMax=EUR) + TicketSequence
+    let mut pay = STObject::new();
+    pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+        .unwrap();
+    pay.set_account(sf::ACCOUNT, alice).unwrap();
+    pay.set_account(sf::DESTINATION, bob).unwrap();
+    pay.set_amount(
+        sf::AMOUNT,
+        xrpl_codec::STAmount::iou_from_u64(50, 0, false, usd, usd_issuer).unwrap(),
+    )
+    .unwrap();
+    pay.set_amount(
+        sf::SEND_MAX,
+        xrpl_codec::STAmount::iou_from_u64(60, 0, false, eur, eur_issuer).unwrap(),
+    )
+    .unwrap();
+    pay.set_u32(sf::TICKET_SEQUENCE, 7).unwrap();
+
+    // 2) OfferCreate (TakerPays=USD, TakerGets=EUR) + OfferSequence
+    let mut offer = STObject::new();
+    offer
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+        .unwrap();
+    offer.set_account(sf::ACCOUNT, carol).unwrap();
+    offer
+        .set_amount(
+            sf::TAKER_PAYS,
+            xrpl_codec::STAmount::iou_from_u64(10, 0, false, usd, usd_issuer).unwrap(),
+        )
+        .unwrap();
+    offer
+        .set_amount(
+            sf::TAKER_GETS,
+            xrpl_codec::STAmount::iou_from_u64(12, 0, false, eur, eur_issuer).unwrap(),
+        )
+        .unwrap();
+    offer.set_u32(sf::OFFER_SEQUENCE, 42).unwrap();
+
+    // 3) TrustSet (LimitAmount=USD)
+    let mut trust = STObject::new();
+    trust
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+        .unwrap();
+    trust.set_account(sf::ACCOUNT, bob).unwrap();
+    trust
+        .set_amount(
+            sf::LIMIT_AMOUNT,
+            xrpl_codec::STAmount::iou_from_u64(1_000, 0, false, usd, usd_issuer).unwrap(),
+        )
+        .unwrap();
+
+    // 4) AMMDeposit (Asset=XRP, Asset2=USD)
+    let asset_xrp = xrpl_codec::Issue::Xrp;
+    let asset_usd = xrpl_codec::Issue::Iou {
+        currency: usd,
+        issuer: usd_issuer,
+    };
+    let mut amm_dep = STObject::new();
+    amm_dep
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::AMMDeposit as u16)
+        .unwrap();
+    amm_dep.set_account(sf::ACCOUNT, alice).unwrap();
+    amm_dep.set_issue(sf::ASSET, asset_xrp).unwrap();
+    amm_dep.set_issue(sf::ASSET2, asset_usd).unwrap();
+    amm_dep
+        .set_amount(
+            sf::AMOUNT,
+            xrpl_codec::STAmount::iou_from_u64(25, 0, false, usd, usd_issuer).unwrap(),
+        )
+        .unwrap();
+
+    // 5) AMMWithdraw (Asset=USD, Asset2=EUR)
+    let asset_eur = xrpl_codec::Issue::Iou {
+        currency: eur,
+        issuer: eur_issuer,
+    };
+    let mut amm_wd = STObject::new();
+    amm_wd
+        .set_u16(sf::TRANSACTION_TYPE, TransactionType::AMMWithdraw as u16)
+        .unwrap();
+    amm_wd.set_account(sf::ACCOUNT, carol).unwrap();
+    amm_wd.set_issue(sf::ASSET, asset_usd).unwrap();
+    amm_wd.set_issue(sf::ASSET2, asset_eur).unwrap();
+
+    let keys = collect_block_stm_prefetch_keys([&pay, &offer, &trust, &amm_dep, &amm_wd]);
+    let key_set: HashSet<[u8; 32]> = keys.iter().copied().collect();
+    assert_eq!(key_set.len(), keys.len(), "keys must be deduplicated");
+
+    // Singleton metadata
+    assert!(key_set.contains(&Keylet::fees().key.0));
+    assert!(key_set.contains(&Keylet::amendments().key.0));
+    assert!(key_set.contains(&Keylet::skip_list().key.0));
+
+    // Accounts + issuers
+    for a in [alice, bob, carol, usd_issuer, eur_issuer] {
+        assert!(key_set.contains(&Keylet::account(&a).key.0));
+    }
+
+    // Trustlines (Amount, SendMax, TakerPays, TakerGets, LimitAmount, AMM assets)
+    assert!(key_set.contains(&Keylet::ripple_state(&alice, &usd_issuer, &usd).key.0));
+    assert!(key_set.contains(&Keylet::ripple_state(&bob, &usd_issuer, &usd).key.0));
+    assert!(key_set.contains(&Keylet::ripple_state(&alice, &eur_issuer, &eur).key.0));
+    assert!(key_set.contains(&Keylet::ripple_state(&bob, &eur_issuer, &eur).key.0));
+    assert!(key_set.contains(&Keylet::ripple_state(&carol, &usd_issuer, &usd).key.0));
+    assert!(key_set.contains(&Keylet::ripple_state(&carol, &eur_issuer, &eur).key.0));
+
+    // AMM pools
+    assert!(key_set.contains(&Keylet::amm(&asset_xrp, &asset_usd).key.0));
+    assert!(key_set.contains(&Keylet::amm(&asset_usd, &asset_eur).key.0));
+
+    // Owner dirs, Offer, Ticket
+    assert!(key_set.contains(&Keylet::owner_dir(&carol).key.0));
+    assert!(key_set.contains(&Keylet::owner_dir(&bob).key.0));
+    assert!(key_set.contains(&Keylet::offer(&carol, 42).key.0));
+    assert!(key_set.contains(&Keylet::ticket(&alice, 7).key.0));
+}
+
+#[test]
+fn block_stm_high_contention_multi_wave_matches_sequential_bit_for_bit() {
+    let dir_seq = temp_dir("block_stm_hc_seq");
+    let dir_par = temp_dir("block_stm_hc_par");
+
+    let make_mgr = |dir: &Path| {
+        let ini = format!(
+            "[node_db]\ntype = bonneville\npath = {}/nodes\n[database_path]\n{}/db\n",
+            dir.display(),
+            dir.display()
+        );
+        let mut cfg = ValidatorConfig::from_ini_str(&ini, dir).unwrap();
+        cfg.start_fresh = true;
+        cfg.standalone = true;
+        let mgr = LedgerManager::open_or_init(&cfg).unwrap();
+        assert!(mgr.has_bonneville());
+        mgr
+    };
+
+    let mut mgr_seq = make_mgr(&dir_seq);
+    let mut mgr_par = make_mgr(&dir_par);
+
+    let (gen_pk, gen_sk) = Seed::from_passphrase("masterpassphrase")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let gen_id = gen_pk.account_id();
+
+    let sign_raw = |mut tx: STObject,
+                    pk: &xrpl_crypto::AccountPublicKey,
+                    sk: &xrpl_crypto::AccountPrivateKey|
+     -> (Hash256, Vec<u8>) {
+        tx.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+            .unwrap();
+        sign_transaction(&mut tx, pk.as_public_key(), sk.as_secret_key()).unwrap();
+        let raw = serialize(&tx).unwrap();
+        let id = transaction_id(&tx).unwrap();
+        (id, raw)
+    };
+
+    let make_xrp_payment = |src_id: AccountId, dst_id: AccountId, drops: u64, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, src_id).unwrap();
+        tx.set_account(sf::DESTINATION, dst_id).unwrap();
+        tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(drops).unwrap())
+            .unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_iou_payment =
+        |src_id: AccountId, dst_id: AccountId, amount: xrpl_codec::STAmount, seq: u32| {
+            let mut tx = STObject::new();
+            tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+                .unwrap();
+            tx.set_account(sf::ACCOUNT, src_id).unwrap();
+            tx.set_account(sf::DESTINATION, dst_id).unwrap();
+            tx.set_amount(sf::AMOUNT, amount).unwrap();
+            tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+                .unwrap();
+            tx.set_u32(sf::SEQUENCE, seq).unwrap();
+            tx
+        };
+
+    let make_trust_set = |acct: AccountId, limit: xrpl_codec::STAmount, seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_amount(sf::LIMIT_AMOUNT, limit).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let make_offer_create = |acct: AccountId,
+                             taker_pays: xrpl_codec::STAmount,
+                             taker_gets: xrpl_codec::STAmount,
+                             seq: u32| {
+        let mut tx = STObject::new();
+        tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::OfferCreate as u16)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, acct).unwrap();
+        tx.set_amount(sf::TAKER_PAYS, taker_pays).unwrap();
+        tx.set_amount(sf::TAKER_GETS, taker_gets).unwrap();
+        tx.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(10).unwrap())
+            .unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx
+    };
+
+    let usd = xrpl_codec::Currency::from_bytes([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'U', b'S', b'D', 0, 0, 0, 0, 0,
+    ]);
+    let eur = xrpl_codec::Currency::from_bytes([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'E', b'U', b'R', 0, 0, 0, 0, 0,
+    ]);
+
+    // 50 funded accounts + 2 IOU issuers + 1 hot hub destination + 25 disjoint destinations.
+    let accounts: Vec<_> = (0..50u32)
+        .map(|i| {
+            Seed::from_passphrase(&format!("hc_acct_{i}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+        })
+        .collect();
+    let (usd_pk, usd_sk) = Seed::from_passphrase("hc_usd_issuer")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let usd_id = usd_pk.account_id();
+    let (eur_pk, eur_sk) = Seed::from_passphrase("hc_eur_issuer")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let eur_id = eur_pk.account_id();
+    let (hub_pk, hub_sk) = Seed::from_passphrase("hc_hot_hub")
+        .derive_account_keypair(KeyType::Secp256k1)
+        .unwrap();
+    let hub_id = hub_pk.account_id();
+    let disjoint_dsts: Vec<AccountId> = (0..25u32)
+        .map(|i| {
+            Seed::from_passphrase(&format!("hc_disjoint_dst_{i}"))
+                .derive_account_keypair(KeyType::Secp256k1)
+                .unwrap()
+                .0
+                .account_id()
+        })
+        .collect();
+
+    // Ledger 2: fund all accounts, issuers, and hot hub.
+    let mut fund_set = TxSet::new();
+    let mut gen_seq = 1u32;
+    for (pk, _) in &accounts {
+        let tx = make_xrp_payment(gen_id, pk.account_id(), 200_000_000, gen_seq);
+        fund_set
+            .insert_raw(sign_raw(tx, &gen_pk, &gen_sk).1)
+            .unwrap();
+        gen_seq += 1;
+    }
+    for id in [usd_id, eur_id, hub_id] {
+        let tx = make_xrp_payment(gen_id, id, 200_000_000, gen_seq);
+        fund_set
+            .insert_raw(sign_raw(tx, &gen_pk, &gen_sk).1)
+            .unwrap();
+        gen_seq += 1;
+    }
+    let fund_req = CloseLedgerRequest {
+        parent_header: mgr_seq.lcl_snapshot().unwrap().header,
+        ordered_txs: canonical_tx_order(&fund_set).unwrap(),
+        tx_set: fund_set,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l2_seq = mgr_seq.close_ledger(&fund_req).unwrap();
+    let l2_par = mgr_par.close_ledger(&fund_req).unwrap();
+    assert_eq!(l2_seq.hash, l2_par.hash);
+
+    let acct_seq = |mgr: &LedgerManager, hdr: &LedgerHeader, id: &AccountId| -> u32 {
+        let snap = mgr.flat_snapshot_for(hdr).unwrap();
+        let raw = snap
+            .get(&Keylet::account(id).key.0)
+            .unwrap()
+            .expect("account exists");
+        STObject::from_bytes(&raw)
+            .unwrap()
+            .get_u32(&sf::SEQUENCE)
+            .unwrap()
+    };
+
+    // Ledger 3: establish USD & EUR trustlines on accounts[0..20] + hub, and issue initial IOU balances.
+    let mut setup_set = TxSet::new();
+    let base_s = acct_seq(&mgr_seq, &l2_seq, &accounts[0].0.account_id());
+    for (pk, sk) in &accounts[0..20] {
+        let ts_usd = make_trust_set(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(10_000, 0, false, usd, usd_id).unwrap(),
+            base_s,
+        );
+        setup_set.insert_raw(sign_raw(ts_usd, pk, sk).1).unwrap();
+        let ts_eur = make_trust_set(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(10_000, 0, false, eur, eur_id).unwrap(),
+            base_s + 1,
+        );
+        setup_set.insert_raw(sign_raw(ts_eur, pk, sk).1).unwrap();
+    }
+    {
+        let hub_s = acct_seq(&mgr_seq, &l2_seq, &hub_id);
+        let ts_usd = make_trust_set(
+            hub_id,
+            xrpl_codec::STAmount::iou_from_u64(100_000, 0, false, usd, usd_id).unwrap(),
+            hub_s,
+        );
+        setup_set
+            .insert_raw(sign_raw(ts_usd, &hub_pk, &hub_sk).1)
+            .unwrap();
+        let ts_eur = make_trust_set(
+            hub_id,
+            xrpl_codec::STAmount::iou_from_u64(100_000, 0, false, eur, eur_id).unwrap(),
+            hub_s + 1,
+        );
+        setup_set
+            .insert_raw(sign_raw(ts_eur, &hub_pk, &hub_sk).1)
+            .unwrap();
+    }
+    let usd_iss_base = acct_seq(&mgr_seq, &l2_seq, &usd_id);
+    let eur_iss_base = acct_seq(&mgr_seq, &l2_seq, &eur_id);
+    for (idx, (pk, _)) in accounts[0..15].iter().enumerate() {
+        let dst = pk.account_id();
+        let p_usd = make_iou_payment(
+            usd_id,
+            dst,
+            xrpl_codec::STAmount::iou_from_u64(500, 0, false, usd, usd_id).unwrap(),
+            usd_iss_base + idx as u32,
+        );
+        setup_set
+            .insert_raw(sign_raw(p_usd, &usd_pk, &usd_sk).1)
+            .unwrap();
+
+        let p_eur = make_iou_payment(
+            eur_id,
+            dst,
+            xrpl_codec::STAmount::iou_from_u64(500, 0, false, eur, eur_id).unwrap(),
+            eur_iss_base + idx as u32,
+        );
+        setup_set
+            .insert_raw(sign_raw(p_eur, &eur_pk, &eur_sk).1)
+            .unwrap();
+    }
+    let setup_req = CloseLedgerRequest {
+        parent_header: l2_seq.clone(),
+        ordered_txs: canonical_tx_order(&setup_set).unwrap(),
+        tx_set: setup_set,
+        close_time: 110,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    let l3_seq = mgr_seq.close_ledger(&setup_req).unwrap();
+    let l3_par = mgr_par.close_ledger(&setup_req).unwrap();
+    assert_eq!(l3_seq.hash, l3_par.hash);
+
+    // Ledger 4: high-contention 114-tx batch spanning multiple 64-tx windows and waves:
+    // - 20 multi-wave same-sender chains (accounts[20..24], 5 txs each)
+    // - 20 IOU Payments (USD & EUR) from accounts[0..10] -> hub & issuers (hot trustlines)
+    // - 16 hot-destination XRP Payments from accounts[24..40] -> hub
+    // - 25 completely disjoint XRP Payments from accounts[25..50] -> disjoint_dsts[0..25]
+    //   (accounts[25..40] use seq+1 after their hub payment, accounts[40..50] use seq+0)
+    // - 12 crossing OfferCreates (USD/XRP & EUR/XRP)
+    // - 10 TrustSet limit updates on accounts[10..20]
+    // - 6 issuer IOU Payments (3 USD + 3 EUR) -> accounts[15..18]
+    // - 5 terPRE_SEQ retry cases
+    let mut tx_set = TxSet::new();
+
+    // 1) 20 multi-wave same-sender chains (4 accounts x 5 sequential txs)
+    for (pk, sk) in &accounts[20..24] {
+        let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+        for offset in 0..5u32 {
+            let tx = make_xrp_payment(pk.account_id(), hub_id, 500_000, s0 + offset);
+            tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+        }
+    }
+
+    // 2) 20 IOU Payments (USD + EUR) contending on hot hub & issuers
+    for (pk, sk) in &accounts[0..10] {
+        let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+        let tx_usd = make_iou_payment(
+            pk.account_id(),
+            hub_id,
+            xrpl_codec::STAmount::iou_from_u64(10, 0, false, usd, usd_id).unwrap(),
+            s0,
+        );
+        tx_set.insert_raw(sign_raw(tx_usd, pk, sk).1).unwrap();
+        let tx_eur = make_iou_payment(
+            pk.account_id(),
+            hub_id,
+            xrpl_codec::STAmount::iou_from_u64(10, 0, false, eur, eur_id).unwrap(),
+            s0 + 1,
+        );
+        tx_set.insert_raw(sign_raw(tx_eur, pk, sk).1).unwrap();
+    }
+
+    // 3) 16 hot-destination XRP Payments -> hub
+    for (pk, sk) in &accounts[24..40] {
+        let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+        let tx = make_xrp_payment(pk.account_id(), hub_id, 1_000_000, s0);
+        tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+    }
+
+    // 4) 25 disjoint-destination XRP Payments
+    for (idx, (&dst, (pk, sk))) in disjoint_dsts
+        .iter()
+        .zip(accounts[25..50].iter())
+        .enumerate()
+    {
+        let acct_idx = 25 + idx;
+        let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+        let seq = if acct_idx < 40 { s0 + 1 } else { s0 };
+        let tx = make_xrp_payment(pk.account_id(), dst, 20_000_000, seq);
+        tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+    }
+
+    // 5) 12 crossing OfferCreates (USD/XRP & EUR/XRP)
+    for (pk, sk) in &accounts[10..16] {
+        let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+        let tx = make_offer_create(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(15, 0, false, usd, usd_id).unwrap(),
+            xrpl_codec::STAmount::xrp(5_000_000).unwrap(),
+            s0,
+        );
+        tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+    }
+    let mut usd_s = acct_seq(&mgr_seq, &l3_seq, &usd_id);
+    let mut eur_s = acct_seq(&mgr_seq, &l3_seq, &eur_id);
+    for _ in 0..3 {
+        let tx = make_offer_create(
+            usd_id,
+            xrpl_codec::STAmount::xrp(5_000_000).unwrap(),
+            xrpl_codec::STAmount::iou_from_u64(15, 0, false, usd, usd_id).unwrap(),
+            usd_s,
+        );
+        tx_set.insert_raw(sign_raw(tx, &usd_pk, &usd_sk).1).unwrap();
+        usd_s += 1;
+
+        let tx2 = make_offer_create(
+            eur_id,
+            xrpl_codec::STAmount::xrp(5_000_000).unwrap(),
+            xrpl_codec::STAmount::iou_from_u64(15, 0, false, eur, eur_id).unwrap(),
+            eur_s,
+        );
+        tx_set
+            .insert_raw(sign_raw(tx2, &eur_pk, &eur_sk).1)
+            .unwrap();
+        eur_s += 1;
+    }
+
+    // 6) 10 TrustSet limit updates on accounts[10..20]
+    for (offset, (pk, sk)) in accounts[10..20].iter().enumerate() {
+        let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+        let seq = if offset < 6 { s0 + 1 } else { s0 };
+        let tx = make_trust_set(
+            pk.account_id(),
+            xrpl_codec::STAmount::iou_from_u64(25_000, 0, false, usd, usd_id).unwrap(),
+            seq,
+        );
+        tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+    }
+
+    // 7) 6 issuer IOU Payments -> accounts[15..18]
+    for (pk, _) in &accounts[15..18] {
+        let dst = pk.account_id();
+        let p_usd = make_iou_payment(
+            usd_id,
+            dst,
+            xrpl_codec::STAmount::iou_from_u64(50, 0, false, usd, usd_id).unwrap(),
+            usd_s,
+        );
+        tx_set
+            .insert_raw(sign_raw(p_usd, &usd_pk, &usd_sk).1)
+            .unwrap();
+        usd_s += 1;
+
+        let p_eur = make_iou_payment(
+            eur_id,
+            dst,
+            xrpl_codec::STAmount::iou_from_u64(50, 0, false, eur, eur_id).unwrap(),
+            eur_s,
+        );
+        tx_set
+            .insert_raw(sign_raw(p_eur, &eur_pk, &eur_sk).1)
+            .unwrap();
+        eur_s += 1;
+    }
+
+    // 8) 5 terPRE_SEQ retry cases
+    for (pk, sk) in &accounts[45..50] {
+        let s0 = acct_seq(&mgr_seq, &l3_seq, &pk.account_id());
+        let tx = make_xrp_payment(pk.account_id(), hub_id, 100_000, s0 + 5);
+        tx_set.insert_raw(sign_raw(tx, pk, sk).1).unwrap();
+    }
+
+    let ordered_txs = canonical_tx_order(&tx_set).unwrap();
+    assert_eq!(ordered_txs.len(), 114);
+
+    let req = CloseLedgerRequest {
+        parent_header: l3_seq.clone(),
+        tx_set,
+        ordered_txs,
+        close_time: 120,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+
+    let (res_seq, prep_seq) = mgr_seq
+        .close_ledger_deferred_with_mode(&req, false)
+        .unwrap();
+    let (res_par, prep_par) = mgr_par.close_ledger_deferred_with_mode(&req, true).unwrap();
+
+    assert_eq!(res_seq.applied_txs.len(), 109);
+    assert_eq!(res_seq.retried_txs.len(), 5);
+
+    // Bit-for-bit ledger header & outcome equality
+    assert_eq!(res_par.header.hash, res_seq.header.hash);
+    assert_eq!(res_par.header.account_hash, res_seq.header.account_hash);
+    assert_eq!(res_par.header.tx_hash, res_seq.header.tx_hash);
+    assert_eq!(res_par.header.drops, res_seq.header.drops);
+    assert_eq!(res_par.applied_txs, res_seq.applied_txs);
+    assert_eq!(res_par.failed_txs, res_seq.failed_txs);
+    assert_eq!(res_par.retried_txs, res_seq.retried_txs);
+
+    // Bit-for-bit equality of every single tx + TxMeta blob in tx_map
+    let tx_map_seq = prep_seq.expect("seq prepared").tx_map;
+    let tx_map_par = prep_par.expect("par prepared").tx_map;
+    let leaves_seq: Vec<([u8; 32], Vec<u8>)> =
+        tx_map_seq.iter().map(|(k, v)| (*k, v.to_vec())).collect();
+    let leaves_par: Vec<([u8; 32], Vec<u8>)> =
+        tx_map_par.iter().map(|(k, v)| (*k, v.to_vec())).collect();
+    assert_eq!(leaves_par.len(), res_seq.applied_txs.len());
+    assert_eq!(leaves_par, leaves_seq);
+
+    let _ = std::fs::remove_dir_all(dir_seq);
+    let _ = std::fs::remove_dir_all(dir_par);
+}
+
+#[test]
+fn genesis_state_nodes_satisfy_rippled_strict_wire_minimum() {
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let snap = mgr.lcl_snapshot().expect("lcl");
+    let nodes = snap
+        .state_map
+        .get_node_fat(&xrpl_shamap::SHAMapNodeID::root(), 64, true)
+        .expect("get_node_fat");
+    assert!(!nodes.is_empty(), "genesis state map must not be empty");
+    for (nid, wire) in &nodes {
+        xrpl_shamap::DecodedNode::from_wire_bytes_strict(wire).unwrap_or_else(|e| {
+            panic!(
+                "genesis AS node {:?} ({} wire bytes) failed rippled strict wire validation: {e}",
+                nid,
+                wire.len()
+            )
+        });
+    }
+    // Empty Amendments SLE must be omitted at genesis (matches rippled create_genesis_t).
+    assert!(
+        snap.state_map
+            .try_get(Keylet::amendments().key.as_bytes())
+            .unwrap()
+            .is_none(),
+        "empty ltAMENDMENTS SLE must not be inserted at genesis"
+    );
+}
+
+#[test]
+fn genesis_account_id_is_deterministic_and_canonical_root() {
+    let first = genesis_account_id();
+    for _ in 0..8 {
+        assert_eq!(genesis_account_id(), first);
+    }
+    assert_eq!(
+        first.to_base58(),
+        "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+        "genesis_account_id must match the canonical XRPL root account"
+    );
+
+    let mut mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
+    let snap = mgr.lcl_snapshot().expect("lcl snapshot");
+    let raw = snap
+        .state_map
+        .try_get(Keylet::account(&first).key.as_bytes())
+        .expect("lookup genesis account")
+        .expect("genesis account root must exist");
+    let sle = STObject::from_bytes(&raw).expect("decode genesis account SLE");
+    assert_eq!(sle.get_account(&sf::ACCOUNT), Some(first));
+    assert_eq!(
+        sle.get_amount(&sf::BALANCE),
+        Some(xrpl_codec::STAmount::xrp(K_MAX_NATIVE_N).unwrap())
+    );
+}
+
+#[test]
+fn ledger_manager_online_delete_and_retention_never_prune_tip_and_keep_window_readable() {
+    // 1) Bonneville + TxLedgerStore with small `online_delete = 4`:
+    //    close & validate 12 ledgers (seqs 2..=13) so segment rotation/pruning runs.
+    let dir = temp_dir("retention_online_delete");
+    let ini = format!(
+        "[node_db]\ntype = bonneville\npath = {}/nodes\nonline_delete = 4\n[database_path]\n{}/db\n",
+        dir.display(),
+        dir.display()
+    );
+    let mut cfg = ValidatorConfig::from_ini_str(&ini, &dir).unwrap();
+    cfg.start_fresh = true;
+    cfg.standalone = true;
+    let mut mgr = LedgerManager::open_or_init(&cfg).unwrap();
+    assert!(mgr.has_bonneville());
+
+    let mut closed_hashes: BTreeMap<u32, Hash256> = BTreeMap::new();
+    closed_hashes.insert(1, mgr.lcl_hash);
+
+    let mut parent = mgr.lcl_snapshot().unwrap().header;
+    for seq in 2..=13u32 {
+        let req = CloseLedgerRequest {
+            parent_header: parent.clone(),
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100 + seq * 10,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let hdr = mgr.close_ledger(&req).unwrap();
+        assert_eq!(hdr.ledger_seq, seq);
+        let h = hdr.hash256();
+        mgr.mark_validated(h, seq).unwrap();
+        closed_hashes.insert(seq, h);
+        parent = hdr;
+    }
+
+    // Tip (seq 13) must never be pruned and must remain readable via both header/tx and flat state.
+    assert_eq!(mgr.lcl_seq, 13);
+    assert_eq!(mgr.validated_seq, 13);
+    let tip_hash = closed_hashes[&13];
+    assert_eq!(mgr.lcl_hash, tip_hash);
+    let tip_snap = mgr.lcl_snapshot().expect("tip lcl_snapshot readable");
+    assert_eq!(tip_snap.header.ledger_seq, 13);
+    assert_eq!(tip_snap.header.hash256(), tip_hash);
+    let val_snap = mgr
+        .validated_snapshot()
+        .expect("tip validated_snapshot readable");
+    assert_eq!(val_snap.header.ledger_seq, 13);
+    assert_eq!(val_snap.header.hash256(), tip_hash);
+
+    // All ledgers within the retained `online_delete = 4` window (10..=13) must remain readable.
+    for seq in 10..=13u32 {
+        let expected_hash = closed_hashes[&seq];
+        let (hdr, _tx_map) = mgr
+            .get_header_and_tx_map_by_seq(seq)
+            .unwrap()
+            .unwrap_or_else(|| panic!("retained seq {seq} header/tx_map must be readable"));
+        assert_eq!(hdr.ledger_seq, seq);
+        assert_eq!(hdr.hash256(), expected_hash);
+
+        let (state_hdr, state_snap) = mgr
+            .state_snapshot_for_seq(seq)
+            .unwrap_or_else(|| panic!("retained seq {seq} Bonneville snapshot must be readable"));
+        assert_eq!(state_hdr.hash256(), expected_hash);
+        assert!(state_snap
+            .get(&Keylet::account(&genesis_account_id()).key.0)
+            .unwrap()
+            .is_some());
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+
+    // 2) In-memory `LedgerManager` snapshot cache retention bound (`MAX_IN_MEMORY_SNAPSHOTS`):
+    //    closing more than `MAX_IN_MEMORY_SNAPSHOTS` ledgers must bound RAM snapshots while
+    //    never evicting the LCL or validated tip, and all ledgers remain readable from store.
+    let mut mem_mgr =
+        LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).unwrap();
+    let total_ledgers = (MAX_IN_MEMORY_SNAPSHOTS as u32) + 6;
+    let mut mem_parent = mem_mgr.lcl_snapshot().unwrap().header;
+    for seq in 2..=total_ledgers {
+        let req = CloseLedgerRequest {
+            parent_header: mem_parent.clone(),
+            tx_set: TxSet::new(),
+            ordered_txs: Vec::new(),
+            close_time: 100 + seq * 10,
+            close_time_agreed: true,
+            close_time_resolution: 10,
+            consensus_fail: false,
+        };
+        let hdr = mem_mgr.close_ledger(&req).unwrap();
+        let h = hdr.hash256();
+        mem_mgr.mark_validated(h, seq).unwrap();
+        mem_parent = hdr;
+    }
+
+    let resident = mem_mgr.resident_snapshots();
+    assert!(
+        resident.len() <= MAX_IN_MEMORY_SNAPSHOTS,
+        "resident snapshots {} exceeded bound {}",
+        resident.len(),
+        MAX_IN_MEMORY_SNAPSHOTS
+    );
+    assert!(
+        resident.contains(&mem_mgr.lcl_hash),
+        "LCL tip must never be evicted from resident snapshot cache"
+    );
+    assert!(
+        resident.contains(&mem_mgr.validated_hash),
+        "validated tip must never be evicted from resident snapshot cache"
+    );
+    for seq in (total_ledgers - 3)..=total_ledgers {
+        let snap = mem_mgr
+            .get_snapshot_by_seq(seq)
+            .unwrap()
+            .unwrap_or_else(|| panic!("retained snapshot seq {seq} must be readable"));
+        assert_eq!(snap.header.ledger_seq, seq);
+    }
+}

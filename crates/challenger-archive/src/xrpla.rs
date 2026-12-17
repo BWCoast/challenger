@@ -4,7 +4,7 @@
 //! (e.g. `https://xrpla-data.firstledger.net/mainnet`), verifies every directory, segment, and
 //! section SHA-256 digest, and emits canonical `BinaryLedger` records (`header` + `(tx, meta)`).
 
-use crate::binary::BinaryLedger;
+use challenger_archive::binary::BinaryLedger;
 use serde::Deserialize;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::HashMap;

@@ -1615,6 +1615,50 @@ fn offer_create_reserve_edge_and_hybrid_domain_offer() {
 // ============================================================================
 
 #[test]
+fn open_payment_probe_matches_disposable_clone_without_changing_parent() {
+    let (pk, sk, alice) = keypair(20, KeyType::Ed25519);
+    let (_, _, bob) = keypair(21, KeyType::Secp256k1);
+    let engine = xrpl_tx_engine::TransactionEngine::new();
+    for deferred in [false, true] {
+        let mut view = setup_ledger(
+            &[(alice, 200 * XRP, 1), (bob, 20 * XRP, 1)],
+            Rules::mainnet_defaults(),
+            true,
+        );
+        view.set_deferred_flush(deferred).unwrap();
+        let payment = |seq| {
+            sign_tx(
+                payment_tx(alice, seq, bob, STAmount::xrp(XRP).unwrap(), 0),
+                &pk,
+                &sk,
+            )
+        };
+        let first = engine
+            .apply(&mut view, &payment(1), ApplyFlags::NONE)
+            .unwrap();
+        assert!(first.applied);
+        let state = view.state_map().root_hash();
+        let txs = view.tx_map().root_hash();
+        view.set_write_tracking(true);
+        for seq in [2, 1, 4] {
+            let tx = payment(seq);
+            let expected = engine
+                .apply(&mut view.clone(), &tx, ApplyFlags::NONE)
+                .unwrap();
+            let result = engine.probe(&mut view, &tx, ApplyFlags::NONE).unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(result.applied, seq == 2);
+            assert_eq!(view.tx_count(), 1);
+            assert!(view.tx_exists(&first.tx_id));
+            assert_eq!(view.state_map().root_hash(), state);
+            assert_eq!(view.tx_map().root_hash(), txs);
+            assert_eq!(xrp_drops(&view, &bob), 21 * XRP);
+            assert!(view.drain_tracked_writes().is_empty());
+        }
+    }
+}
+
+#[test]
 fn payment_xrp_direct_account_creation_deposit_auth_and_password_spent() {
     let (apk, ask, alice) = keypair(20, KeyType::Ed25519);
     let (bpk, bsk, bob) = keypair(21, KeyType::Secp256k1);

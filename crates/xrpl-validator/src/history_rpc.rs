@@ -1248,96 +1248,49 @@ pub(crate) fn try_book_offers_raw_cached(
 // Transaction history: account_tx, tx_lookup, ledger(transactions: true)
 // ---------------------------------------------------------------------------
 
-fn collect_affected_accounts(meta: &STObject, out: &mut HashSet<AccountId>) {
-    for (kind, node) in meta
-        .get_array(&sf::AFFECTED_NODES)
-        .into_iter()
-        .flat_map(|arr| arr.iter())
-    {
-        let field = if *kind == sf::CREATED_NODE {
-            sf::NEW_FIELDS
-        } else {
-            sf::FINAL_FIELDS
-        };
-        if let Some(fields) = node.get_object(&field) {
-            for (field, value) in fields.iter() {
-                match value {
-                    STValue::Account(Some(id)) => {
-                        out.insert(*id);
-                    }
-                    STValue::Amount(STAmount::Iou { issuer, .. })
-                        if [
-                            sf::LOW_LIMIT,
-                            sf::HIGH_LIMIT,
-                            sf::TAKER_PAYS,
-                            sf::TAKER_GETS,
-                        ]
-                        .contains(field) =>
-                    {
-                        out.insert(*issuer);
-                    }
-                    STValue::Hash192(id) if *field == sf::MPTOKEN_ISSUANCE_ID => {
-                        let mut raw = [0u8; 20];
-                        raw.copy_from_slice(&id.as_bytes()[4..]);
-                        out.insert(AccountId(raw));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
-fn extract_affected_accounts_from_tx_map(tx_map: &SHAMap) -> Vec<AccountId> {
-    let mut out = HashSet::new();
-    for (_key, mut bytes) in tx_map.iter() {
-        if read_vl(&mut bytes).is_err() {
-            continue;
-        }
-        let Ok(raw) = read_vl(&mut bytes) else {
-            continue;
-        };
-        if let Ok(meta) = deserialize(raw) {
-            collect_affected_accounts(&meta, &mut out);
-        }
-    }
-    out.into_iter().collect()
-}
-
-fn affects(meta: &STObject, account: AccountId) -> bool {
+/// Matches TxMeta::getAffectedAccounts for both the cache and the query filter.
+fn affected_accounts(meta: &STObject) -> impl Iterator<Item = AccountId> + '_ {
     meta.get_array(&sf::AFFECTED_NODES)
         .into_iter()
         .flat_map(|arr| arr.iter())
-        .any(|(kind, node)| {
+        .filter_map(|(kind, node)| {
             let field = if *kind == sf::CREATED_NODE {
                 sf::NEW_FIELDS
             } else {
                 sf::FINAL_FIELDS
             };
-            node.get_object(&field).is_some_and(|fields| {
-                fields.iter().any(|(field, value)| match value {
-                    STValue::Account(Some(id)) => *id == account,
-                    STValue::Amount(STAmount::Iou { issuer, .. })
-                        if [
-                            sf::LOW_LIMIT,
-                            sf::HIGH_LIMIT,
-                            sf::TAKER_PAYS,
-                            sf::TAKER_GETS,
-                        ]
+            node.get_object(&field)
+        })
+        .flat_map(|fields| fields.iter())
+        .filter_map(|(field, value)| {
+            let mpt_issuer = |id: &[u8; 24]| {
+                let mut raw = [0; 20];
+                raw.copy_from_slice(&id[4..]);
+                AccountId(raw)
+            };
+            let account = match value {
+                STValue::Account(Some(id)) => return Some(*id),
+                STValue::Amount(amount)
+                    if [sf::LOW_LIMIT, sf::HIGH_LIMIT, sf::TAKER_PAYS, sf::TAKER_GETS]
                         .contains(field) =>
-                    {
-                        *issuer == account
+                {
+                    match amount {
+                        STAmount::Iou { issuer, .. } => *issuer,
+                        STAmount::Mpt { mpt_id, .. } => mpt_issuer(mpt_id),
+                        STAmount::Xrp { .. } => return None,
                     }
-                    STValue::Hash192(id) if *field == sf::MPTOKEN_ISSUANCE_ID => {
-                        id.as_bytes()[4..] == account.as_bytes()[..]
-                    }
-                    _ => false,
-                })
-            })
+                }
+                STValue::Hash192(id) if *field == sf::MPTOKEN_ISSUANCE_ID => {
+                    mpt_issuer(id.as_bytes())
+                }
+                _ => return None,
+            };
+            (!account.is_zero()).then_some(account)
         })
 }
 
 struct AccountTxParams<'a> {
+    api_version: u32,
     address: &'a str,
     account: AccountId,
     binary: bool,
@@ -1360,7 +1313,11 @@ fn parse_account_tx_params(
         .map_err(|_| RpcError::act_malformed("Malformed account"))?;
     let binary = flag(params, "binary")?;
     let forward = flag(params, "forward")?;
-    let lim = limit(params, 100)?;
+    // rippled defaults to 200. Preserve explicit small pages for local callers.
+    let lim = match params.get("limit") {
+        None | Some(Value::Null) => 200,
+        Some(_) => limit(params, if binary { 400 } else { 200 })?,
+    };
     let (oldest, latest) = bounds;
     if oldest == 0 {
         return Err(RpcError::lgr_not_found("No validated ledger history"));
@@ -1397,6 +1354,7 @@ fn parse_account_tx_params(
         None
     };
     Ok(AccountTxParams {
+        api_version: parse_api_version(params)?,
         address,
         account,
         binary,
@@ -1408,17 +1366,21 @@ fn parse_account_tx_params(
     })
 }
 
+type AccountTxVisitor<'a> =
+    dyn FnMut(&LedgerHeader, &SHAMap, Option<&mut HashSet<AccountId>>) -> Result<(), RpcError> + 'a;
+
 fn account_tx_scan<FLoad>(
+    network_id: u32,
     p: &AccountTxParams<'_>,
     mut load_tx_map: FLoad,
 ) -> Result<Value, RpcError>
 where
-    FLoad: FnMut(u32, &mut dyn FnMut(&LedgerHeader, &SHAMap) -> Result<(), RpcError>) -> Result<(), RpcError>,
+    FLoad: FnMut(u32, &mut AccountTxVisitor<'_>) -> Result<(), RpcError>,
 {
     let mut result = json!({"status": "success", "account": p.address, "ledger_index_min": p.start,
         "ledger_index_max": p.end, "validated": true, "limit": p.lim});
     let mut txs = Vec::new();
-    let mut last = None;
+    let mut seeking_marker = p.marker.is_some();
     let mut hit_limit = false;
     for step in 0..=p.end - p.start {
         if hit_limit {
@@ -1434,7 +1396,7 @@ where
         {
             continue;
         }
-        load_tx_map(seq, &mut |header, tx_map| {
+        load_tx_map(seq, &mut |header, tx_map, mut index_accounts| {
             let mut matches = Vec::new();
             for (key, mut bytes) in tx_map.iter() {
                 let tx = read_vl(&mut bytes).map_err(syntax)?;
@@ -1443,26 +1405,41 @@ where
                 let index = meta
                     .get_u32(&sf::TRANSACTION_INDEX)
                     .ok_or_else(|| syntax("missing transaction index"))?;
-                if p.marker.is_some_and(|(s, i)| {
-                    s == seq && if p.forward { index <= i } else { index >= i }
-                }) || !affects(&meta, p.account)
-                {
+                let touches = if let Some(set) = index_accounts.as_deref_mut() {
+                    let mut found = false;
+                    for account in affected_accounts(&meta) {
+                        set.insert(account);
+                        found |= account == p.account;
+                    }
+                    found
+                } else {
+                    affected_accounts(&meta).any(|account| account == p.account)
+                };
+                if !touches {
                     continue;
                 }
                 matches.push((index, key, tx, raw, meta));
             }
             matches.sort_unstable_by_key(|item| if p.forward { item.0 } else { !item.0 });
             for (index, key, tx, raw, meta) in matches {
+                // rippled accountTxPage uses the first unreturned row as the marker.
+                if seeking_marker {
+                    if p.marker != Some((seq, index)) {
+                        continue;
+                    }
+                    seeking_marker = false;
+                }
                 if txs.len() == p.lim {
-                    result["marker"] = last.take().expect("at least one result");
+                    result["marker"] = json!({"ledger": seq, "seq": index});
                     hit_limit = true;
                     break;
                 }
-                let hash = hex::encode_upper(key);
-                let mut entry = json!({"hash": hash, "ledger_index": seq, "validated": true});
+                let v2 = p.api_version >= 2;
+                let mut entry = json!({"validated": true});
                 if p.binary {
-                    entry["tx_blob"] = json!(hex::encode_upper(tx));
-                    entry["meta"] = json!(hex::encode_upper(raw));
+                    entry["ledger_index"] = seq.into();
+                    entry["tx_blob"] = hex::encode_upper(tx).into();
+                    entry[if v2 { "meta_blob" } else { "meta" }] = hex::encode_upper(raw).into();
                 } else {
                     let tx_obj = deserialize(tx).map_err(syntax)?;
                     let mut tx_json = stobject_to_json(&tx_obj).map_err(syntax)?;
@@ -1475,21 +1452,39 @@ where
                         header.ledger_seq,
                         header.close_time,
                     );
-                    if let Some(da) = meta_json.get("delivered_amount").cloned() {
-                        entry["delivered_amount"] = da;
+                    if let Some(fields) = tx_json.as_object_mut() {
+                        fields.remove("delivered_amount");
                     }
-                    tx_json["hash"] = json!(hash);
-                    tx_json["ledger_index"] = json!(seq);
-                    entry["tx"] = tx_json;
+                    tx_json["ledger_index"] = seq.into();
+                    tx_json["date"] = header.close_time.into();
+                    let net = tx_obj.get_u32(&sf::NETWORK_ID).unwrap_or(network_id);
+                    if let Some(ctid) = format_ctid(seq, index, net) {
+                        tx_json["ctid"] = ctid.into();
+                    }
+                    let hash = hex::encode_upper(key);
+                    if v2 {
+                        apply_v2_payment_deliver_max(&mut tx_json);
+                        entry["hash"] = hash.into();
+                        entry["ledger_index"] = seq.into();
+                        entry["ledger_hash"] = hex::encode_upper(header.hash).into();
+                        entry["close_time_iso"] = ripple_epoch_to_iso(header.close_time).into();
+                        entry["tx_json"] = tx_json;
+                    } else {
+                        if tx_json["TransactionType"] == "Payment" && tx_json.get("Amount").is_some() {
+                            tx_json["DeliverMax"] = tx_json["Amount"].clone();
+                        }
+                        tx_json["hash"] = hash.into();
+                        tx_json["inLedger"] = seq.into();
+                        entry["tx"] = tx_json;
+                    }
                     entry["meta"] = meta_json;
                 }
                 txs.push(entry);
-                last = Some(json!({"ledger": seq, "seq": index}));
             }
             Ok(())
         })?;
     }
-    result["transactions"] = json!(txs);
+    result["transactions"] = Value::Array(txs);
     Ok(result)
 }
 
@@ -1500,18 +1495,19 @@ pub(crate) fn account_tx(manager: &mut LedgerManager, params: &Value) -> Result<
             "requested validated history is not complete locally",
         ));
     }
-    account_tx_scan(&p, |seq, visit| {
+    account_tx_scan(manager.network_id().unwrap_or(0), &p, |seq, visit| {
         let (header, tx_map) = manager
             .get_header_and_tx_map_by_seq(seq)
             .map_err(syntax)?
             .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
-        visit(&header, &tx_map)
+        visit(&header, &tx_map, None)
     })
 }
 
 /// Off-loop `account_tx` served directly from `TxLedgerStore` (`&dyn NodeStore`) and
 /// [`RecentTxCache`] without touching the consensus loop or hydrating `state_map`.
 pub(crate) fn account_tx_from_store(
+    network_id: u32,
     store: &dyn NodeStore,
     cache: &RecentTxCache,
     recent_validated: &[(u32, Hash256)],
@@ -1533,42 +1529,33 @@ pub(crate) fn account_tx_from_store(
             "requested validated history is not complete locally",
         ));
     }
-    account_tx_scan(&p, |seq, visit| {
+    account_tx_scan(network_id, &p, |seq, visit| {
         let ledger_hash = *seq_to_hash
             .get(&seq)
             .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
         // O(1) in-RAM skip for any ledger in the 1,024-ledger inverted account index that
         // did not affect `p.account` (0 disk reads, 0 SHAMap / tx deserializations).
-        if cache.ledger_may_touch_account(&ledger_hash, &p.account) == Some(false) {
-            return Ok(());
-        }
-        let cached = if let Some(entry) = cache.get_ledger(&ledger_hash) {
-            cache.ensure_accounts_indexed(ledger_hash, &entry.tx_map);
-            if cache.ledger_may_touch_account(&ledger_hash, &p.account) == Some(false) {
-                return Ok(());
-            }
-            entry
+        let mut accounts = match cache.ledger_may_touch_account(&ledger_hash, &p.account) {
+            Some(false) => return Ok(()),
+            Some(true) => None,
+            None => Some(HashSet::new()),
+        };
+        // Build the index while filtering, and publish only after a complete scan.
+        if let Some(entry) = cache.get_ledger(&ledger_hash) {
+            visit(&entry.header, &entry.tx_map, accounts.as_mut())?;
         } else {
             let (header, tx_map) = load_ledger_header_and_tx_map(store, &ledger_hash.0)
                 .map_err(syntax)?
                 .ok_or_else(|| RpcError::lgr_not_found("validated ledger is not available"))?;
-            let touched = cache.index_accounts_for_ledger(ledger_hash, &tx_map, &p.account);
-            // Only insert into the 128-entry full `tx_map` cache if near the tip or touched,
-            // avoiding FIFO cache thrashing during 1,024-ledger account_tx cold-warms.
+            visit(&header, &tx_map, accounts.as_mut())?;
             if p.end.saturating_sub(seq) < RECENT_TX_CACHE_CAP as u32 {
-                let entry = cache.insert(ledger_hash, header, tx_map);
-                if !touched {
-                    return Ok(());
-                }
-                entry
-            } else {
-                if !touched {
-                    return Ok(());
-                }
-                return visit(&header, &tx_map);
+                cache.insert(ledger_hash, header, tx_map);
             }
-        };
-        visit(&cached.header, &cached.tx_map)
+        }
+        if let Some(set) = accounts {
+            cache.insert_account_index(ledger_hash, set.into_iter().collect());
+        }
+        Ok(())
     })
 }
 
@@ -1658,63 +1645,59 @@ pub(crate) fn nft_history_from_store(
     }
 
     let needle = nft_id.as_bytes();
-    let seqs: Vec<u32> = if forward {
-        (start..=end).collect()
-    } else {
-        (start..=end).rev().collect()
-    };
-
     let mut txs = Vec::new();
-    'outer: for seq in seqs {
+    for step in 0..=end - start {
+        if txs.len() >= limit {
+            break;
+        }
+        let seq = if forward { start + step } else { end - step };
         let Some(&ledger_hash) = seq_to_hash.get(&seq) else {
             continue;
         };
-        let (header, tx_map) = if let Some(entry) = cache.get_ledger(&ledger_hash) {
-            (entry.header.clone(), entry.tx_map.clone())
+        let cached = cache.get_ledger(&ledger_hash);
+        let loaded;
+        let (header, tx_map) = if let Some(entry) = &cached {
+            (&entry.header, &entry.tx_map)
         } else {
-            let Some((h, m)) =
+            let Some(data) =
                 load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
             else {
                 continue;
             };
-            (h, m)
+            loaded = data;
+            (&loaded.0, &loaded.1)
         };
 
-        let mut matching: Vec<(u32, Hash256, Vec<u8>)> = Vec::new();
+        // Borrow the wire slices until this ledger has been emitted. Only JSON
+        // responses need to retain the decoded metadata after reading its index.
+        let mut matching = Vec::new();
         for (tx_key, payload) in tx_map.iter() {
             if !payload.windows(32).any(|w| w == needle) {
                 continue;
             }
             let mut cursor = payload;
-            let Ok(_tx_bytes) = read_vl(&mut cursor) else {
-                continue;
-            };
-            let Ok(meta_bytes) = read_vl(&mut cursor) else {
-                continue;
-            };
-            let tx_idx = deserialize(meta_bytes)
-                .ok()
-                .and_then(|m| m.get_u32(&sf::TRANSACTION_INDEX))
-                .unwrap_or(0);
-            matching.push((tx_idx, Hash256(*tx_key), payload.to_vec()));
-        }
-        if forward {
-            matching.sort_by_key(|(idx, _, _)| *idx);
-        } else {
-            matching.sort_by_key(|(idx, _, _)| std::cmp::Reverse(*idx));
-        }
-
-        for (_idx, tx_hash, payload) in matching {
-            if txs.len() >= limit {
-                break 'outer;
-            }
-            let mut cursor = payload.as_slice();
             let Ok(tx_bytes) = read_vl(&mut cursor) else {
                 continue;
             };
             let Ok(meta_bytes) = read_vl(&mut cursor) else {
                 continue;
             };
+            let meta = deserialize(meta_bytes).ok();
+            let idx = meta.as_ref().and_then(|m| m.get_u32(&sf::TRANSACTION_INDEX)).unwrap_or(0);
+            matching.push((
+                idx,
+                Hash256(*tx_key),
+                tx_bytes,
+                meta_bytes,
+                if binary { None } else { meta },
+            ));
+        }
+        matching.sort_by_key(|row| if forward { row.0 } else { !row.0 });
+
+        for (_, tx_hash, tx_bytes, meta_bytes, meta) in matching {
+            if txs.len() >= limit {
+                break;
+            }
             let entry = if binary {
                 if api_version >= 2 {
                     json!({
@@ -1737,7 +1720,7 @@ pub(crate) fn nft_history_from_store(
                 let Ok(tx_obj) = deserialize(tx_bytes) else {
                     continue;
                 };
-                let Ok(meta_obj) = deserialize(meta_bytes) else {
+                let Some(meta_obj) = meta else {
                     continue;
                 };
                 let Ok(mut tx_json) = stobject_to_json(&tx_obj) else {
@@ -1755,12 +1738,8 @@ pub(crate) fn nft_history_from_store(
                     header.close_time,
                 );
                 if api_version >= 2 {
+                    apply_v2_payment_deliver_max(&mut tx_json);
                     if let Some(m) = tx_json.as_object_mut() {
-                        if m.get("TransactionType").and_then(Value::as_str) == Some("Payment") {
-                            if let Some(amt) = m.remove("Amount") {
-                                m.insert("DeliverMax".to_owned(), amt);
-                            }
-                        }
                         m.insert("date".to_owned(), json!(header.close_time));
                         m.insert("ledger_index".to_owned(), json!(seq));
                     }
@@ -2192,28 +2171,6 @@ impl RecentTxCache {
                 .get(account)
                 .is_some_and(|set| set.contains(ledger_hash)),
         )
-    }
-
-    fn ensure_accounts_indexed(&self, ledger_hash: Hash256, tx_map: &SHAMap) {
-        if let Ok(guard) = self.inner.read() {
-            if guard.indexed_ledgers.contains(&ledger_hash) {
-                return;
-            }
-        }
-        let accounts = extract_affected_accounts_from_tx_map(tx_map);
-        self.insert_account_index(ledger_hash, accounts);
-    }
-
-    fn index_accounts_for_ledger(
-        &self,
-        ledger_hash: Hash256,
-        tx_map: &SHAMap,
-        query_account: &AccountId,
-    ) -> bool {
-        let accounts = extract_affected_accounts_from_tx_map(tx_map);
-        let touched = accounts.contains(query_account);
-        self.insert_account_index(ledger_hash, accounts);
-        touched
     }
 
     fn insert_account_index(&self, ledger_hash: Hash256, accounts: Vec<AccountId>) {
@@ -3178,6 +3135,47 @@ mod tests {
     use xrpl_nodestore::{save_ledger_header_and_tx_map, MemoryNodeStore};
     use xrpl_shamap::compute_ledger_header_hash;
 
+    #[test]
+    fn nft_history_orders_borrowed_entries_on_cold_and_cached_reads() {
+        let store = MemoryNodeStore::new();
+        let cache = RecentTxCache::default();
+        let id = Hash256([0x42; 32]);
+        let mut map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        for index in 0..2 {
+            let (key, payload) = make_tx_with_meta(AccountId([1; 20]), index, index + 1);
+            let mut cursor = payload.as_slice();
+            let mut tx = deserialize(read_vl(&mut cursor).unwrap()).unwrap();
+            tx.set_h256(sf::NFTOKEN_ID, id).unwrap();
+            let mut data = Vec::new();
+            write_vl(&serialize(&tx).unwrap(), &mut data).unwrap();
+            data.extend_from_slice(cursor);
+            map.put(key, data).unwrap();
+        }
+        let mut header = LedgerHeader {
+            ledger_seq: 10,
+            tx_hash: map.root_hash(),
+            validated: true,
+            ..Default::default()
+        };
+        header.hash = compute_ledger_header_hash(&header);
+        let hash = Hash256(header.hash);
+        save_ledger_header_and_tx_map(&store, &header, &map).unwrap();
+        let read = |forward, binary| {
+            nft_history_from_store(&store, &cache, &[(10, hash)], &json!({
+                "nft_id": id.to_string(), "api_version": 2, "limit": 1,
+                "forward": forward, "binary": binary
+            })).unwrap()["transactions"].clone()
+        };
+        let newest = read(false, false);
+        assert_eq!(newest.as_array().unwrap().len(), 1);
+        assert_eq!(newest[0]["meta"]["TransactionIndex"], 1);
+        cache.insert(hash, header, map);
+        assert_eq!(read(false, false), newest);
+        let oldest = read(true, true);
+        let blob = hex::decode(oldest[0]["meta_blob"].as_str().unwrap()).unwrap();
+        assert_eq!(deserialize(&blob).unwrap().get_u32(&sf::TRANSACTION_INDEX), Some(0));
+    }
+
     fn make_tx_with_meta(account: AccountId, tx_index: u32, seq: u32) -> ([u8; 32], Vec<u8>) {
         let mut tx = STObject::new();
         tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::AccountSet as u16)
@@ -3265,6 +3263,35 @@ mod tests {
     }
 
     #[test]
+    fn account_tx_mpt_issuer_and_incomplete_index() {
+        let issuer = AccountId([0x5a; 20]);
+        let mut id = [1; 24];
+        id[4..].copy_from_slice(issuer.as_bytes());
+        for (kind, fields_key, field) in [
+            (sf::CREATED_NODE, sf::NEW_FIELDS, sf::TAKER_GETS),
+            (sf::MODIFIED_NODE, sf::FINAL_FIELDS, sf::TAKER_PAYS),
+        ] {
+            let mut fields = STObject::new();
+            fields.set_amount(field, STAmount::mpt(1, false, id).unwrap()).unwrap();
+            let mut node = STObject::new();
+            node.set_object(fields_key, fields).unwrap();
+            let mut meta = STObject::new();
+            meta.set_array(sf::AFFECTED_NODES, STArray(vec![(kind, node)])).unwrap();
+            assert_eq!(affected_accounts(&meta).collect::<Vec<_>>(), vec![issuer]);
+        }
+
+        let store = MemoryNodeStore::new();
+        let cache = RecentTxCache::default();
+        let hash = Hash256([4; 32]);
+        let mut map = SHAMap::new(SHAMapKind::TransactionWithMeta);
+        map.put([2; 32], vec![1, 0, 3]).unwrap();
+        cache.insert(hash, LedgerHeader::default(), map);
+        let params = json!({"account": issuer.to_base58()});
+        assert!(account_tx_from_store(0, &store, &cache, &[(10, hash)], &params).is_err());
+        assert_eq!(cache.ledger_may_touch_account(&hash, &issuer), None);
+    }
+
+    #[test]
     fn account_tx_from_store_roundtrip_and_pagination() {
         let store = MemoryNodeStore::new();
         let cache = RecentTxCache::default();
@@ -3296,6 +3323,7 @@ mod tests {
 
         let recent = vec![(10u32, Hash256(header.hash))];
         let p1_res = account_tx_from_store(
+            0,
             &store,
             &cache,
             &recent,
@@ -3304,9 +3332,39 @@ mod tests {
         .unwrap();
         assert_eq!(p1_res["transactions"].as_array().unwrap().len(), 1);
         assert_eq!(p1_res["transactions"][0]["tx"]["Sequence"], 1);
-        assert_eq!(p1_res["marker"], json!({"ledger": 10, "seq": 0}));
+        assert_eq!(p1_res["marker"], json!({"ledger": 10, "seq": 1}));
+
+        let first = &p1_res["transactions"][0];
+        assert_eq!(first["tx"]["inLedger"], 10);
+        assert_eq!(first["tx"]["hash"], hex::encode_upper(k0));
+        assert!(first.get("hash").is_none());
+        assert_eq!(cache.ledger_may_touch_account(&Hash256(header.hash), &acct), Some(true));
+        for binary in [true, false] {
+            let params = json!({
+                "account": acct.to_base58(), "api_version": 2, "binary": binary, "limit": 1
+            });
+            let page = account_tx_from_store(99, &store, &cache, &recent, &params).unwrap();
+            assert_eq!(page["marker"], json!({"ledger": 10, "seq": 0}));
+            let entry = &page["transactions"][0];
+            assert_eq!(entry["ledger_index"], 10);
+            assert!(entry.get("tx").is_none());
+            if binary {
+                assert!(entry["meta_blob"].is_string());
+                assert!(entry["tx_blob"].is_string());
+                assert!(entry.get("meta").is_none());
+                assert!(entry.get("hash").is_none());
+            } else {
+                assert_eq!(entry["tx_json"]["Sequence"], 2);
+                assert_eq!(entry["tx_json"]["date"], 104);
+                assert_eq!(entry["tx_json"]["ctid"], "C000000A00010063");
+                assert_eq!(entry["hash"], hex::encode_upper(k1));
+                assert_eq!(entry["ledger_hash"], hex::encode_upper(header.hash));
+                assert_eq!(entry["close_time_iso"], "2000-01-01T00:01:44Z");
+            }
+        }
 
         let p2_res = account_tx_from_store(
+            0,
             &store,
             &cache,
             &recent,

@@ -2,7 +2,7 @@
 //!
 //! Matches `rippled/src/libxrpl/tx/transactors/system/Change.cpp`.
 
-use xrpl_codec::{sf, STAmount, STArray, STObject, STValue, TransactionType};
+use xrpl_codec::{sf, STAmount, STArray, STObject, TransactionType};
 use xrpl_crypto::{AccountId, Hash256};
 
 use crate::amendments::{build_amendments_sle, read_enabled_amendments, read_majorities};
@@ -61,36 +61,9 @@ impl Transactor for Change {
     }
 
     fn preflight(&self, ctx: &PreflightContext<'_>) -> TER {
-        match ctx.tx.get(&sf::ACCOUNT) {
-            Some(STValue::Account(None)) => {}
-            Some(STValue::Account(Some(a))) if a.is_zero() => {}
-            _ => return TER::TemBadSrcAccount,
-        }
-
-        match ctx.tx.get_amount(&sf::FEE) {
-            Some(STAmount::Xrp {
-                drops: 0,
-                negative: false,
-            }) => {}
-            _ => return TER::TemBadFee,
-        }
-
-        if !ctx
-            .tx
-            .get_vl(&sf::SIGNING_PUB_KEY)
-            .unwrap_or(&[])
-            .is_empty()
-            || !ctx.tx.get_vl(&sf::TXN_SIGNATURE).unwrap_or(&[]).is_empty()
-            || ctx.tx.contains(&sf::SIGNERS)
-        {
-            return TER::TemBadSignature;
-        }
-
-        if ctx.tx.get_u32(&sf::SEQUENCE).unwrap_or(0) != 0
-            || ctx.tx.contains(&sf::PREVIOUS_TXN_ID)
-            || ctx.tx.contains(&sf::TICKET_SEQUENCE)
-        {
-            return TER::TemBadSequence;
+        let common = super::pseudo::pseudo_common_preflight(ctx);
+        if common != TER::TesSuccess {
+            return common;
         }
 
         if ctx.tx.get_h256(&sf::AMENDMENT).is_none() {

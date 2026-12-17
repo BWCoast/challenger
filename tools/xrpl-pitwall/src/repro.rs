@@ -154,17 +154,9 @@ pub struct ExecResponse {
     pub post_state: BTreeMap<String, Option<String>>,
 }
 
-/// Executes a [`TxReproducer`] through Challenger's built-in `xrpl-tx-engine` and returns
-/// an [`ExecResponse`] (used both by [`replay_reproducer`] and `xrpl-pitwall eval`).
-pub fn eval_builtin(repro: &TxReproducer) -> Result<ExecResponse, PitwallError> {
-    eval_builtin_with_view(repro).map(|(resp, _)| resp)
-}
-
-/// Executes a [`TxReproducer`] through Challenger's built-in `xrpl-tx-engine` and returns
-/// both the [`ExecResponse`] and the resulting post-execution [`OpenView`].
-pub fn eval_builtin_with_view(
+fn prepare_replay(
     repro: &TxReproducer,
-) -> Result<(ExecResponse, OpenView), PitwallError> {
+) -> Result<(OpenView, TransactionEngine, xrpl_codec::STObject), PitwallError> {
     let mut parent_hash = [0u8; 32];
     if !repro.parent_hash.is_empty() {
         let raw = hex::decode(&repro.parent_hash)?;
@@ -218,6 +210,21 @@ pub fn eval_builtin_with_view(
         engine = engine.with_network_id(nid);
     }
 
+    Ok((view, engine, tx_obj))
+}
+
+/// Executes a [`TxReproducer`] through Challenger's built-in `xrpl-tx-engine` and returns
+/// an [`ExecResponse`] (used both by [`replay_reproducer`] and `xrpl-pitwall eval`).
+pub fn eval_builtin(repro: &TxReproducer) -> Result<ExecResponse, PitwallError> {
+    eval_builtin_with_view(repro).map(|(resp, _)| resp)
+}
+
+/// Executes a [`TxReproducer`] through Challenger's built-in `xrpl-tx-engine` and returns
+/// both the [`ExecResponse`] and the resulting post-execution [`OpenView`].
+pub fn eval_builtin_with_view(
+    repro: &TxReproducer,
+) -> Result<(ExecResponse, OpenView), PitwallError> {
+    let (mut view, engine, tx_obj) = prepare_replay(repro)?;
     let res = engine.apply(&mut view, &tx_obj, ApplyFlags(repro.apply_flags))?;
     let actual_ter = res.ter.token().to_string();
     let actual_meta_bytes = match &res.meta {
@@ -335,8 +342,7 @@ pub fn compare_exec_response(
                             exp_b.len()
                         ));
                         if let (Ok(ao), Ok(eo)) = (deserialize(&act_b), deserialize(&exp_b)) {
-                            if let (Ok(aj), Ok(ej)) =
-                                (stobject_to_json(&ao), stobject_to_json(&eo))
+                            if let (Ok(aj), Ok(ej)) = (stobject_to_json(&ao), stobject_to_json(&eo))
                             {
                                 diff_json_objects(
                                     &format!("inner_meta[{short}]"),
@@ -526,6 +532,42 @@ fn diff_json_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn golden_probes_match_disposable_clones_without_ledger_writes() {
+        use xrpl_tx_engine::ReadView;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let mut count = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let repro = load_reproducer(&path).unwrap();
+            let (mut view, engine, tx) = prepare_replay(&repro).unwrap();
+            let flags = ApplyFlags(repro.apply_flags);
+            let expected = engine.apply(&mut view.clone(), &tx, flags).unwrap();
+            let snapshot = |v: &OpenView| {
+                (
+                    v.state_map().root_hash(),
+                    v.tx_map().root_hash(),
+                    v.tx_count(),
+                    v.header().drops,
+                    *v.fees(),
+                )
+            };
+            let before = snapshot(&view);
+            view.set_write_tracking(true);
+            let probe = engine.probe(&mut view, &tx, flags).unwrap();
+            assert_eq!(probe, expected, "{}", repro.label);
+            assert_eq!(snapshot(&view), before, "{}", repro.label);
+            assert!(view.drain_tracked_writes().is_empty(), "{}", repro.label);
+            let committed = engine.apply(&mut view, &tx, flags).unwrap();
+            assert_eq!(committed, expected, "{}", repro.label);
+            count += 1;
+        }
+        assert!(count > 0);
+    }
 
     #[test]
     fn compare_flags_unexpected_inner_batch_tx_when_expected_is_empty() {

@@ -452,6 +452,7 @@ enum StateStore {
 #[derive(Debug, Clone)]
 struct ViewLayer {
     header_drops: u64,
+    fees: FeeSettings,
     tx_count: u32,
     tx_ids: HashSet<[u8; 32]>,
     sle_cache: HashMap<Hash256, Option<STObject>>,
@@ -1214,6 +1215,7 @@ impl OpenView {
         };
         let layer = ViewLayer {
             header_drops: self.header.drops,
+            fees: self.fees,
             tx_count: self.tx_count,
             tx_ids: std::mem::take(&mut self.tx_ids),
             sle_cache: std::mem::take(&mut self.sle_cache),
@@ -1231,6 +1233,7 @@ impl OpenView {
             return;
         };
         self.header.drops = parent.header_drops;
+        self.fees = parent.fees;
         self.tx_count = parent.tx_count;
         self.tx_ids = parent.tx_ids;
         self.sle_cache = parent.sle_cache;
@@ -1246,8 +1249,72 @@ impl OpenView {
         }
     }
 
-    /// Commits the top layer's delta into its parent in O(touched keys).
+    /// Execute against an isolated delta. Probes must not accumulate decoded
+    /// reads in the live ledger. Unwind nested Batch layers on early exit too.
+    pub(crate) fn stage_transaction(
+        &mut self,
+        probe: bool,
+        apply: impl FnOnce(&mut Self) -> Result<ApplyResult, TxEngineError>,
+    ) -> Result<ApplyResult, TxEngineError> {
+        struct Rollback<'a> {
+            view: &'a mut OpenView,
+            depth: usize,
+            saved_reads: Option<Mutex<HashMap<Hash256, Option<STObject>>>>,
+        }
+        impl Drop for Rollback<'_> {
+            fn drop(&mut self) {
+                while self.view.parent_layers.len() > self.depth {
+                    self.view.discard_layer();
+                }
+                if let Some(cache) = self.saved_reads.take() {
+                    self.view.read_cache = cache;
+                }
+            }
+        }
+        let depth = self.parent_layers.len();
+        self.push_layer();
+        let guard = Rollback {
+            depth,
+            saved_reads: probe.then(|| std::mem::take(&mut self.read_cache)),
+            view: self,
+        };
+        let outcome = apply(guard.view)?;
+        if !probe && outcome.applied {
+            guard.view.commit_layer()?;
+        }
+        Ok(outcome)
+    }
+
+    // Both maps are copy-on-write. Keep the parent overlays untouched until
+    // every transaction and (for eager views) every SLE has been written.
+    fn persist_root_layer(&mut self, eager: bool) -> Result<(), TxEngineError> {
+        let mut tx_map = self.tx_map.clone();
+        for (tx_id, payload) in std::mem::take(&mut self.pending_txs) {
+            tx_map.insert(tx_id, payload)?;
+        }
+        if eager {
+            let original = self.state.clone();
+            if let Err(error) = self.flush_state() {
+                self.state = original;
+                return Err(error);
+            }
+            if let StateStore::InMemory { deferred, .. } = &mut self.state {
+                *deferred = false;
+            }
+        }
+        self.tx_map = tx_map;
+        Ok(())
+    }
+
+    /// Commits the top layer, discarding it on any persistence error.
     pub fn commit_layer(&mut self) -> Result<(), TxEngineError> {
+        if let [root] = self.parent_layers.as_slice() {
+            let eager = root.saved_in_memory_deferred == Some(false);
+            if let Err(error) = self.persist_root_layer(eager) {
+                self.discard_layer();
+                return Err(error);
+            }
+        }
         let Some(parent) = self.parent_layers.pop() else {
             return Ok(());
         };
@@ -1262,19 +1329,7 @@ impl OpenView {
         self.dirty_keys.extend(child_dirty_keys);
         self.tx_ids.extend(child_tx_ids);
 
-        if self.parent_layers.is_empty() {
-            for (tx_id, payload) in child_pending_txs {
-                self.tx_map.insert(tx_id, payload)?;
-            }
-            if let Some(false) = parent.saved_in_memory_deferred {
-                if let StateStore::InMemory { deferred, .. } = &mut self.state {
-                    *deferred = false;
-                }
-                self.flush_state()?;
-            }
-        } else {
-            self.pending_txs.extend(child_pending_txs);
-        }
+        self.pending_txs.extend(child_pending_txs);
         Ok(())
     }
 
@@ -2539,6 +2594,45 @@ mod tests {
             .unwrap();
         sle.set_u32(sf::SEQUENCE, seq).unwrap();
         sle
+    }
+
+    #[test]
+    fn root_commit_failure_discards_transaction_and_state_together() {
+        for fail_state in [false, true] {
+            let mut view = OpenView::genesis(Rules::empty(), FeeSettings::default(), false);
+            let key = Hash256([1; 32]);
+            let id = Hash256([2; 32]);
+            view.raw_insert(key, &dummy_sle(1)).unwrap();
+            view.set_write_tracking(true);
+            if fail_state {
+                let StateStore::InMemory { map, .. } = &mut view.state else {
+                    unreachable!()
+                };
+                map.set_immutable();
+            } else {
+                view.tx_map.set_immutable();
+            }
+            let roots = (view.state_map().root_hash(), view.tx_map().root_hash());
+            let drops = view.header().drops;
+            view.push_layer();
+            view.raw_replace(key, &dummy_sle(2)).unwrap();
+            view.raw_destroy_xrp(10);
+            view.fees.base_drops = 99;
+            view.raw_tx_insert(id, &[1], Some(&[2])).unwrap();
+            assert!(view.commit_layer().is_err());
+            assert!(view.parent_layers.is_empty());
+            assert!(!view.is_deferred());
+            assert_eq!(view.header().drops, drops);
+            assert_eq!(view.fees, FeeSettings::default());
+            assert_eq!(view.tx_count(), 0);
+            assert!(!view.tx_exists(&id));
+            assert_eq!(view.lookup_overlay(&key), Some(Some(&dummy_sle(1))));
+            assert!(view.drain_tracked_writes().is_empty());
+            assert_eq!(
+                roots,
+                (view.state_map().root_hash(), view.tx_map().root_hash())
+            );
+        }
     }
 
     #[test]

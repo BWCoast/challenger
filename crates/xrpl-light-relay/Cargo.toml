@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
+challenger-archive = { path = "../challenger-archive" }
 futures-util = "0.3"
 hex.workspace = true
 hmac = "0.12"

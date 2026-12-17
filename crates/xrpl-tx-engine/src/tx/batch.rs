@@ -630,9 +630,34 @@ mod tests {
         sign_transaction(&mut batch_alt_wrapper, &apk.0, ask.as_secret_key()).unwrap();
 
         let engine = TransactionEngine::new();
+        let state = view_v1_1.state_map().root_hash();
+        let txs = view_v1_1.tx_map().root_hash();
+        let drops = view_v1_1.header().drops;
+        let probe = engine
+            .probe(&mut view_v1_1, &batch_alt_wrapper, ApplyFlags::NONE)
+            .unwrap();
+        assert_eq!(view_v1_1.state_map().root_hash(), state);
+        assert_eq!(view_v1_1.tx_map().root_hash(), txs);
+        assert_eq!(view_v1_1.header().drops, drops);
+        let mut deferred = view_v1_1.clone();
+        deferred.set_deferred_flush(true).unwrap();
+        let delayed = engine
+            .apply(&mut deferred, &batch_alt_wrapper, ApplyFlags::NONE)
+            .unwrap();
+        deferred.flush_state().unwrap();
         let res_v1_1 = engine
             .apply(&mut view_v1_1, &batch_alt_wrapper, ApplyFlags::NONE)
             .unwrap();
+        assert_eq!(probe, res_v1_1);
+        assert_eq!(delayed, res_v1_1);
+        assert_eq!(
+            view_v1_1.state_map().root_hash(),
+            deferred.state_map().root_hash()
+        );
+        assert_eq!(
+            view_v1_1.tx_map().root_hash(),
+            deferred.tx_map().root_hash()
+        );
         assert_eq!(res_v1_1.ter, TER::TesSuccess);
         // Both inner txs executed (alice sequence 1 -> 2 -> 3 -> 4; bob received 2 XRP)!
         assert_eq!(
@@ -710,9 +735,7 @@ mod tests {
         err_batch
             .set_amount(sf::FEE, STAmount::xrp(50).unwrap())
             .unwrap();
-        err_batch
-            .set_array(sf::RAW_TRANSACTIONS, err_raw)
-            .unwrap();
+        err_batch.set_array(sf::RAW_TRANSACTIONS, err_raw).unwrap();
         sign_transaction(&mut err_batch, &apk.0, ask.as_secret_key()).unwrap();
 
         assert!(engine

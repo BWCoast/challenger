@@ -1793,7 +1793,7 @@ impl NodeRuntime {
         if self.tx_queue.escalated(&self.open_view, tx) && !is_pseudo_tx(tx) {
             // Check the normal fee floor, signature, balance and sequence on a disposable view.
             // A fee below the floor must not enter either queue.
-            let probe = engine.apply(&mut self.open_view.clone(), tx, flags)?;
+            let probe = engine.probe(&mut self.open_view, tx, flags)?;
             if !probe.applied {
                 return Ok(probe);
             }
@@ -1812,7 +1812,7 @@ impl NodeRuntime {
         let result = if self.engine.phase() == ConsensusPhase::Open {
             engine.apply(&mut self.open_view, tx, flags)?
         } else {
-            engine.apply(&mut self.open_view.clone(), tx, flags)?
+            engine.probe(&mut self.open_view, tx, flags)?
         };
         if result.applied {
             self.tx_queue.remove_applied(tx);

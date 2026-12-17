@@ -21,7 +21,7 @@ pub const K_MAX_BYTECODE_SIZE_LIMIT: u32 = 200_000;
 pub const K_MIN_GAS_PRICE: u32 = 1;
 
 /// Common pseudo-transaction preflight matching `Transactor::invokePreflight<Change>`.
-fn pseudo_common_preflight(ctx: &PreflightContext<'_>) -> TER {
+pub(super) fn pseudo_common_preflight(ctx: &PreflightContext<'_>) -> TER {
     match ctx.tx.get(&sf::ACCOUNT) {
         Some(STValue::Account(None)) => {}
         Some(STValue::Account(Some(a))) if a.is_zero() => {}

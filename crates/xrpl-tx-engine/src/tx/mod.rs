@@ -413,6 +413,16 @@ impl TransactionEngine {
         self.apply_precomputed(view, tx, tx_id, None, flags)
     }
 
+    /// Execute admission checks and application, then discard all ledger writes.
+    pub fn probe(
+        &self,
+        view: &mut OpenView,
+        tx: &STObject,
+        flags: ApplyFlags,
+    ) -> Result<ApplyResult, TxEngineError> {
+        view.stage_transaction(true, |v| self.apply(v, tx, flags))
+    }
+
     /// Applies `tx` using a precomputed `tx_id` and optional canonical wire bytes `raw_tx`,
     /// avoiding redundant serialization and SHA-512Half hashing during ledger close.
     pub fn apply_precomputed(
@@ -437,34 +447,31 @@ impl TransactionEngine {
 
         let track = self.load_fee_track.as_ref();
         let is_batch = tx.get_u16(&sf::TRANSACTION_TYPE) == Some(TransactionType::Batch as u16);
-        let mut staged_view = is_batch.then(|| view.clone());
-        let target_view = staged_view.as_mut().unwrap_or(view);
-        let outcome = crate::transactor::apply_with_transactor_precomputed(
-            transactor,
-            target_view,
-            tx,
-            tx_id,
-            raw_tx,
-            flags,
-            track,
-            self.network_id,
-            None,
-        )?;
-        if outcome.applied && outcome.ter.is_tes_success() && is_batch {
-            let _ = apply_batch_transactions_with_flags(
-                target_view,
+        let apply_outer = |target: &mut OpenView| {
+            crate::transactor::apply_with_transactor_precomputed(
+                transactor,
+                target,
                 tx,
+                tx_id,
+                raw_tx,
                 flags,
                 track,
                 self.network_id,
-            )?;
+                None,
+            )
+        };
+        if !is_batch {
+            return apply_outer(view);
         }
-        if let Some(committed) = staged_view {
-            if outcome.applied {
-                *view = committed;
+        view.stage_transaction(false, |target| {
+            let outcome = apply_outer(target)?;
+            if outcome.applied && outcome.ter.is_tes_success() {
+                // A failed Batch mode still charges the outer fee. Only engine
+                // errors roll back the outer transaction along with its children.
+                apply_batch_transactions_with_flags(target, tx, flags, track, self.network_id)?;
             }
-        }
-        Ok(outcome)
+            Ok(outcome)
+        })
     }
 }
 

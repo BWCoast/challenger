@@ -5,6 +5,7 @@
 //! ledger slice) + trained zstd dictionary (`dicts/xrpl-v1.zdict`) + `RoaringBitmap`
 //! account index (`acct_idx_v3/`) + 8-byte tx-hash fingerprint index (`tx_idx_v3/`).
 
+use challenger_archive::binary::{decode_binary_ledger, BinaryLedger};
 use hmac::{Hmac, Mac};
 use roaring::RoaringBitmap;
 use serde_json::{json, Value};
@@ -87,13 +88,6 @@ pub struct AccountTxQuery<'a> {
     pub forward: bool,
     pub api_version: u32,
     pub marker: Option<(u32, u32)>,
-}
-
-#[derive(Debug, Clone)]
-pub struct BinaryLedger {
-    pub seq: u32,
-    pub header: Vec<u8>,
-    pub txs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 pub const R2_LATENCY_BUCKETS_MS: [u64; 10] = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
@@ -330,7 +324,7 @@ impl LakehouseReader {
                 }
             }
         }
-        // Small whole-object immutable artifacts ride `archive.lukejudges.com` (CF Edge Cache).
+        // Small whole-object immutable artifacts ride `archive.challenger.sh` (CF Edge Cache).
         // Large byte-range `.cpack`, `.cstate`, and `tx_global/` reads go straight to R2 S3
         // to avoid Cloudflare CDN range cache-fill latency on 100MB-1GB objects.
         let public_only = self.endpoint.is_empty();
@@ -359,7 +353,7 @@ impl LakehouseReader {
                                     self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
                                     return Ok(None);
                                 }
-                                // Public CDN (archive.lukejudges.com) may serve a stale cached 404
+                                // Public CDN (archive.challenger.sh) may serve a stale cached 404
                                 // for recently flushed shards queried before their 1,000-ledger
                                 // pack closed; fall through to authoritative R2 S3 (issue #12).
                             } else if status.is_success() {
@@ -3087,52 +3081,6 @@ fn sha512_half_prefixed(prefix: &[u8; 4], body: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&full[..32]);
     out
-}
-
-fn decode_binary_ledger(buf: &[u8]) -> Result<BinaryLedger, String> {
-    let mut pos = 0usize;
-    let take_u32 = |p: &mut usize| -> Result<u32, String> {
-        let end = p
-            .checked_add(4)
-            .ok_or_else(|| "binary ledger offset overflow".to_string())?;
-        if end > buf.len() {
-            return Err("truncated binary ledger u32".into());
-        }
-        let v = u32::from_le_bytes(buf[*p..end].try_into().unwrap());
-        *p = end;
-        Ok(v)
-    };
-    let take_slice = |p: &mut usize, n: usize| -> Result<Vec<u8>, String> {
-        let end = p
-            .checked_add(n)
-            .ok_or_else(|| "binary ledger slice offset overflow".to_string())?;
-        if end > buf.len() {
-            return Err("truncated binary ledger slice".into());
-        }
-        let v = buf[*p..end].to_vec();
-        *p = end;
-        Ok(v)
-    };
-    let seq = take_u32(&mut pos)?;
-    let hlen = take_u32(&mut pos)? as usize;
-    let header = take_slice(&mut pos, hlen)?;
-    let tx_count = take_u32(&mut pos)? as usize;
-    let remaining = buf.len().saturating_sub(pos);
-    // Each tx entry requires at least 8 bytes (tlen: u32 + mlen: u32).
-    if tx_count > remaining / 8 {
-        return Err(format!(
-            "binary ledger tx_count {tx_count} exceeds remaining payload ({remaining} bytes)"
-        ));
-    }
-    let mut txs = Vec::with_capacity(tx_count.min(4096));
-    for _ in 0..tx_count {
-        let tlen = take_u32(&mut pos)? as usize;
-        let tx = take_slice(&mut pos, tlen)?;
-        let mlen = take_u32(&mut pos)? as usize;
-        let meta = take_slice(&mut pos, mlen)?;
-        txs.push((tx, meta));
-    }
-    Ok(BinaryLedger { seq, header, txs })
 }
 
 fn parse_header_fields(header: &[u8]) -> Result<Value, String> {

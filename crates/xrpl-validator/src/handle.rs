@@ -591,8 +591,10 @@ impl ValidatorHandle {
                     let recent = Arc::clone(&tip.recent_validated);
                     let tx_cache = Arc::clone(&self.recent_tx_cache);
                     let params_owned = params;
+                    let network_id = tip.network_id.unwrap_or(0);
                     return tokio::task::spawn_blocking(move || {
                         history_rpc::account_tx_from_store(
+                            network_id,
                             store.as_ref(),
                             tx_cache.as_ref(),
                             &recent,

@@ -4,7 +4,6 @@
 //! zstd-compressed `CHALPACK` files + account index shards, and uploads them to Cloudflare R2
 //! (or a local staging directory) for stateless byte-range reads by Cloudflare Workers & relays.
 
-mod binary;
 mod blooms;
 mod checkpoints;
 mod tx_global;
@@ -12,7 +11,7 @@ mod pack;
 mod r2;
 mod xrpla;
 
-use binary::{decode_binary_ledger, encode_binary_ledger, encode_roaring_account_index, BinaryLedger};
+use challenger_archive::binary::{decode_binary_ledger, encode_binary_ledger, encode_roaring_account_index, BinaryLedger};
 use pack::{encode_pack_with_codec, read_ledger_from_pack_with_dict, PackCodec, PackEntry};
 use r2::{ObjectStore, R2Client};
 use roaring::RoaringBitmap;

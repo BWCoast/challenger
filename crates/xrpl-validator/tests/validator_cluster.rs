@@ -566,9 +566,27 @@ async fn history_rpcs_page_local_state_and_affected_account_transactions() {
         receiver.to_base58()
     );
     assert!(next["transactions"][0]["tx_blob"].is_string());
+    let payment = &first["transactions"][0]["tx"];
+    assert_eq!(payment["DeliverMax"], "50000000");
+    assert_eq!(payment["Amount"], payment["DeliverMax"]);
+    let v2 = h
+        .call_rpc(
+            "account_tx",
+            json!({"account": receiver.to_base58(), "api_version": 2, "forward": true}),
+        )
+        .await
+        .unwrap();
+    let entry = &v2["transactions"][0];
+    assert_eq!(entry["hash"], payment["hash"]);
+    assert_eq!(entry["tx_json"]["DeliverMax"], payment["Amount"]);
+    assert!(entry["tx_json"].get("Amount").is_none());
+    assert_eq!(entry["meta"]["delivered_amount"], payment["Amount"]);
+    assert!(entry["tx_json"].get("delivered_amount").is_none());
+    let next_blob = hex::decode(next["transactions"][0]["tx_blob"].as_str().unwrap()).unwrap();
+    let next_tx = xrpl_codec::deserialize(&next_blob).unwrap();
     assert_ne!(
-        first["transactions"][0]["hash"],
-        next["transactions"][0]["hash"]
+        first["transactions"][0]["tx"]["Sequence"],
+        next_tx.get_u32(&xrpl_codec::sf::SEQUENCE).unwrap()
     );
     assert!(next.get("marker").is_none());
     running.shutdown().await.unwrap();
@@ -1026,16 +1044,25 @@ fn agreed_amendment_votes_follow_flag_ledgers_even_on_vetoing_node() {
             if seq == 255 {
                 assert_eq!(out.validation_amendments.contains(&target), !veto);
             }
-            if matches!(seq, 256 | 257 | 513) {
+            if seq == 256 {
+                // An empty genesis omits ltAMENDMENTS until the first majority
+                // transaction, just as in rippled Ledger(create_genesis_t).
+                assert!(mgr
+                    .new_open_view()
+                    .unwrap()
+                    .read(&Keylet::amendments())
+                    .unwrap()
+                    .is_none());
+            }
+            if matches!(seq, 257 | 513) {
                 let sle = mgr
                     .new_open_view()
                     .unwrap()
                     .read(&Keylet::amendments())
                     .unwrap()
-                    .unwrap();
+                    .expect("majority transaction must create ltAMENDMENTS");
                 let majorities = read_majorities(&sle);
                 match seq {
-                    256 => assert!(majorities.is_empty()),
                     257 => {
                         assert!(majorities.iter().any(|(id, _)| *id == target));
                         assert!(mgr

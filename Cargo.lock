@@ -2456,6 +2456,7 @@ name = "xrpl-light-relay"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "challenger-archive",
  "futures-util",
  "hex",
  "hmac",
