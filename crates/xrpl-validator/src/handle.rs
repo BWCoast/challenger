@@ -436,7 +436,10 @@ impl ValidatorHandle {
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                     || params.get("full").and_then(Value::as_bool).unwrap_or(false);
-                if want_extra || self.cmd_tx.is_closed() {
+                let non_v1_api = params
+                    .get("api_version")
+                    .is_some_and(|v| !v.is_null() && v.as_u64() != Some(1));
+                if want_extra || non_v1_api || self.cmd_tx.is_closed() {
                     return None;
                 }
                 let tip = self.validated_tip_rx.borrow();

@@ -5239,7 +5239,12 @@ async fn proxy_rippled_rpc(
                 .and_then(|v| v.as_str())
             {
                 let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
-                if let Some(res) = lh.get_cached_tx(txh, binary).await {
+                let api_ver = ws_req
+                    .get("api_version")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32)
+                    .unwrap_or(1);
+                if let Some(res) = lh.get_cached_tx(txh, binary, api_ver).await {
                     return (
                         serde_json::json!({
                             "id": id,
@@ -5275,7 +5280,7 @@ async fn proxy_rippled_rpc(
                     }
                     None
                 };
-                let lh_fut = lh.handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary);
+                let lh_fut = lh.handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary, api_ver);
                 tokio::pin!(hub_fut);
                 tokio::pin!(lh_fut);
                 let mut hub_done = false;
@@ -5585,7 +5590,15 @@ async fn proxy_rippled_rpc(
                         .and_then(|v| v.as_u64())
                         .and_then(|n| u32::try_from(n).ok());
                     let binary = ws_req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if let Some(res) = lh.handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary).await {
+                    let api_ver = ws_req
+                        .get("api_version")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32)
+                        .unwrap_or(1);
+                    if let Some(res) =
+                        lh.handle_tx_rpc_fast(txh, min_l, max_l, tip_seq, binary, api_ver)
+                            .await
+                    {
                         return (
                             serde_json::json!({
                                 "id": id,

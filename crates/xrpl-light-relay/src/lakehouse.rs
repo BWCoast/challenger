@@ -149,7 +149,7 @@ pub struct LakehouseReader {
     dict: OnceCell<Vec<u8>>,
     footer_cache: RwLock<HashMap<u32, Vec<(u64, u32)>>>,
     ledger_cache: RwLock<BoundedLru<u32, Arc<BinaryLedger>>>,
-    tx_cache: RwLock<BoundedLru<(String, bool), Value>>,
+    tx_cache: RwLock<BoundedLru<(String, bool, u32), Value>>,
     state_manifest_cache: RwLock<Option<(Instant, Vec<u32>)>>,
     state_index_cache: RwLock<HashMap<u32, Vec<([u8; 32], u64, u32)>>>,
     state_block_cache: RwLock<BoundedLru<(u32, u64), Arc<Vec<u8>>>>,
@@ -598,7 +598,7 @@ impl LakehouseReader {
         Ok(decoded)
     }
 
-    /// Serves a historical XRPL `ledger` RPC request from R2 Lakehouse.
+    /// Serves a historical XRPL `ledger` RPC request from R2 Lakehouse (API v1 and v2).
     pub async fn handle_ledger_rpc(&self, seq: u32, req: &Value) -> Result<Option<Value>, String> {
         let Some(bl) = self.get_ledger(seq).await? else {
             return Ok(None);
@@ -609,10 +609,21 @@ impl LakehouseReader {
             .unwrap_or(false);
         let expand = req.get("expand").and_then(|v| v.as_bool()).unwrap_or(false);
         let binary = req.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
-        Ok(Some(format_ledger_rpc_response(&bl, include_txs, expand, binary)?))
+        let api_version = req
+            .get("api_version")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(1);
+        Ok(Some(format_ledger_rpc_response(
+            &bl,
+            include_txs,
+            expand,
+            binary,
+            api_version,
+        )?))
     }
 
-    /// Serves a historical XRPL `tx` RPC request from R2 `tx_idx_v3/` + `ledgers_v3/`.
+    /// Serves a historical XRPL `tx` RPC request from R2 `tx_idx_v3/` + `ledgers_v3/` (API v1 and v2).
     pub async fn handle_tx_rpc(
         &self,
         tx_hash_hex: &str,
@@ -620,9 +631,10 @@ impl LakehouseReader {
         max_ledger: Option<u32>,
         tip_seq: u32,
         binary: bool,
+        api_version: u32,
     ) -> Result<Option<Value>, String> {
         self.stats.tx_lookups.fetch_add(1, Ordering::Relaxed);
-        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary);
+        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
             return Ok(Some(hit));
         }
@@ -671,7 +683,9 @@ impl LakehouseReader {
             for seqs in results.into_iter().flatten() {
                 for seq in seqs {
                     if let Ok(Some(bl)) = self.get_ledger(seq).await {
-                        if let Some(res) = extract_tx_from_ledger(&bl, &hash_bytes, binary)? {
+                        if let Some(res) =
+                            extract_tx_from_ledger(&bl, &hash_bytes, binary, api_version)?
+                        {
                             self.tx_cache.write().await.insert(cache_key, res.clone());
                             return Ok(Some(res));
                         }
@@ -757,8 +771,9 @@ impl LakehouseReader {
     async fn lookup_tx_global(
         &self,
         hash_bytes: &[u8],
-        cache_key: &(String, bool),
+        cache_key: &(String, bool, u32),
         binary: bool,
+        api_version: u32,
     ) -> Option<Value> {
         if hash_bytes.len() != 32 {
             return None;
@@ -803,7 +818,9 @@ impl LakehouseReader {
         }
         for seq in seqs {
             if let Ok(Some(bl)) = self.get_ledger(seq).await {
-                if let Ok(Some(res)) = extract_tx_from_ledger(&bl, hash_bytes, binary) {
+                if let Ok(Some(res)) =
+                    extract_tx_from_ledger(&bl, hash_bytes, binary, api_version)
+                {
                     self.tx_cache.write().await.insert(cache_key.clone(), res.clone());
                     return Some(res);
                 }
@@ -816,8 +833,13 @@ impl LakehouseReader {
     /// races our 100% sovereign 1-hop `tx_global/` index + recent 8-shard `tx_idx_v3` scan
     /// first, and only falls back to external hint RPC if `tx_global/` doesn't have the shard yet.
     /// Fast RAM-only check for an already-cached historical transaction result (0 ms, no I/O).
-    pub async fn get_cached_tx(&self, tx_hash_hex: &str, binary: bool) -> Option<Value> {
-        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary);
+    pub async fn get_cached_tx(
+        &self,
+        tx_hash_hex: &str,
+        binary: bool,
+        api_version: u32,
+    ) -> Option<Value> {
+        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         self.tx_cache.write().await.get(&cache_key)
     }
 
@@ -851,27 +873,38 @@ impl LakehouseReader {
         max_ledger: Option<u32>,
         tip_seq: u32,
         binary: bool,
+        api_version: u32,
     ) -> Option<Value> {
-        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary);
+        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
             return Some(hit);
         }
         if min_ledger.is_some() || max_ledger.is_some() {
             return self
-                .handle_tx_rpc(tx_hash_hex, min_ledger, max_ledger, tip_seq, binary)
+                .handle_tx_rpc(
+                    tx_hash_hex,
+                    min_ledger,
+                    max_ledger,
+                    tip_seq,
+                    binary,
+                    api_version,
+                )
                 .await
                 .ok()
                 .flatten();
         }
         if let Ok(hash_bytes) = hex::decode(&cache_key.0) {
             if hash_bytes.len() == 32 {
-                let global_fut = self.lookup_tx_global(&hash_bytes, &cache_key, binary);
-                let recent_fut = self.handle_tx_rpc(tx_hash_hex, None, None, tip_seq, binary);
+                let global_fut =
+                    self.lookup_tx_global(&hash_bytes, &cache_key, binary, api_version);
+                let recent_fut =
+                    self.handle_tx_rpc(tx_hash_hex, None, None, tip_seq, binary, api_version);
                 let hint_fut = async {
                     // Give local/R2 index a 35ms head start; if it hasn't hit, race the hint
                     // upstream in parallel instead of waiting 300ms+ for 8 shard misses.
                     tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-                    self.resolve_historical_tx_via_hint(tx_hash_hex, binary).await
+                    self.resolve_historical_tx_via_hint(tx_hash_hex, binary, api_version)
+                        .await
                 };
                 tokio::pin!(global_fut);
                 tokio::pin!(recent_fut);
@@ -904,7 +937,8 @@ impl LakehouseReader {
                 return None;
             }
         }
-        self.resolve_historical_tx_via_hint(tx_hash_hex, binary).await
+        self.resolve_historical_tx_via_hint(tx_hash_hex, binary, api_version)
+            .await
     }
 
     /// Resolves an unhinted historical `tx` (2013–present) by querying a full-history XRPL
@@ -914,8 +948,9 @@ impl LakehouseReader {
         &self,
         tx_hash_hex: &str,
         binary: bool,
+        api_version: u32,
     ) -> Option<Value> {
-        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary);
+        let cache_key = (tx_hash_hex.trim().to_ascii_uppercase(), binary, api_version);
         if let Some(hit) = self.tx_cache.write().await.get(&cache_key) {
             return Some(hit);
         }
@@ -925,7 +960,7 @@ impl LakehouseReader {
         }
         let body = json!({
             "method": "tx",
-            "params": [{ "transaction": &cache_key.0, "binary": binary }]
+            "params": [{ "transaction": &cache_key.0, "binary": binary, "api_version": api_version }]
         });
         for upstream in ["https://xrplcluster.com", "https://s2.ripple.com:51234"] {
             let Ok(resp) = self
@@ -952,7 +987,9 @@ impl LakehouseReader {
             }
             if let Some(seq) = result.get("ledger_index").and_then(|n| n.as_u64()).map(|n| n as u32) {
                 if let Ok(Some(bl)) = self.get_ledger(seq).await {
-                    if let Ok(Some(res)) = extract_tx_from_ledger(&bl, &hash_bytes, binary) {
+                    if let Ok(Some(res)) =
+                        extract_tx_from_ledger(&bl, &hash_bytes, binary, api_version)
+                    {
                         self.tx_cache.write().await.insert(cache_key, res.clone());
                         return Some(res);
                     }
@@ -3128,14 +3165,58 @@ fn parse_header_fields(header: &[u8]) -> Result<Value, String> {
     }))
 }
 
+fn lh_ripple_epoch_to_iso(ripple_secs: u32) -> String {
+    let unix_secs = 946_684_800i64 + i64::from(ripple_secs);
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn lh_format_ctid(ledger_seq: u32, tx_index: u32) -> Option<String> {
+    if ledger_seq > 0x0FFF_FFFF || tx_index > 0xFFFF {
+        return None;
+    }
+    let val: u64 = 0xC000_0000_0000_0000 | (u64::from(ledger_seq) << 32) | (u64::from(tx_index) << 16);
+    Some(format!("{val:016X}"))
+}
+
+fn lh_apply_v2_deliver_max(tx_j: &mut Value) {
+    if let Some(m) = tx_j.as_object_mut() {
+        if m.get("TransactionType").and_then(Value::as_str) == Some("Payment") {
+            if let Some(amt) = m.remove("Amount") {
+                m.insert("DeliverMax".to_owned(), amt);
+            }
+        }
+    }
+}
+
 fn format_ledger_rpc_response(
     bl: &BinaryLedger,
     include_txs: bool,
     expand: bool,
     binary: bool,
+    api_version: u32,
 ) -> Result<Value, String> {
     let mut ledger_obj = parse_header_fields(&bl.header)?;
     let ledger_hash = ledger_obj["ledger_hash"].as_str().unwrap_or("").to_owned();
+    let close_time = ledger_obj["close_time"].as_u64().unwrap_or(0) as u32;
+    ledger_obj["close_time_iso"] = Value::String(lh_ripple_epoch_to_iso(close_time));
+    if api_version >= 2 {
+        ledger_obj["ledger_index"] = json!(bl.seq);
+    }
 
     if binary {
         ledger_obj["ledger_data"] = Value::String(hex::encode_upper(&bl.header));
@@ -3148,23 +3229,50 @@ fn format_ledger_rpc_response(
             if !expand {
                 txs_arr.push(Value::String(txh));
             } else if binary {
-                txs_arr.push(json!({
-                    "tx_blob": hex::encode_upper(tx_b),
-                    "meta": hex::encode_upper(meta_b),
-                    "hash": txh,
-                }));
+                if api_version >= 2 {
+                    txs_arr.push(json!({
+                        "tx_blob": hex::encode_upper(tx_b),
+                        "meta_blob": hex::encode_upper(meta_b),
+                        "hash": txh,
+                    }));
+                } else {
+                    txs_arr.push(json!({
+                        "tx_blob": hex::encode_upper(tx_b),
+                        "meta": hex::encode_upper(meta_b),
+                        "hash": txh,
+                    }));
+                }
             } else {
                 let mut tx_j = decode_stobject(tx_b)
                     .and_then(|o| stobject_to_json(&o))
                     .unwrap_or_else(|_| json!({}));
-                let meta_j = decode_stobject(meta_b)
-                    .and_then(|o| stobject_to_json(&o))
-                    .unwrap_or_else(|_| json!({}));
-                if let Some(m) = tx_j.as_object_mut() {
-                    m.insert("hash".to_owned(), Value::String(txh));
-                    m.insert("metaData".to_owned(), meta_j);
+                let meta_obj = decode_stobject(meta_b).ok();
+                let ctid = meta_obj
+                    .as_ref()
+                    .and_then(|o| o.get_u32(&xrpl_codec::sf::TRANSACTION_INDEX))
+                    .and_then(|idx| lh_format_ctid(bl.seq, idx));
+                let meta_j = meta_obj
+                    .as_ref()
+                    .and_then(|o| stobject_to_json(o).ok())
+                    .unwrap_or_else(|| json!({}));
+                if api_version >= 2 {
+                    lh_apply_v2_deliver_max(&mut tx_j);
+                    let mut entry = json!({
+                        "hash": txh,
+                        "tx_json": tx_j,
+                        "meta": meta_j,
+                    });
+                    if let Some(c) = ctid {
+                        entry["ctid"] = Value::String(c);
+                    }
+                    txs_arr.push(entry);
+                } else {
+                    if let Some(m) = tx_j.as_object_mut() {
+                        m.insert("hash".to_owned(), Value::String(txh));
+                        m.insert("metaData".to_owned(), meta_j);
+                    }
+                    txs_arr.push(tx_j);
                 }
-                txs_arr.push(tx_j);
             }
         }
         ledger_obj["transactions"] = Value::Array(txs_arr);
@@ -3184,17 +3292,46 @@ fn extract_tx_from_ledger(
     bl: &BinaryLedger,
     target_hash: &[u8],
     binary: bool,
+    api_version: u32,
 ) -> Result<Option<Value>, String> {
     let close_time = if bl.header.len() == 118 {
         u32::from_be_bytes(bl.header[112..116].try_into().unwrap())
     } else {
         0
     };
+    let ledger_hash_hex = if bl.header.len() == 118 {
+        hex::encode_upper(sha512_half_prefixed(b"LWR\0", &bl.header))
+    } else {
+        String::new()
+    };
+    let close_iso = lh_ripple_epoch_to_iso(close_time);
     for (tx_b, meta_b) in &bl.txs {
         let txh = sha512_half_prefixed(b"TXN\0", tx_b);
         if txh.as_slice() == target_hash {
             let txh_hex = hex::encode_upper(txh);
+            let meta_obj_opt = decode_stobject(meta_b).ok();
+            let ctid = meta_obj_opt
+                .as_ref()
+                .and_then(|o| o.get_u32(&xrpl_codec::sf::TRANSACTION_INDEX))
+                .and_then(|idx| lh_format_ctid(bl.seq, idx));
             if binary {
+                if api_version >= 2 {
+                    let mut out = json!({
+                        "status": "success",
+                        "hash": txh_hex,
+                        "ledger_index": bl.seq,
+                        "ledger_hash": ledger_hash_hex,
+                        "close_time_iso": close_iso,
+                        "tx_blob": hex::encode_upper(tx_b),
+                        "meta_blob": hex::encode_upper(meta_b),
+                        "validated": true,
+                        "lakehouse": true,
+                    });
+                    if let Some(c) = ctid {
+                        out["ctid"] = Value::String(c);
+                    }
+                    return Ok(Some(out));
+                }
                 return Ok(Some(json!({
                     "status": "success",
                     "hash": txh_hex,
@@ -3209,9 +3346,34 @@ fn extract_tx_from_ledger(
             let mut tx_j = decode_stobject(tx_b)
                 .and_then(|o| stobject_to_json(&o))
                 .map_err(|e| e.to_string())?;
-            let meta_j = decode_stobject(meta_b)
-                .and_then(|o| stobject_to_json(&o))
-                .map_err(|e| e.to_string())?;
+            let meta_j = match meta_obj_opt {
+                Some(ref o) => stobject_to_json(o).map_err(|e| e.to_string())?,
+                None => decode_stobject(meta_b)
+                    .and_then(|o| stobject_to_json(&o))
+                    .map_err(|e| e.to_string())?,
+            };
+            if api_version >= 2 {
+                lh_apply_v2_deliver_max(&mut tx_j);
+                if let Some(m) = tx_j.as_object_mut() {
+                    m.insert("date".to_owned(), json!(close_time));
+                    m.insert("ledger_index".to_owned(), json!(bl.seq));
+                }
+                let mut out = json!({
+                    "status": "success",
+                    "hash": txh_hex,
+                    "ledger_index": bl.seq,
+                    "ledger_hash": ledger_hash_hex,
+                    "close_time_iso": close_iso,
+                    "tx_json": tx_j,
+                    "meta": meta_j,
+                    "validated": true,
+                    "lakehouse": true,
+                });
+                if let Some(c) = ctid {
+                    out["ctid"] = Value::String(c);
+                }
+                return Ok(Some(out));
+            }
             if let Some(m) = tx_j.as_object_mut() {
                 m.insert("status".to_owned(), Value::String("success".to_owned()));
                 m.insert("hash".to_owned(), Value::String(txh_hex));

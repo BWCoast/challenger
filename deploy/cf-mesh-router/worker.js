@@ -739,6 +739,7 @@ export default {
             if (isImmutableRpc) {
               const canonical = JSON.stringify({
                 m: method,
+                v: Number(p?.api_version) || 1,
                 p: Object.keys(p || {})
                   .sort()
                   .reduce((acc, k) => {
