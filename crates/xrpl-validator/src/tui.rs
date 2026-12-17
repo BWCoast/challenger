@@ -326,6 +326,8 @@ pub struct TuiArgs {
     pub interval_ms: u64,
     /// Challenger Mesh `/network.json` manifest URL for live relay fleet telemetry.
     pub mesh_manifest: String,
+    /// Optional shell command to execute when confirming `Shift+U` upgrade (default: `git pull --ff-only && cargo build --release -p xrpl-validator`).
+    pub upgrade_cmd: Option<String>,
     /// Render a single frame to stdout without alternate screen or raw mode, then exit.
     pub once: bool,
     /// Print `tui` help.
@@ -339,6 +341,7 @@ impl Default for TuiArgs {
             logs: Vec::new(),
             interval_ms: 500,
             mesh_manifest: DEFAULT_MESH_MANIFEST_URL.to_owned(),
+            upgrade_cmd: None,
             once: false,
             help: false,
         }
@@ -408,6 +411,26 @@ impl TuiArgs {
                     let val = &s["--mesh-manifest=".len()..];
                     parsed.mesh_manifest = normalize_mesh_manifest_url(val)?;
                 }
+                "--upgrade-cmd" => {
+                    let val = iter.next().ok_or_else(|| {
+                        ValidatorError::Config("missing command after --upgrade-cmd".to_owned())
+                    })?;
+                    if val.trim().is_empty() {
+                        return Err(ValidatorError::Config(
+                            "empty command provided for --upgrade-cmd".to_owned(),
+                        ));
+                    }
+                    parsed.upgrade_cmd = Some(val);
+                }
+                s if s.starts_with("--upgrade-cmd=") => {
+                    let val = &s["--upgrade-cmd=".len()..];
+                    if val.trim().is_empty() {
+                        return Err(ValidatorError::Config(
+                            "empty command provided for --upgrade-cmd".to_owned(),
+                        ));
+                    }
+                    parsed.upgrade_cmd = Some(val.to_owned());
+                }
                 "--once" => parsed.once = true,
                 "--help" | "-h" => parsed.help = true,
                 other => {
@@ -435,10 +458,12 @@ impl TuiArgs {
          \x20 --log <PATH>          Optional validator log file for recent tail (repeatable)\n\
          \x20 --interval-ms <MS>    Telemetry refresh interval in ms (default: 500, min: 50)\n\
          \x20 --mesh-manifest <URL> Mesh relay manifest URL (default: https://challenger.lukejudges.com/network.json)\n\
+         \x20 --upgrade-cmd <CMD>   Shell command to run on confirmed Shift+U upgrade\n\
          \x20 --once                Render a single frame to stdout without raw mode / alt screen\n\
          \x20 -h, --help            Show tui help\n\n\
          Controls:\n\
          \x20 u                     Toggle 35-validator UNL quorum grid\n\
+         \x20 U (Shift+U)           Check for updates / upgrade Challenger to latest main\n\
          \x20 s                     Toggle Braille telemetry oscilloscope (Scope)\n\
          \x20 m                     Toggle Mesh Relay Fleet performance table\n\
          \x20 g                     Toggle Node Arcade (Snake / Tetris / Breakout / Invaders)\n\
@@ -854,6 +879,119 @@ async fn fetch_mesh_manifest(url: &str) -> Result<Vec<RelayNodeTelemetry>, Strin
     parse_mesh_manifest(&body)
 }
 
+const LOCAL_GIT_SHA: &str = env!("CHALLENGER_GIT_SHA");
+const DEFAULT_UPDATE_REPO: &str = "LJ-XRPL/challenger";
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const UPDATE_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_UPGRADE_CMD: &str = "git pull --ff-only && cargo build --release -p xrpl-validator";
+
+/// Background GitHub `main` update check status for the Pitwall TUI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateStatus {
+    /// No check completed yet.
+    #[default]
+    Unknown,
+    /// Manual check currently in flight.
+    Checking,
+    /// Running binary matches latest `main`.
+    UpToDate {
+        /// 7-char commit SHA on `main`.
+        sha: String,
+    },
+    /// Newer commit is available on `main`.
+    Available {
+        /// 7-char baked-in SHA of the running binary.
+        local_sha: String,
+        /// 7-char latest SHA on GitHub `main`.
+        remote_sha: String,
+    },
+}
+
+/// Parses a plain-text GitHub commit SHA response (`Accept: application/vnd.github.sha`)
+/// into a normalized 7-character lowercase short SHA.
+#[must_use]
+pub fn parse_github_sha_response(body: &str) -> Option<String> {
+    let trimmed = body.trim().trim_matches('"');
+    if trimmed.len() < 7 || trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed[..7].to_ascii_lowercase())
+}
+
+/// Compares the running binary's baked-in git SHA against the latest remote SHA on `main`.
+#[must_use]
+pub fn evaluate_update_status(local_sha: &str, remote_sha: &str) -> UpdateStatus {
+    let local = local_sha.trim();
+    let remote = remote_sha.trim();
+    if !local.is_empty()
+        && !local.eq_ignore_ascii_case("unknown")
+        && !remote.eq_ignore_ascii_case(local)
+    {
+        UpdateStatus::Available {
+            local_sha: local.to_ascii_lowercase(),
+            remote_sha: remote.to_ascii_lowercase(),
+        }
+    } else {
+        UpdateStatus::UpToDate {
+            sha: remote.to_ascii_lowercase(),
+        }
+    }
+}
+
+async fn fetch_latest_main_sha(repo: &str) -> Result<String, String> {
+    let url = format!("https://api.github.com/repos/{repo}/commits/main");
+    let (status, body) = xrpl_overlay::http::http_request(
+        "GET",
+        &url,
+        None,
+        &[
+            ("Accept", "application/vnd.github.sha"),
+            ("User-Agent", "challenger-tui"),
+        ],
+        UPDATE_POLL_TIMEOUT,
+        4096,
+    )
+    .await?;
+    if status != 200 {
+        return Err(format!("GitHub API HTTP {status}"));
+    }
+    parse_github_sha_response(&body).ok_or_else(|| "invalid SHA from GitHub API".to_owned())
+}
+
+async fn execute_boundary_upgrade(rpc_url: &str, upgrade_cmd: Option<&str>) -> Result<(), ValidatorError> {
+    println!("Challenger TUI upgrade triggered (local={LOCAL_GIT_SHA}).");
+    if let Ok(res) = crate::ops::json_rpc_call(rpc_url, "ledger_closed", serde_json::json!({})).await {
+        let start_seq = res["ledger_index"].as_u64().unwrap_or(0);
+        if start_seq > 0 {
+            println!("Waiting for clean ledger close boundary after #{start_seq}...");
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if let Ok(next) = crate::ops::json_rpc_call(rpc_url, "ledger_closed", serde_json::json!({})).await {
+                    let seq = next["ledger_index"].as_u64().unwrap_or(0);
+                    if seq > start_seq {
+                        println!("Clean ledger close boundary reached at #{seq}.");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let cmd = upgrade_cmd.unwrap_or(DEFAULT_UPGRADE_CMD);
+    println!("Running: {cmd}");
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .status()
+        .map_err(|e| ValidatorError::Startup(format!("failed to launch upgrade command: {e}")))?;
+    if !status.success() {
+        return Err(ValidatorError::Startup(format!(
+            "upgrade command exited with {status}"
+        )));
+    }
+    println!("Upgrade complete. Restart your Challenger node process to run the new binary.");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Node State & Rate / Sparkline Tracking
 // ---------------------------------------------------------------------------
@@ -1239,6 +1377,10 @@ pub struct TuiViewState {
     pub toast: Option<String>,
     /// Latest Challenger Mesh relay fleet telemetry polled from `/network.json`.
     pub mesh_relays: Vec<RelayNodeTelemetry>,
+    /// Background GitHub `main` update status (`Shift+U` to check or upgrade).
+    pub update_status: UpdateStatus,
+    /// True while waiting for `y` confirmation to run an upgrade after pressing `Shift+U`.
+    pub confirm_upgrade: bool,
 }
 
 impl TuiViewState {
@@ -1454,6 +1596,29 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
         }
     });
 
+    // Non-blocking background update checker polling GitHub `main` every 15 min
+    // (plus immediately on startup and whenever the user presses `Shift+U`).
+    let (update_tx, mut update_rx) =
+        tokio::sync::watch::channel::<UpdateStatus>(UpdateStatus::Unknown);
+    let update_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let update_notify_bg = std::sync::Arc::clone(&update_notify);
+    let update_task = tokio::spawn(async move {
+        loop {
+            if let Ok(remote_sha) = fetch_latest_main_sha(DEFAULT_UPDATE_REPO).await {
+                let status = evaluate_update_status(LOCAL_GIT_SHA, &remote_sha);
+                if update_tx.send(status).is_err() {
+                    break;
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(UPDATE_POLL_INTERVAL) => {}
+                _ = update_notify_bg.notified() => {}
+            }
+        }
+    });
+    let mut last_pinged_sha: Option<String> = None;
+    let mut run_upgrade = false;
+
     #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -1518,6 +1683,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
         }
         if abort_from_splash {
             mesh_task.abort();
+            update_task.abort();
             return Ok(());
         }
     }
@@ -1525,6 +1691,33 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
     loop {
         if mesh_rx.has_changed().unwrap_or(false) {
             view.mesh_relays = mesh_rx.borrow_and_update().clone();
+            need_redraw = true;
+        }
+        if update_rx.has_changed().unwrap_or(false) {
+            let status = update_rx.borrow_and_update().clone();
+            let was_manual_check = matches!(view.update_status, UpdateStatus::Checking);
+            match &status {
+                UpdateStatus::Available {
+                    local_sha,
+                    remote_sha,
+                } => {
+                    if last_pinged_sha.as_deref() != Some(remote_sha.as_str()) {
+                        last_pinged_sha = Some(remote_sha.clone());
+                        // Ring terminal bell once per new commit (triggers macOS Terminal/iTerm2 notification).
+                        let mut stdout = io::stdout().lock();
+                        let _ = stdout.write_all(b"\x07");
+                        let _ = stdout.flush();
+                    }
+                    view.toast = Some(format!(
+                        "Update available: {local_sha} -> {remote_sha} (press Shift+U to upgrade)"
+                    ));
+                }
+                UpdateStatus::UpToDate { sha } if was_manual_check => {
+                    view.toast = Some(format!("Up to date ({sha})"));
+                }
+                _ => {}
+            }
+            view.update_status = status;
             need_redraw = true;
         }
         let now = Instant::now();
@@ -1667,6 +1860,17 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                 }
             } else {
                 for &b in slice {
+                    if view.confirm_upgrade {
+                        view.confirm_upgrade = false;
+                        if matches!(b, b'y' | b'Y') {
+                            run_upgrade = true;
+                            quit = true;
+                            break;
+                        }
+                        view.toast = Some("Upgrade cancelled".to_owned());
+                        need_redraw = true;
+                        continue;
+                    }
                     match b {
                         b'q' | b'Q' | 0x03 => {
                             quit = true;
@@ -1693,7 +1897,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                             view.toast = Some(format!("Theme: {}", view.theme.name()));
                             need_redraw = true;
                         }
-                        b'u' | b'U' => {
+                        b'u' => {
                             view.show_unl = !view.show_unl;
                             view.show_scope = false;
                             view.show_mesh = false;
@@ -1701,6 +1905,24 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                             view.full_logs = false;
                             view.show_help = false;
                             view.toast = None;
+                            need_redraw = true;
+                        }
+                        b'U' => {
+                            if let UpdateStatus::Available {
+                                local_sha,
+                                remote_sha,
+                            } = &view.update_status
+                            {
+                                view.confirm_upgrade = true;
+                                view.toast = Some(format!(
+                                    "Upgrade {local_sha} -> {remote_sha}? Press y to run, any key to cancel"
+                                ));
+                            } else {
+                                view.update_status = UpdateStatus::Checking;
+                                view.toast =
+                                    Some("Checking GitHub main for updates...".to_owned());
+                                update_notify.notify_one();
+                            }
                             need_redraw = true;
                         }
                         b's' | b'S' => {
@@ -1838,6 +2060,17 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
     }
 
     mesh_task.abort();
+    update_task.abort();
+    drop(_guard);
+
+    if run_upgrade {
+        let rpc_url = nodes
+            .get(active_idx)
+            .or_else(|| nodes.first())
+            .map(|n| n.rpc_url.as_str())
+            .unwrap_or(DEFAULT_RPC_URL);
+        execute_boundary_upgrade(rpc_url, args.upgrade_cmd.as_deref()).await?;
+    }
     Ok(())
 }
 
@@ -1898,7 +2131,7 @@ pub fn render_frame_with_state(
     };
 
     // 1. Top Banner
-    out_lines.extend(render_banner(nodes, active_idx, width, palette));
+    out_lines.extend(render_banner(nodes, active_idx, view, width, palette));
 
     if view.show_help {
         out_lines.extend(render_help_card(nodes.len() > 1, width, palette));
@@ -2054,6 +2287,7 @@ pub fn render_boot_splash_frame(
 fn render_banner(
     nodes: &[NodeState],
     active_idx: usize,
+    view: &TuiViewState,
     width: usize,
     palette: ThemePalette,
 ) -> Vec<String> {
@@ -2088,11 +2322,17 @@ fn render_banner(
     } else {
         title_core
     };
+    let update_badge = match &view.update_status {
+        UpdateStatus::Available { remote_sha, .. } => {
+            format!("{BOLD}{}⬆ {remote_sha} [U]{RESET}  ", palette.warn)
+        }
+        _ => String::new(),
+    };
     let title_right = if let Some(snap) = &node.snapshot {
         let (net_color, net_label) = network_badge(snap, palette);
-        format!("{BOLD}{net_color}[{net_label}]{RESET}  {BOLD}{badge_color}{badge_text}{RESET}")
+        format!("{update_badge}{BOLD}{net_color}[{net_label}]{RESET}  {BOLD}{badge_color}{badge_text}{RESET}")
     } else {
-        format!("{BOLD}{badge_color}{badge_text}{RESET}")
+        format!("{update_badge}{BOLD}{badge_color}{badge_text}{RESET}")
     };
     let line1 = split_left_right(&title_left, &title_right, inner);
 
@@ -3403,6 +3643,10 @@ fn render_help_card(multi_node: bool, width: usize, palette: ThemePalette) -> Ve
             palette.bright, palette.soft
         ),
         format!(
+            "{BOLD}{}U (Shift+U){RESET}        {}Check for updates / upgrade Challenger to latest main{RESET}",
+            palette.bright, palette.soft
+        ),
+        format!(
             "{BOLD}{}s{RESET}                  {}Toggle Braille sub-pixel telemetry oscilloscope (Scope){RESET}",
             palette.bright, palette.soft
         ),
@@ -3486,13 +3730,25 @@ fn render_bottom_bar(
     } else {
         String::new()
     };
+    let upgrade_hint_compact = match &view.update_status {
+        UpdateStatus::Available { remote_sha, .. } => {
+            format!("{BOLD}{}U{RESET}{} update {remote_sha} · {RESET}", palette.warn, palette.warn)
+        }
+        _ => String::new(),
+    };
+    let upgrade_hint_wide = match &view.update_status {
+        UpdateStatus::Available { remote_sha, .. } => {
+            format!("{BOLD}{}U{RESET}{} update {remote_sha} · {RESET}", palette.warn, palette.warn)
+        }
+        _ => format!("{BOLD}{b}U{RESET}{m} upgrade · {RESET}"),
+    };
     if compact {
         nav.push_str(&format!(
-            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}m{RESET}{m} {mesh_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
+            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{upgrade_hint_compact}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}m{RESET}{m} {mesh_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
         ));
     } else {
         nav.push_str(&format!(
-            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}m{RESET}{m} {mesh_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}o{RESET}{m} web · {RESET}{BOLD}{b}p{RESET}{m} {pause_label} · {RESET}{BOLD}{b}r{RESET}{m} refresh · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
+            "{BOLD}{b}u{RESET}{m} {unl_label} · {RESET}{upgrade_hint_wide}{BOLD}{b}s{RESET}{m} {scope_label} · {RESET}{BOLD}{b}m{RESET}{m} {mesh_label} · {RESET}{BOLD}{b}g{RESET}{m} arcade · {RESET}{BOLD}{b}n{RESET}{m} {peers_label} · {RESET}{BOLD}{b}l{RESET}{m} {log_label} · {RESET}{BOLD}{b}t{RESET}{m} theme · {RESET}{BOLD}{b}o{RESET}{m} web · {RESET}{BOLD}{b}p{RESET}{m} {pause_label} · {RESET}{BOLD}{b}r{RESET}{m} refresh · {RESET}{BOLD}{b}?{RESET}{m} help · {RESET}{BOLD}{b}q{RESET}{m} quit{RESET}"
         ));
     }
     if multi_node && !compact {
@@ -5448,7 +5704,55 @@ mod tests {
             show_help: true,
             ..TuiViewState::default()
         };
-        let help_frame = render_frame_with_state(&[node], 0, 120, 32, &help_view);
+        let help_frame = render_frame_with_state(&[node.clone()], 0, 120, 32, &help_view);
         assert!(help_frame.contains("Toggle Mesh Relay Fleet performance table"));
+        assert!(help_frame.contains("Check for updates / upgrade Challenger to latest main"));
+    }
+
+    #[test]
+    fn tui_update_checker_parses_sha_and_renders_banner_badge() {
+        assert_eq!(
+            parse_github_sha_response("f4569ba1234567890abcdef1234567890abcdef1\n"),
+            Some("f4569ba".to_owned())
+        );
+        assert_eq!(parse_github_sha_response("not-a-sha"), None);
+        assert_eq!(parse_github_sha_response("12345"), None);
+
+        assert_eq!(
+            evaluate_update_status("abc1234", "f4569ba"),
+            UpdateStatus::Available {
+                local_sha: "abc1234".to_owned(),
+                remote_sha: "f4569ba".to_owned(),
+            }
+        );
+        assert_eq!(
+            evaluate_update_status("f4569ba", "F4569BA"),
+            UpdateStatus::UpToDate {
+                sha: "f4569ba".to_owned(),
+            }
+        );
+        assert_eq!(
+            evaluate_update_status("unknown", "f4569ba"),
+            UpdateStatus::UpToDate {
+                sha: "f4569ba".to_owned(),
+            }
+        );
+
+        let args = TuiArgs::parse_from(["--upgrade-cmd", "git pull && cargo build"]).unwrap();
+        assert_eq!(args.upgrade_cmd.as_deref(), Some("git pull && cargo build"));
+        assert!(TuiArgs::parse_from(["--upgrade-cmd="]).is_err());
+
+        let mut node = NodeState::new(0, "http://127.0.0.1:5005".to_owned(), None);
+        node.apply_snapshot(mock_telemetry(), Instant::now());
+        let view = TuiViewState {
+            update_status: UpdateStatus::Available {
+                local_sha: "abc1234".to_owned(),
+                remote_sha: "f4569ba".to_owned(),
+            },
+            ..TuiViewState::default()
+        };
+        let frame = render_frame_with_state(&[node], 0, 140, 32, &view);
+        assert!(frame.contains("⬆ f4569ba [U]"));
+        assert!(frame.contains("update f4569ba"));
     }
 }
