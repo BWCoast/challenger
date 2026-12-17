@@ -905,6 +905,8 @@ pub enum UpdateStatus {
         /// 7-char latest SHA on GitHub `main`.
         remote_sha: String,
     },
+    /// Last check failed (offline, rate limit, HTTP error).
+    Error(String),
 }
 
 /// Parses a plain-text GitHub commit SHA response (`Accept: application/vnd.github.sha`)
@@ -944,12 +946,9 @@ async fn fetch_latest_main_sha(repo: &str) -> Result<String, String> {
         "GET",
         &url,
         None,
-        &[
-            ("Accept", "application/vnd.github.sha"),
-            ("User-Agent", "challenger-tui"),
-        ],
+        &[("Accept", "application/vnd.github.sha")],
         UPDATE_POLL_TIMEOUT,
-        4096,
+        64 * 1024,
     )
     .await?;
     if status != 200 {
@@ -1604,11 +1603,12 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
     let update_notify_bg = std::sync::Arc::clone(&update_notify);
     let update_task = tokio::spawn(async move {
         loop {
-            if let Ok(remote_sha) = fetch_latest_main_sha(DEFAULT_UPDATE_REPO).await {
-                let status = evaluate_update_status(LOCAL_GIT_SHA, &remote_sha);
-                if update_tx.send(status).is_err() {
-                    break;
-                }
+            let status = match fetch_latest_main_sha(DEFAULT_UPDATE_REPO).await {
+                Ok(remote_sha) => evaluate_update_status(LOCAL_GIT_SHA, &remote_sha),
+                Err(err) => UpdateStatus::Error(err),
+            };
+            if update_tx.send(status).is_err() {
+                break;
             }
             tokio::select! {
                 _ = tokio::time::sleep(UPDATE_POLL_INTERVAL) => {}
@@ -1714,6 +1714,9 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
                 }
                 UpdateStatus::UpToDate { sha } if was_manual_check => {
                     view.toast = Some(format!("Up to date ({sha})"));
+                }
+                UpdateStatus::Error(err) if was_manual_check => {
+                    view.toast = Some(format!("Update check failed: {err}"));
                 }
                 _ => {}
             }
