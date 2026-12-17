@@ -605,6 +605,28 @@ impl ValidatorHandle {
             }
         }
 
+        // Off-loop `nft_history` directly against `TxLedgerStore` and `RecentTxCache`.
+        if method == "nft_history" {
+            if self.cmd_tx.is_closed() {
+                return Err(RpcError::bad_syntax("validator node has shut down"));
+            }
+            let tip = self.validated_tip_rx.borrow().clone();
+            let store = Arc::clone(&tip.tx_store);
+            let recent = Arc::clone(&tip.recent_validated);
+            let tx_cache = Arc::clone(&self.recent_tx_cache);
+            let params_owned = params;
+            return tokio::task::spawn_blocking(move || {
+                history_rpc::nft_history_from_store(
+                    store.as_ref(),
+                    tx_cache.as_ref(),
+                    &recent,
+                    &params_owned,
+                )
+            })
+            .await
+            .map_err(|_| RpcError::bad_syntax("RPC read worker panicked"))?;
+        }
+
         // Lock-free `ledger` fast path (header-only inline, or `transactions: true` via
         // `RecentTxCache` inline hit / `TxLedgerStore` off-loop without ever hydrating the
         // 20M-object state SHAMap).

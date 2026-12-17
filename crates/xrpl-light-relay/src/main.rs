@@ -4272,6 +4272,7 @@ fn is_allowed_public_rpc_method(cmd: &str) -> bool {
             | "feature"
             | "fee"
             | "gateway_balances"
+            | "get_aggregate_price"
             | "ledger"
             | "ledger_closed"
             | "ledger_current"

@@ -1572,6 +1572,236 @@ pub(crate) fn account_tx_from_store(
     })
 }
 
+/// Clio-compatible `nft_history` — scans locally validated ledgers for transactions referencing
+/// `nft_id` (in transaction fields or metadata `AffectedNodes`), supporting `limit`, `forward`,
+/// `binary`, `ledger_index_min`, `ledger_index_max`, and `api_version` (1 or 2).
+pub(crate) fn nft_history_from_store(
+    store: &dyn NodeStore,
+    cache: &RecentTxCache,
+    recent_validated: &[(u32, Hash256)],
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let nft_hex = params
+        .get("nft_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("Missing field 'nft_id'."))?;
+    let nft_bytes = hex::decode(nft_hex)
+        .map_err(|_| RpcError::invalid_params("Invalid 'nft_id' (expected 64 hex chars)."))?;
+    let nft_id = Hash256::from_slice(&nft_bytes)
+        .map_err(|_| RpcError::invalid_params("Invalid 'nft_id' (expected 64 hex chars)."))?;
+    let api_version = parse_api_version(params)?;
+    let binary = params
+        .get("binary")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let forward = params
+        .get("forward")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(200)
+        .clamp(1, 400) as usize;
+
+    let seq_to_hash: HashMap<u32, Hash256> = recent_validated.iter().copied().collect();
+    let (oldest, latest) = recent_validated
+        .iter()
+        .fold((0u32, 0u32), |(min, max), &(seq, _)| {
+            if min == 0 {
+                (seq, seq)
+            } else {
+                (min.min(seq), max.max(seq))
+            }
+        });
+
+    if oldest == 0 || latest == 0 {
+        return Ok(json!({
+            "status": "success",
+            "nft_id": nft_id.to_string(),
+            "ledger_index_min": 0,
+            "ledger_index_max": 0,
+            "limit": limit,
+            "transactions": [],
+            "validated": true,
+        }));
+    }
+
+    let bound = |field: &str, default_val: u32| -> Result<u32, RpcError> {
+        match params.get(field) {
+            None | Some(Value::Null) => Ok(default_val),
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .ok_or_else(|| RpcError::invalid_params(format!("invalid `{field}`")))?;
+                if n < 0 {
+                    Ok(default_val)
+                } else {
+                    u32::try_from(n)
+                        .map_err(|_| RpcError::invalid_params(format!("invalid `{field}`")))
+                }
+            }
+        }
+    };
+    let end = bound("ledger_index_max", latest)?.min(latest);
+    let start = bound("ledger_index_min", oldest.max(end.saturating_sub(1023)))?.max(oldest);
+    if start > end {
+        return Ok(json!({
+            "status": "success",
+            "nft_id": nft_id.to_string(),
+            "ledger_index_min": start,
+            "ledger_index_max": end,
+            "limit": limit,
+            "transactions": [],
+            "validated": true,
+        }));
+    }
+
+    let needle = nft_id.as_bytes();
+    let seqs: Vec<u32> = if forward {
+        (start..=end).collect()
+    } else {
+        (start..=end).rev().collect()
+    };
+
+    let mut txs = Vec::new();
+    'outer: for seq in seqs {
+        let Some(&ledger_hash) = seq_to_hash.get(&seq) else {
+            continue;
+        };
+        let (header, tx_map) = if let Some(entry) = cache.get_ledger(&ledger_hash) {
+            (entry.header.clone(), entry.tx_map.clone())
+        } else {
+            let Some((h, m)) =
+                load_ledger_header_and_tx_map(store, &ledger_hash.0).map_err(syntax)?
+            else {
+                continue;
+            };
+            (h, m)
+        };
+
+        let mut matching: Vec<(u32, Hash256, Vec<u8>)> = Vec::new();
+        for (tx_key, payload) in tx_map.iter() {
+            if !payload.windows(32).any(|w| w == needle) {
+                continue;
+            }
+            let mut cursor = payload;
+            let Ok(_tx_bytes) = read_vl(&mut cursor) else {
+                continue;
+            };
+            let Ok(meta_bytes) = read_vl(&mut cursor) else {
+                continue;
+            };
+            let tx_idx = deserialize(meta_bytes)
+                .ok()
+                .and_then(|m| m.get_u32(&sf::TRANSACTION_INDEX))
+                .unwrap_or(0);
+            matching.push((tx_idx, Hash256(*tx_key), payload.to_vec()));
+        }
+        if forward {
+            matching.sort_by_key(|(idx, _, _)| *idx);
+        } else {
+            matching.sort_by_key(|(idx, _, _)| std::cmp::Reverse(*idx));
+        }
+
+        for (_idx, tx_hash, payload) in matching {
+            if txs.len() >= limit {
+                break 'outer;
+            }
+            let mut cursor = payload.as_slice();
+            let Ok(tx_bytes) = read_vl(&mut cursor) else {
+                continue;
+            };
+            let Ok(meta_bytes) = read_vl(&mut cursor) else {
+                continue;
+            };
+            let entry = if binary {
+                if api_version >= 2 {
+                    json!({
+                        "tx_blob": hex::encode_upper(tx_bytes),
+                        "meta_blob": hex::encode_upper(meta_bytes),
+                        "hash": tx_hash.to_string(),
+                        "ledger_index": seq,
+                        "ledger_hash": hex::encode_upper(header.hash),
+                        "close_time_iso": ripple_epoch_to_iso(header.close_time),
+                        "validated": true,
+                    })
+                } else {
+                    json!({
+                        "tx_blob": hex::encode_upper(tx_bytes),
+                        "meta": hex::encode_upper(meta_bytes),
+                        "validated": true,
+                    })
+                }
+            } else {
+                let Ok(tx_obj) = deserialize(tx_bytes) else {
+                    continue;
+                };
+                let Ok(meta_obj) = deserialize(meta_bytes) else {
+                    continue;
+                };
+                let Ok(mut tx_json) = stobject_to_json(&tx_obj) else {
+                    continue;
+                };
+                let Ok(mut meta_json) = stobject_to_json(&meta_obj) else {
+                    continue;
+                };
+                inject_delivered_amount(
+                    &tx_obj,
+                    &meta_obj,
+                    &mut tx_json,
+                    &mut meta_json,
+                    seq,
+                    header.close_time,
+                );
+                if api_version >= 2 {
+                    if let Some(m) = tx_json.as_object_mut() {
+                        if m.get("TransactionType").and_then(Value::as_str) == Some("Payment") {
+                            if let Some(amt) = m.remove("Amount") {
+                                m.insert("DeliverMax".to_owned(), amt);
+                            }
+                        }
+                        m.insert("date".to_owned(), json!(header.close_time));
+                        m.insert("ledger_index".to_owned(), json!(seq));
+                    }
+                    json!({
+                        "tx_json": tx_json,
+                        "meta": meta_json,
+                        "hash": tx_hash.to_string(),
+                        "ledger_index": seq,
+                        "ledger_hash": hex::encode_upper(header.hash),
+                        "close_time_iso": ripple_epoch_to_iso(header.close_time),
+                        "validated": true,
+                    })
+                } else {
+                    if let Some(m) = tx_json.as_object_mut() {
+                        m.insert("date".to_owned(), json!(header.close_time));
+                        m.insert("hash".to_owned(), Value::String(tx_hash.to_string()));
+                        m.insert("inLedger".to_owned(), json!(seq));
+                        m.insert("ledger_index".to_owned(), json!(seq));
+                    }
+                    json!({
+                        "tx": tx_json,
+                        "meta": meta_json,
+                        "validated": true,
+                    })
+                }
+            };
+            txs.push(entry);
+        }
+    }
+
+    Ok(json!({
+        "status": "success",
+        "nft_id": nft_id.to_string(),
+        "ledger_index_min": start,
+        "ledger_index_max": end,
+        "limit": limit,
+        "transactions": txs,
+        "validated": true,
+    }))
+}
+
 /// `tfPartialPayment` transaction flag (`0x0002_0000`).
 const TF_PARTIAL_PAYMENT: u32 = 0x0002_0000;
 /// `rippled` `DeliveredAmount.cpp` ledger sequence cutoff (`4_594_095`).

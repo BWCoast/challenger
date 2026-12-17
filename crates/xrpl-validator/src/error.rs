@@ -141,6 +141,16 @@ impl RpcError {
         }
     }
 
+    /// `rpcOBJECT_NOT_FOUND` (`92`).
+    #[must_use]
+    pub fn object_not_found(message: impl Into<String>) -> Self {
+        Self {
+            error: "objectNotFound",
+            code: Some(92),
+            message: message.into(),
+        }
+    }
+
     /// `rpcINVALID_PARAMS` (`31`).
     #[must_use]
     pub fn invalid_params(message: impl Into<String>) -> Self {

@@ -43,8 +43,10 @@ pub(crate) fn is_niche_state_method(method: &str) -> bool {
             | "noripple_check"
             | "nft_buy_offers"
             | "nft_sell_offers"
+            | "nft_info"
             | "vault_info"
             | "oracle_get"
+            | "get_aggregate_price"
     )
 }
 
@@ -82,8 +84,10 @@ pub(crate) fn run_niche_on_view(
         "noripple_check" => noripple_check(view, params)?,
         "nft_buy_offers" => nft_offers(view, params, true)?,
         "nft_sell_offers" => nft_offers(view, params, false)?,
+        "nft_info" => nft_info(view, params)?,
         "vault_info" => vault_info(view, params)?,
         "oracle_get" => oracle_get(view, params)?,
+        "get_aggregate_price" => get_aggregate_price(view, params)?,
         _ => return Err(RpcError::unknown_cmd(format!("Unknown method `{method}`."))),
     };
     attach_ledger_meta(&mut res, header, is_open, validated);
@@ -1063,6 +1067,310 @@ fn oracle_get(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "oracle": oracle_json }))
 }
 
+fn parse_currency_str(raw: &str) -> Result<Currency, RpcError> {
+    if raw == "XRP" {
+        Ok(Currency::XRP)
+    } else if raw.len() == 40 {
+        Currency::from_hex(raw)
+            .map_err(|_| RpcError::invalid_params(format!("Invalid hex currency '{raw}'.")))
+    } else {
+        Currency::from_iso(raw)
+            .map_err(|_| RpcError::invalid_params(format!("Invalid currency '{raw}'.")))
+    }
+}
+
+fn format_agg_number(val: f64) -> String {
+    if !val.is_finite() || val == 0.0 {
+        return "0".to_owned();
+    }
+    let s = format!("{val:.15}");
+    if let Some((int_part, frac_part)) = s.split_once('.') {
+        let trimmed = frac_part.trim_end_matches('0');
+        if trimmed.is_empty() {
+            int_part.to_owned()
+        } else {
+            format!("{int_part}.{trimmed}")
+        }
+    } else {
+        s
+    }
+}
+
+fn compute_price_stats(sorted: &[f64]) -> Value {
+    let n = sorted.len();
+    if n == 0 {
+        return json!({
+            "mean": "0",
+            "size": 0,
+            "standard_deviation": "0",
+        });
+    }
+    let mean = sorted.iter().sum::<f64>() / (n as f64);
+    let sd = if n > 1 {
+        let var = sorted.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / ((n - 1) as f64);
+        var.sqrt()
+    } else {
+        0.0
+    };
+    json!({
+        "mean": format_agg_number(mean),
+        "size": n,
+        "standard_deviation": format_agg_number(sd),
+    })
+}
+
+fn compute_median(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    }
+}
+
+/// XLS-47 `get_aggregate_price` — aggregates price data across up to 200 on-ledger `Oracle` objects.
+fn get_aggregate_price(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
+    let base_str = params
+        .get("base_asset")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("Missing field 'base_asset'."))?;
+    let quote_str = params
+        .get("quote_asset")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("Missing field 'quote_asset'."))?;
+    let base_asset = parse_currency_str(base_str)?;
+    let quote_asset = parse_currency_str(quote_str)?;
+
+    let oracles = params
+        .get("oracles")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::invalid_params("Missing field 'oracles'."))?;
+    if oracles.is_empty() || oracles.len() > 200 {
+        return Err(RpcError::invalid_params(
+            "Field 'oracles' must contain between 1 and 200 entries.",
+        ));
+    }
+
+    let trim = match params.get("trim") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let t = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| RpcError::invalid_params("Invalid field 'trim'."))?;
+            if t == 0 || t > 25 {
+                return Err(RpcError::invalid_params(
+                    "Field 'trim' must be between 1 and 25.",
+                ));
+            }
+            Some(t as usize)
+        }
+    };
+
+    let time_threshold = match params.get("time_threshold") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| RpcError::invalid_params("Invalid field 'time_threshold'."))?,
+        ),
+    };
+
+    let mut prices: Vec<f64> = Vec::with_capacity(oracles.len());
+    let mut max_time: u32 = 0;
+
+    for entry in oracles {
+        let account = parse_account_field(entry, "account")?;
+        let doc_id = entry
+            .get("oracle_document_id")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                RpcError::invalid_params("Oracle entry missing 'oracle_document_id'.")
+            })?;
+        let Ok(Some(sle)) = view.read(&Keylet::oracle(&account, doc_id)) else {
+            continue;
+        };
+        let last_update = sle.get_u32(&sf::LAST_UPDATE_TIME).unwrap_or(0);
+        if let Some(thresh) = time_threshold {
+            if last_update < thresh {
+                continue;
+            }
+        }
+        let Some(series) = sle.get_array(&sf::PRICE_DATA_SERIES) else {
+            continue;
+        };
+        for (_f, pd) in series.iter() {
+            let matches_pair = pd.get_currency(&sf::BASE_ASSET) == Some(base_asset)
+                && pd.get_currency(&sf::QUOTE_ASSET) == Some(quote_asset);
+            if !matches_pair {
+                continue;
+            }
+            if let Some(raw_price) = pd.get_u64(&sf::ASSET_PRICE) {
+                let scale = pd.get_u8(&sf::SCALE).unwrap_or(0) as i32;
+                let price = (raw_price as f64) * 10f64.powi(-scale);
+                if price.is_finite() {
+                    prices.push(price);
+                    if last_update > max_time {
+                        max_time = last_update;
+                    }
+                }
+            }
+        }
+    }
+
+    if prices.is_empty() {
+        return Err(RpcError::object_not_found(
+            "The requested object was not found.",
+        ));
+    }
+
+    prices.sort_by(|a, b| a.total_cmp(b));
+    let entire_set = compute_price_stats(&prices);
+
+    let mut out = serde_json::Map::new();
+    out.insert("entire_set".to_owned(), entire_set);
+    if let Some(trim_pct) = trim {
+        let trim_count = (prices.len() * trim_pct) / 100;
+        let trimmed = if trim_count * 2 < prices.len() {
+            &prices[trim_count..prices.len() - trim_count]
+        } else {
+            &prices[..]
+        };
+        out.insert("trimmed_set".to_owned(), compute_price_stats(trimmed));
+        out.insert(
+            "median".to_owned(),
+            Value::String(format_agg_number(compute_median(trimmed))),
+        );
+    } else {
+        out.insert(
+            "median".to_owned(),
+            Value::String(format_agg_number(compute_median(&prices))),
+        );
+    }
+    out.insert("time".to_owned(), json!(max_time));
+    Ok(Value::Object(out))
+}
+
+fn find_nft_in_account_pages(
+    view: &OpenView,
+    owner: &AccountId,
+    nft_id: &Hash256,
+) -> Option<Option<Vec<u8>>> {
+    let min_key = Keylet::nftoken_page_min(owner).key;
+    let max_key = Keylet::nftoken_page_max(owner).key;
+
+    // Fast path: check the tail page (`nftoken_page_max`) first and walk `PreviousPageMin`.
+    let mut page_key = Some(max_key);
+    for _ in 0..64 {
+        let Some(k) = page_key else {
+            break;
+        };
+        if let Ok(Some(page)) = view.read(&Keylet::unchecked(k)) {
+            if let Some(arr) = page.get_array(&sf::NFTOKENS) {
+                for (_f, tok) in arr.iter() {
+                    if tok.get_h256(&sf::NFTOKEN_ID) == Some(*nft_id) {
+                        return Some(tok.get_vl(&sf::URI).map(ToOwned::to_owned));
+                    }
+                }
+            }
+            page_key = page.get_h256(&sf::PREVIOUS_PAGE_MIN);
+        } else {
+            break;
+        }
+    }
+
+    // Fallback scan across `[min_key, max_key]` in case pages aren't linked from `max_key`.
+    let mut cur = min_key;
+    let mut first = true;
+    for _ in 0..64 {
+        let next_key = if first {
+            first = false;
+            if view.read(&Keylet::unchecked(cur)).ok().flatten().is_some() {
+                Some(cur)
+            } else {
+                view.succ(&cur, None)
+            }
+        } else {
+            view.succ(&cur, None)
+        };
+        let k = next_key?;
+        if k > max_key {
+            return None;
+        }
+        cur = k;
+        if let Ok(Some(page)) = view.read(&Keylet::unchecked(k)) {
+            if let Some(arr) = page.get_array(&sf::NFTOKENS) {
+                for (_f, tok) in arr.iter() {
+                    if tok.get_h256(&sf::NFTOKEN_ID) == Some(*nft_id) {
+                        return Some(tok.get_vl(&sf::URI).map(ToOwned::to_owned));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Clio-compatible `nft_info` — decodes the 256-bit `nft_id` and resolves current owner & URI
+/// from on-ledger `NFTokenPage` (via issuer, optional `owner` hint, or active sell-offer directory).
+fn nft_info(view: &OpenView, params: &Value) -> Result<Value, RpcError> {
+    let nft_id = parse_hash256_field(params, "nft_id")?;
+    let b = nft_id.as_bytes();
+    let flags = u16::from_be_bytes([b[0], b[1]]);
+    let transfer_fee = u16::from_be_bytes([b[2], b[3]]);
+    let issuer = AccountId::from_slice(&b[4..24])
+        .map_err(|_| RpcError::invalid_params("Invalid issuer embedded in 'nft_id'."))?;
+    let scrambled_taxon = u32::from_be_bytes([b[24], b[25], b[26], b[27]]);
+    let serial = u32::from_be_bytes([b[28], b[29], b[30], b[31]]);
+    let taxon = scrambled_taxon ^ (384_160_001u32.wrapping_mul(serial).wrapping_add(2459));
+
+    let mut candidate_owners: Vec<AccountId> = Vec::with_capacity(3);
+    if let Ok(hint) = parse_account_field(params, "owner") {
+        candidate_owners.push(hint);
+    }
+    if !candidate_owners.contains(&issuer) {
+        candidate_owners.push(issuer);
+    }
+    // Check sell-offer directory for this NFTokenID — any open sell offer carries the current owner.
+    if let Ok(Some(dir)) = view.read(&Keylet::nft_sells(&nft_id)) {
+        if let Some(indexes) = dir.get_vector256(&sf::INDEXES) {
+            if let Some(offer_key) = indexes.first() {
+                if let Ok(Some(offer_sle)) = view.read(&Keylet::unchecked(*offer_key)) {
+                    if let Some(sell_owner) = offer_sle.get_account(&sf::OWNER) {
+                        if !candidate_owners.contains(&sell_owner) {
+                            candidate_owners.push(sell_owner);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for owner in &candidate_owners {
+        if let Some(uri_opt) = find_nft_in_account_pages(view, owner, &nft_id) {
+            let mut out = serde_json::Map::new();
+            out.insert("nft_id".to_owned(), Value::String(nft_id.to_string()));
+            out.insert("owner".to_owned(), Value::String(owner.to_base58()));
+            out.insert("is_burned".to_owned(), Value::Bool(false));
+            out.insert("flags".to_owned(), json!(flags));
+            out.insert("transfer_fee".to_owned(), json!(transfer_fee));
+            out.insert("issuer".to_owned(), Value::String(issuer.to_base58()));
+            out.insert("nft_taxon".to_owned(), json!(taxon));
+            out.insert("nft_serial".to_owned(), json!(serial));
+            if let Some(uri) = uri_opt {
+                out.insert("uri".to_owned(), Value::String(hex::encode_upper(uri)));
+            }
+            return Ok(Value::Object(out));
+        }
+    }
+
+    Err(RpcError::object_not_found("NFT not found"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1199,5 +1507,171 @@ mod tests {
         assert_eq!(votes[0]["account"], "rTest");
         assert_eq!(votes[0]["trading_fee"], 100);
         assert_eq!(votes[0]["vote_weight"], 16162);
+    }
+
+    #[test]
+    fn get_aggregate_price_computes_entire_trimmed_and_median() {
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        let usd = Currency::from_iso("USD").unwrap();
+        let make_oracle = |acct: AccountId, doc_id: u32, raw_price: u64, scale: u8, ts: u32| {
+            let mut pd = xrpl_codec::STObject::new();
+            pd.set_currency(sf::BASE_ASSET, Currency::XRP).unwrap();
+            pd.set_currency(sf::QUOTE_ASSET, usd).unwrap();
+            pd.set_u64(sf::ASSET_PRICE, raw_price).unwrap();
+            pd.set_u8(sf::SCALE, scale).unwrap();
+            let mut sle = xrpl_codec::STObject::new();
+            sle.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::Oracle as u16)
+                .unwrap();
+            sle.set_account(sf::OWNER, acct).unwrap();
+            sle.set_u32(sf::LAST_UPDATE_TIME, ts).unwrap();
+            sle.set_array(
+                sf::PRICE_DATA_SERIES,
+                xrpl_codec::STArray(vec![(sf::PRICE_DATA, pd)]),
+            )
+                .unwrap();
+            (Keylet::oracle(&acct, doc_id), serialize(&sle).unwrap())
+        };
+
+        let a1 = AccountId::from_bytes([0x01; 20]);
+        let a2 = AccountId::from_bytes([0x02; 20]);
+        let a3 = AccountId::from_bytes([0x03; 20]);
+        let a4 = AccountId::from_bytes([0x04; 20]);
+        for (acct, price, ts) in [
+            (a1, 100u64, 800_000_000u32),  // 1.00
+            (a2, 200u64, 800_000_010u32),  // 2.00
+            (a3, 300u64, 800_000_020u32),  // 3.00
+            (a4, 1000u64, 800_000_030u32), // 10.00 (outlier)
+        ] {
+            let (k, bytes) = make_oracle(acct, 1, price, 2, ts);
+            state_map.put(*k.key.as_bytes(), bytes).unwrap();
+        }
+
+        let header = LedgerHeader {
+            ledger_seq: 100,
+            ..LedgerHeader::default()
+        };
+        let view = OpenView::from_maps(
+            header.clone(),
+            state_map,
+            SHAMap::new(SHAMapKind::TransactionWithMeta),
+            Rules::default(),
+            FeeSettings::default(),
+            true,
+        );
+
+        let res = run_niche_on_view(
+            "get_aggregate_price",
+            &view,
+            &header,
+            false,
+            true,
+            &json!({
+                "base_asset": "XRP",
+                "quote_asset": "USD",
+                "trim": 25,
+                "oracles": [
+                    {"account": a1.to_base58(), "oracle_document_id": 1},
+                    {"account": a2.to_base58(), "oracle_document_id": 1},
+                    {"account": a3.to_base58(), "oracle_document_id": 1},
+                    {"account": a4.to_base58(), "oracle_document_id": 1},
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res["entire_set"]["size"], 4);
+        assert_eq!(res["entire_set"]["mean"], "4");
+        assert_eq!(res["trimmed_set"]["size"], 2);
+        assert_eq!(res["trimmed_set"]["mean"], "2.5");
+        assert_eq!(res["median"], "2.5");
+        assert_eq!(res["time"], 800_000_030);
+
+        let missing = run_niche_on_view(
+            "get_aggregate_price",
+            &view,
+            &header,
+            false,
+            true,
+            &json!({
+                "base_asset": "XRP",
+                "quote_asset": "EUR",
+                "oracles": [{"account": a1.to_base58(), "oracle_document_id": 1}]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(missing.error, "objectNotFound");
+    }
+
+    #[test]
+    fn nft_info_resolves_owned_nft_and_returns_object_not_found_when_missing() {
+        let issuer = AccountId::from_bytes([0x22; 20]);
+        let serial = 7u32;
+        let taxon = 42u32;
+        let scrambled = taxon ^ (384_160_001u32.wrapping_mul(serial).wrapping_add(2459));
+        let mut id_bytes = [0u8; 32];
+        id_bytes[0..2].copy_from_slice(&8u16.to_be_bytes()); // tfTransferable
+        id_bytes[2..4].copy_from_slice(&500u16.to_be_bytes());
+        id_bytes[4..24].copy_from_slice(issuer.as_bytes());
+        id_bytes[24..28].copy_from_slice(&scrambled.to_be_bytes());
+        id_bytes[28..32].copy_from_slice(&serial.to_be_bytes());
+        let nft_id = Hash256::from_bytes(id_bytes);
+
+        let mut tok = xrpl_codec::STObject::new();
+        tok.set_h256(sf::NFTOKEN_ID, nft_id).unwrap();
+        tok.set_vl(sf::URI, b"ipfs://test".to_vec()).unwrap();
+        let mut page = xrpl_codec::STObject::new();
+        page.set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::NFTokenPage as u16)
+            .unwrap();
+        page.set_array(sf::NFTOKENS, xrpl_codec::STArray(vec![(sf::NFTOKEN, tok)]))
+            .unwrap();
+
+        let mut state_map = SHAMap::new(SHAMapKind::State);
+        state_map
+            .put(
+                *Keylet::nftoken_page_max(&issuer).key.as_bytes(),
+                serialize(&page).unwrap(),
+            )
+            .unwrap();
+        let header = LedgerHeader {
+            ledger_seq: 101,
+            ..LedgerHeader::default()
+        };
+        let view = OpenView::from_maps(
+            header.clone(),
+            state_map,
+            SHAMap::new(SHAMapKind::TransactionWithMeta),
+            Rules::default(),
+            FeeSettings::default(),
+            true,
+        );
+
+        let info = run_niche_on_view(
+            "nft_info",
+            &view,
+            &header,
+            false,
+            true,
+            &json!({"nft_id": nft_id.to_string()}),
+        )
+        .unwrap();
+        assert_eq!(info["nft_id"], nft_id.to_string());
+        assert_eq!(info["owner"], issuer.to_base58());
+        assert_eq!(info["issuer"], issuer.to_base58());
+        assert_eq!(info["flags"], 8);
+        assert_eq!(info["transfer_fee"], 500);
+        assert_eq!(info["nft_taxon"], 42);
+        assert_eq!(info["nft_serial"], 7);
+        assert_eq!(info["is_burned"], false);
+        assert_eq!(info["uri"], hex::encode_upper(b"ipfs://test"));
+
+        let missing = run_niche_on_view(
+            "nft_info",
+            &view,
+            &header,
+            false,
+            true,
+            &json!({"nft_id": Hash256::from_bytes([0x99; 32]).to_string()}),
+        )
+        .unwrap_err();
+        assert_eq!(missing.error, "objectNotFound");
     }
 }
