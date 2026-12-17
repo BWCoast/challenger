@@ -79,11 +79,13 @@ pub async fn run_build_blooms(
                     for attempt in 1..=3 {
                         match st.get(&key).await {
                             Ok(Some(comp)) => {
-                                let accts = tokio::task::spawn_blocking(move || extract_accounts_from_roar(&comp))
-                                    .await
-                                    .ok()
-                                    .and_then(|r| r.ok())
-                                    .unwrap_or_default();
+                                let accts = tokio::task::spawn_blocking(move || {
+                                    extract_accounts_from_roar(&comp)
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .unwrap_or_default();
                                 return Some(accts);
                             }
                             Ok(None) => return None,
@@ -91,7 +93,8 @@ pub async fn run_build_blooms(
                                 if attempt == 3 {
                                     warn!(key, err = %e, "failed acct_idx_v3 fetch");
                                 }
-                                tokio::time::sleep(std::time::Duration::from_millis(250 * attempt)).await;
+                                tokio::time::sleep(std::time::Duration::from_millis(250 * attempt))
+                                    .await;
                             }
                         }
                     }
@@ -116,7 +119,9 @@ pub async fn run_build_blooms(
                 .map_err(|e| e.to_string())?
                 .map_err(|e| format!("zstd bloom: {e}"))?;
             let kb = comp.len() / 1024;
-            store.put(&bloom_key, comp, "application/octet-stream").await?;
+            store
+                .put(&bloom_key, comp, "application/octet-stream")
+                .await?;
             built += 1;
             info!(
                 window = win,
