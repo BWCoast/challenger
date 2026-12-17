@@ -4,9 +4,9 @@ Challenger includes a zero-dependency Rust **Model Context Protocol (MCP `2025-0
 
 ## Public Hosted Endpoint (Zero Install)
 
-* **MCP Streamable HTTP (Claude.ai / ChatGPT Connectors):** `https://challenger.lukejudges.com/mcp`
-* **OpenAPI 3.1 Schema (ChatGPT Custom GPT Actions):** `https://challenger.lukejudges.com/openapi.json`
-* **OAuth 2.1 Resource Metadata:** `https://challenger.lukejudges.com/.well-known/oauth-protected-resource`
+* **MCP Streamable HTTP (Claude.ai / ChatGPT Connectors):** `https://challenger.sh/mcp`
+* **OpenAPI 3.1 Schema (ChatGPT Custom GPT Actions):** `https://challenger.sh/openapi.json`
+* **OAuth 2.1 Resource Metadata:** `https://challenger.sh/.well-known/oauth-protected-resource`
 
 ## Local Setup (Claude Desktop / Claude Code / Cursor)
 
@@ -37,7 +37,7 @@ bash deploy/mcp/build-dxt.sh
 
 ## Ask Your Local AI Agent to Set Up a Relay (Zero Headache)
 
-Connect **Claude Code**, **Cursor**, **Codex**, or **Antigravity** to `https://challenger.lukejudges.com/mcp` (zero local MCP install needed) and just say:
+Connect **Claude Code**, **Cursor**, **Codex**, or **Antigravity** to `https://challenger.sh/mcp` (zero local MCP install needed) and just say:
 
 > *"Set up a Challenger Mesh relay on this machine for me."*
 
