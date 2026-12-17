@@ -835,19 +835,14 @@ fn finalize_acquired_store_caches_same_seq_fork_recovery_snapshot() {
     assert_eq!(mgr.nodestore_stats().load_ledger_from_disk_total, 0);
 }
 
-#[test]
-fn close_ledger_1000_tx_parallel_throughput_and_determinism() {
-    use std::time::Instant;
-    use xrpl_codec::{serialize, sf, STAmount};
-    use xrpl_crypto::{KeyType, Seed};
-
-    const N: usize = 1_000;
+fn payment_close_case(n: usize, shared: usize) -> (CloseLedgerRequest, SHAMap) {
+    use xrpl_codec::STAmount;
     let mut mgr =
         LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).expect("genesis");
     let base_snap = mgr.lcl_snapshot().unwrap();
     let mut state_map = base_snap.state_map.snapshot();
 
-    // Fund N distinct sender accounts + 1 receiver account in parent state.
+    // Reuse a single receiver, split the flow, or give each sender a unique receiver.
     let (dst_pk, _) = Seed::from_passphrase("pitwall-bench-dst")
         .derive_account_keypair(KeyType::Ed25519)
         .unwrap();
@@ -870,8 +865,8 @@ fn close_ledger_1000_tx_parallel_throughput_and_determinism() {
         )
         .unwrap();
 
-    let mut ordered_txs: Vec<OrderedTx> = Vec::with_capacity(N);
-    for i in 0..N {
+    let mut ordered_txs: Vec<OrderedTx> = Vec::with_capacity(n);
+    for i in 0..n {
         let (pk, sk) = Seed::from_passphrase(&format!("bench-sender-{i}"))
             .derive_account_keypair(KeyType::Ed25519)
             .unwrap();
@@ -889,6 +884,22 @@ fn close_ledger_1000_tx_parallel_throughput_and_determinism() {
             .upsert(Keylet::account(&acct).key.0, serialize(&sle).unwrap())
             .unwrap();
 
+        let dst_acct = if i < shared {
+            dst_acct
+        } else {
+            let mut addr = [7u8; 20];
+            addr[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let destination = AccountId(addr);
+            let mut target = dst_sle.clone();
+            target.set_account(sf::ACCOUNT, destination).unwrap();
+            state_map
+                .upsert(
+                    Keylet::account(&destination).key.0,
+                    serialize(&target).unwrap(),
+                )
+                .unwrap();
+            destination
+        };
         let (tx_id, raw_tx) = sign_payment(&pk, &sk, dst_acct, 1_000, 1);
         ordered_txs.push(OrderedTx {
             tx_id,
@@ -903,6 +914,20 @@ fn close_ledger_1000_tx_parallel_throughput_and_determinism() {
     parent_hdr.ledger_seq = 2;
     parent_hdr.account_hash = state_map.root_hash();
     parent_hdr.update_hash();
+    let req = CloseLedgerRequest {
+        parent_header: parent_hdr,
+        tx_set: TxSet::new(),
+        ordered_txs,
+        close_time: 100,
+        close_time_agreed: true,
+        close_time_resolution: 10,
+        consensus_fail: false,
+    };
+    (req, state_map)
+}
+
+fn payment_manager(parent_hdr: &LedgerHeader, state_map: &SHAMap) -> LedgerManager {
+    let mut mgr = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None).unwrap();
     let parent_hash = parent_hdr.hash256();
     mgr.store_acquired_ledger(
         parent_hdr.clone(),
@@ -912,16 +937,93 @@ fn close_ledger_1000_tx_parallel_throughput_and_determinism() {
     .unwrap();
     mgr.switch_lcl(parent_hash, 2);
 
+    mgr
+}
+
+#[test]
+fn repeated_payment_destinations_are_scoped_to_one_window() {
+    let mut seen = HashSet::new();
+    let mut tx = STObject::new();
+    tx.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+        .unwrap();
+    tx.set_amount(sf::AMOUNT, xrpl_codec::STAmount::xrp(1000).unwrap())
+        .unwrap();
+    for (recipient, ordered) in [(1, false), (2, false), (1, true), (3, false), (2, true)] {
+        tx.set_account(sf::DESTINATION, AccountId([recipient; 20]))
+            .unwrap();
+        assert_eq!(super::close::prefer_sequential(&tx, &mut seen), ordered);
+    }
+    assert!(!super::close::prefer_sequential(&tx, &mut HashSet::new()));
+}
+
+fn compare_payment_close(
+    req: &CloseLedgerRequest,
+    state: &SHAMap,
+    parallel_first: bool,
+) -> (f64, f64) {
+    let run = |parallel| {
+        let mut mgr = payment_manager(&req.parent_header, state);
+        let start = Instant::now();
+        let (out, prep) = mgr.close_ledger_deferred_with_mode(req, parallel).unwrap();
+        (
+            out,
+            prep.unwrap().tx_map,
+            start.elapsed().as_secs_f64() * 1000.0,
+        )
+    };
+    let ((serial, a, ms1), (parallel, b, ms2)) = if parallel_first {
+        let par = run(true);
+        (run(false), par)
+    } else {
+        (run(false), run(true))
+    };
+    assert_eq!(serial.applied_txs.len(), req.ordered_txs.len());
+    assert_eq!(serial.applied_txs, parallel.applied_txs);
+    assert_eq!(serial.header.hash, parallel.header.hash);
+    assert_eq!(serial.header.tx_hash, parallel.header.tx_hash);
+    assert_eq!(serial.header.account_hash, parallel.header.account_hash);
+    assert!(
+        a.iter().eq(b.iter()),
+        "transaction and metadata bytes must agree"
+    );
+    (ms1, ms2)
+}
+
+#[test]
+fn mixed_payment_windows_match_serial_close() {
+    let (req, state) = payment_close_case(145, 85);
+    compare_payment_close(&req, &state, false);
+}
+
+#[test]
+#[ignore = "release-mode benchmark, run with --ignored --nocapture"]
+fn matched_close_paths() {
+    for shared in [1000, 500, 0] {
+        let (req, state) = payment_close_case(1000, shared);
+        for trial in 0..8 {
+            let (ms1, ms2) = compare_payment_close(&req, &state, trial % 2 != 0);
+            eprintln!("shared={shared} trial={trial} serial_ms={ms1:.3} parallel_ms={ms2:.3}");
+        }
+    }
+}
+
+#[test]
+fn close_ledger_1000_tx_parallel_throughput_and_determinism() {
+    const N: usize = 1000;
+    let (req, state_map) = payment_close_case(N, N);
+    let parent_hdr = &req.parent_header;
+    let mut mgr = payment_manager(parent_hdr, &state_map);
+
     // 1. Serial baseline (single-threaded decode + sig verify + apply + close)
     let t_serial = Instant::now();
     let lcl_snap = mgr.lcl_snapshot().unwrap();
     let rules = mgr.rules_for_snapshot(&lcl_snap).unwrap();
     let mut serial_view =
-        OpenView::new_closing(&parent_hdr, &state_map, rules, FeeSettings::default());
-    update_skip_list(&mut serial_view, &parent_hdr).unwrap();
+        OpenView::new_closing(parent_hdr, &state_map, rules, FeeSettings::default());
+    update_skip_list(&mut serial_view, parent_hdr).unwrap();
     let engine = TransactionEngine::new();
     let mut serial_applied = 0usize;
-    for otx in &ordered_txs {
+    for otx in &req.ordered_txs {
         let tx_obj = xrpl_codec::deserialize_with_options(&otx.raw_tx, false).unwrap();
         let res = engine
             .apply(&mut serial_view, &tx_obj, ApplyFlags::RETRY)
@@ -935,15 +1037,6 @@ fn close_ledger_1000_tx_parallel_throughput_and_determinism() {
     assert_eq!(serial_applied, N);
 
     // 2. Parallel close_ledger_inner (rayon decode + sig pre-verify + 16-branch SHAMap)
-    let req = CloseLedgerRequest {
-        parent_header: parent_hdr,
-        tx_set: TxSet::new(),
-        ordered_txs,
-        close_time: 100,
-        close_time_agreed: true,
-        close_time_resolution: 10,
-        consensus_fail: false,
-    };
     let t_par = Instant::now();
     let (outcome, prepared) = mgr.close_ledger_deferred(&req).unwrap();
     let close_only_ms = t_par.elapsed().as_secs_f64() * 1000.0;
