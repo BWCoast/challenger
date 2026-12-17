@@ -1758,15 +1758,64 @@ fn apply_with_transactor_inner<T: Transactor + ?Sized>(
     match commit.apply_to_open_view_with_bytes(open_view, tx, tx_id, raw_tx, result, parent_batch_id)
     {
         Ok(apply_result) => Ok(apply_result),
-        // Match `rippled::Transactor::operator()` exception boundary: a single tx whose
-        // serialized metadata exceeds `MAX_VL_LEN` (918,744 bytes) fails per-transaction with
-        // `tefEXCEPTION` (leaving `open_view` untouched) rather than aborting the ledger close.
-        Err(TxEngineError::Codec(xrpl_codec::CodecError::VlLengthTooLarge(_))) => Ok(ApplyResult {
-            ter: TER::TefException,
-            applied: false,
-            meta: None,
-            tx_id,
-        }),
+        // Match `rippled::Transactor::operator()` (`Transactor.cpp:1872-1897`):
+        // When serialized metadata exceeds `MAX_VL_LEN` (918,744 bytes), `open_view` was left
+        // untouched. Reset to a plain `tecOVERSIZE` fee claim; if even that metadata cannot fit,
+        // reject without charging or applying anything (`tefTOO_BIG`).
+        Err(TxEngineError::Codec(xrpl_codec::CodecError::VlLengthTooLarge(_))) => {
+            let mut reset_sandbox = Sandbox::new(open_view, flags);
+            let mut reset_fee = 0u64;
+            if !pseudo {
+                let (_, claimed) = consume_seq_proxy_and_pay_fee(
+                    &mut reset_sandbox,
+                    &acct,
+                    tx,
+                    tx_id,
+                    requested_fee,
+                    false,
+                )?;
+                reset_fee = claimed;
+            }
+            let reset_result = enforce_invariants(
+                &reset_sandbox,
+                tx,
+                TER::TecOversize,
+                reset_fee,
+                InvariantScope::ProtocolOnly,
+                None,
+            );
+            if reset_result != TER::TecOversize {
+                reset_sandbox.discard();
+                return Ok(ApplyResult {
+                    ter: reset_result,
+                    applied: false,
+                    meta: None,
+                    tx_id,
+                });
+            }
+            if !open_view.is_open() && reset_fee > 0 {
+                reset_sandbox.destroy_xrp(reset_fee);
+            }
+            match reset_sandbox.into_commit().apply_to_open_view_with_bytes(
+                open_view,
+                tx,
+                tx_id,
+                raw_tx,
+                TER::TecOversize,
+                parent_batch_id,
+            ) {
+                Ok(res) => Ok(res),
+                Err(TxEngineError::Codec(xrpl_codec::CodecError::VlLengthTooLarge(_))) => {
+                    Ok(ApplyResult {
+                        ter: TER::TefTooBig,
+                        applied: false,
+                        meta: None,
+                        tx_id,
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        }
         Err(e) => Err(e),
     }
 }
@@ -1823,7 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_metadata_maps_to_tef_exception_without_mutating_open_view() {
+    fn oversized_metadata_resets_to_tec_oversize_fee_claim_matching_rippled() {
         let (open_view, tx, acct) = make_setup();
         // Closed-ledger view (without ENFORCE_INVARIANTS so synthetic objects reach metadata VL
         // encoding directly) so `build_metadata` -> `write_vl` hits `VlLengthTooLarge`.
@@ -1834,19 +1883,22 @@ mod tests {
         view.header_mut().ledger_seq = 2;
 
         let drops_before = view.header().drops;
-        let bal_before = read_account(&view, &acct).unwrap().unwrap();
 
         let res =
             apply_with_transactor(&OversizeMetaTx, &mut view, &tx, ApplyFlags::NONE, None, None)
-                .expect("oversized metadata must map to tefEXCEPTION, not Err");
-        assert_eq!(res.ter, TER::TefException);
-        assert!(!res.applied);
-        assert!(res.meta.is_none());
+                .expect("oversized metadata must reset to tecOVERSIZE, not Err");
+        assert_eq!(res.ter, TER::TecOversize);
+        assert!(res.applied);
+        assert!(res.meta.is_some());
 
-        // OpenView must remain completely untouched (atomic rollback).
-        assert_eq!(view.header().drops, drops_before);
-        let bal_after = read_account(&view, &acct).unwrap().unwrap();
-        assert_eq!(bal_after, bal_before);
+        // Plain fee-claim reset: 10 drops destroyed, sequence advanced 1 -> 2, and none of the
+        // 200 synthetic oversized objects were committed to `OpenView`.
+        assert_eq!(view.header().drops, drops_before - 10);
+        let after = read_account(&view, &acct).unwrap().unwrap();
+        assert_eq!(after.get_u32(&sf::SEQUENCE), Some(2));
+        let mut synthetic_key = [0u8; 32];
+        synthetic_key[31] = 0xEE;
+        assert!(view.read(&Keylet::unchecked(Hash256::from_bytes(synthetic_key))).unwrap().is_none());
     }
 
     fn make_setup() -> (OpenView, STObject, AccountId) {
