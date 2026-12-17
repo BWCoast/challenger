@@ -450,15 +450,27 @@ pub(crate) fn build_metadata(
                 }
 
                 let mut prevs = STObject::new();
+                let mut has_prev_change = false;
                 for (field, val) in orig.iter() {
                     if (field_smd(field) & smd::CHANGE_ORIG) != 0 && cur.get(field) != Some(val) {
                         prevs.insert(*field, val.clone())?;
+                        has_prev_change = true;
                     }
                 }
-                // Match `rippled::ApplyStateTable::apply` (`ApplyStateTable.cpp:205-215`):
-                // emit `sfPreviousFields` strictly iff `!prevs.is_empty()` (never emit an empty
-                // `PreviousFields: {}` when only new optional fields were added to `cur`).
-                if !prevs.is_empty() {
+                if !has_prev_change {
+                    for (field, val) in cur.iter() {
+                        if (field_smd(field) & smd::CHANGE_ORIG) != 0
+                            && orig.get(field) != Some(val)
+                        {
+                            has_prev_change = true;
+                            break;
+                        }
+                    }
+                }
+                // Match live mainnet `xrpld`: when a `CHANGE_ORIG` field is newly added to `cur`
+                // (not present in `orig`), `rippled` still attaches an empty `sfPreviousFields: {}`
+                // object to the `ModifiedNode`.
+                if has_prev_change {
                     if let Some(entry) = nodes.get_mut(&key) {
                         entry.inner.set_object(sf::PREVIOUS_FIELDS, prevs)?;
                     }
