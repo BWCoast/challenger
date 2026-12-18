@@ -2471,7 +2471,7 @@ async fn handle_ws_client(
     let mut rpc_sub_transactions = false;
     let mut rpc_sub_accounts: HashSet<String> = HashSet::new();
     let mut last_rpc_seq: u32 = 0;
-    let mut last_seen_hash: [u8; 32] = [0u8; 32];
+    let mut seen_ledger_hashes: VecDeque<[u8; 32]> = VecDeque::with_capacity(32);
 
     // Send hello + recent quorum-validated headers + deduplicated validations (skipped in pure /rpc mode).
     if !rpc_mode {
@@ -2589,8 +2589,13 @@ async fn handle_ws_client(
                             {
                                 let raw = &bytes[1..119];
                                 if let Ok(hdr) = xrpl_light_core::decode_header_bytes(raw) {
-                                    if hdr.hash != last_seen_hash {
-                                        last_seen_hash = hdr.hash;
+                                    if hdr.ledger_seq >= last_rpc_seq
+                                        && !seen_ledger_hashes.contains(&hdr.hash)
+                                    {
+                                        if seen_ledger_hashes.len() >= 32 {
+                                            seen_ledger_hashes.pop_front();
+                                        }
+                                        seen_ledger_hashes.push_back(hdr.hash);
                                         let ev = serde_json::json!({
                                             "type": "ledgerSeen",
                                             "validated": false,
