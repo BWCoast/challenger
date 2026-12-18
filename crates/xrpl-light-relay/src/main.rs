@@ -100,7 +100,7 @@ const WS_WRITE_BUFFER_BYTES: usize = 8 * 1024;
 const WS_MAX_WRITE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-const STATIC_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; connect-src 'self' https: wss: https://challenger.sh https://challenger.lukejudges.com https://livenet.xrpl.org https://testnet.xrpl.org; img-src 'self' data: blob: https://light.challenger.sh https://light.lukejudges.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'";
+const STATIC_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; connect-src 'self' https: wss: https://challenger.lukejudges.com https://livenet.xrpl.org https://testnet.xrpl.org; img-src 'self' data: blob: https://light.lukejudges.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'";
 
 const BIN_TAG_VALIDATION: u8 = 0x01;
 const BIN_TAG_MANIFEST: u8 = 0x02;
@@ -2467,9 +2467,11 @@ async fn handle_ws_client(
     let mut rx = state.broadcast_tx.subscribe();
     let mut rpc_mode = start_in_rpc_mode;
     let mut rpc_sub_ledger = false;
+    let mut rpc_sub_ledger_seen = false;
     let mut rpc_sub_transactions = false;
     let mut rpc_sub_accounts: HashSet<String> = HashSet::new();
     let mut last_rpc_seq: u32 = 0;
+    let mut last_seen_hash: [u8; 32] = [0u8; 32];
 
     // Send hello + recent quorum-validated headers + deduplicated validations (skipped in pure /rpc mode).
     if !rpc_mode {
@@ -2581,6 +2583,28 @@ async fn handle_ws_client(
                     }
                     Ok(BroadcastItem::HeaderOrManifest(bytes)) => {
                         if rpc_mode {
+                            if rpc_sub_ledger_seen
+                                && bytes.len() >= 119
+                                && bytes[0] == BIN_TAG_LEDGER_HEADER
+                            {
+                                let raw = &bytes[1..119];
+                                if let Ok(hdr) = xrpl_light_core::decode_header_bytes(raw) {
+                                    if hdr.hash != last_seen_hash {
+                                        last_seen_hash = hdr.hash;
+                                        let ev = serde_json::json!({
+                                            "type": "ledgerSeen",
+                                            "validated": false,
+                                            "ledger_index": hdr.ledger_seq,
+                                            "ledger_hash": hex::encode_upper(hdr.hash),
+                                            "parent_hash": hex::encode_upper(hdr.parent_hash),
+                                            "ledger_time": hdr.close_time,
+                                        });
+                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(ev.to_string())).await {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             continue;
                         }
                         if !ws_send_timeout(&state, &mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
@@ -2804,6 +2828,7 @@ async fn handle_ws_client(
                                                 for stream in arr.iter().filter_map(|x| x.as_str()) {
                                                     match stream {
                                                         "ledger" => rpc_sub_ledger = true,
+                                                        "ledger_seen" => rpc_sub_ledger_seen = true,
                                                         "transactions" | "transactions_proposed" => {
                                                             rpc_sub_transactions = true;
                                                         }
@@ -2831,6 +2856,7 @@ async fn handle_ws_client(
                                                 for stream in arr.iter().filter_map(|x| x.as_str()) {
                                                     match stream {
                                                         "ledger" => rpc_sub_ledger = false,
+                                                        "ledger_seen" => rpc_sub_ledger_seen = false,
                                                         "transactions" | "transactions_proposed" => {
                                                             rpc_sub_transactions = false;
                                                         }

@@ -54,13 +54,19 @@ pub(super) async fn handle_rippled_rpc(
                 .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("ledger")));
             if sub_ledger {
                 if let Some((h, seq, _)) = latest_quorum_ledger_info(state).await {
+                    let fees = state
+                        .verified_fee_cache
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.map(|(_, f)| f))
+                        .unwrap_or_default();
                     return ok(serde_json::json!({
                         "ledger_index": seq,
                         "ledger_hash": hex::encode_upper(h.as_bytes()),
-                        "fee_base": 10,
-                        "fee_ref": 10,
-                        "reserve_base": 1_000_000,
-                        "reserve_inc": 200_000,
+                        "fee_base": fees.fee_base,
+                        "fee_ref": fees.fee_ref,
+                        "reserve_base": fees.reserve_base,
+                        "reserve_inc": fees.reserve_inc,
                         "validated_ledgers": format!("{seq}"),
                     }));
                 }
