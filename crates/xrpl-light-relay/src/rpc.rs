@@ -156,15 +156,15 @@ pub(super) async fn handle_rippled_rpc(
             let Some((h, seq, raw_hdr)) = latest_quorum_ledger_info(state).await else {
                 return err("noNetwork", "relay is syncing validated ledgers");
             };
-            let mut base_drops: u64 = 10;
+            let mut fee_settings = VerifiedFeeSettings::default();
             // Fast path: reuse quorum-verified FeeSettings for this ledger_seq (<1 ms)
-            let cached_drops = state
+            let cached_fees = state
                 .verified_fee_cache
                 .lock()
                 .ok()
-                .and_then(|g| g.filter(|(s, _)| *s == seq).map(|(_, d)| d));
-            if let Some(d) = cached_drops {
-                base_drops = d;
+                .and_then(|g| g.filter(|(s, _)| *s == seq).map(|(_, f)| f));
+            if let Some(f) = cached_fees {
+                fee_settings = f;
             } else {
                 // Read from pre-warmed FeeSettings proof cache and verify SHAMap Merkle proof
                 let pr = handle_proof_request(
@@ -198,11 +198,7 @@ pub(super) async fn handle_rippled_rpc(
                             ) {
                                 verified_ok = true;
                                 if let Some(sle) = verified.entry {
-                                    if let Some(v) = sle.get_u64(&xrpl_codec::sf::BASE_FEE) {
-                                        if v > 0 {
-                                            base_drops = v;
-                                        }
-                                    }
+                                    fee_settings = parse_fee_settings_sle(&sle);
                                 }
                             }
                         }
@@ -210,11 +206,11 @@ pub(super) async fn handle_rippled_rpc(
                 }
                 if verified_ok {
                     if let Ok(mut g) = state.verified_fee_cache.lock() {
-                        *g = Some((seq, base_drops));
+                        *g = Some((seq, fee_settings));
                     }
                 }
             }
-            let drops = base_drops.to_string();
+            let drops = fee_settings.fee_base.to_string();
             ok(serde_json::json!({
                 "current_ledger_size": "0",
                 "current_queue_size": "0",

@@ -568,6 +568,63 @@ fn default_map_type() -> String {
     "state".to_owned()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifiedFeeSettings {
+    fee_base: u64,
+    fee_ref: u64,
+    reserve_base: u64,
+    reserve_inc: u64,
+}
+
+impl Default for VerifiedFeeSettings {
+    fn default() -> Self {
+        Self {
+            fee_base: 10,
+            fee_ref: 10,
+            reserve_base: 1_000_000,
+            reserve_inc: 200_000,
+        }
+    }
+}
+
+fn st_amount_xrp_drops(amt: xrpl_codec::STAmount) -> Option<u64> {
+    match amt {
+        xrpl_codec::STAmount::Xrp { drops, negative: false } => Some(drops),
+        _ => None,
+    }
+}
+
+fn parse_fee_settings_sle(sle: &xrpl_codec::STObject) -> VerifiedFeeSettings {
+    let mut out = VerifiedFeeSettings::default();
+    if let Some(d) = sle.get_amount(&xrpl_codec::sf::BASE_FEE_DROPS).and_then(st_amount_xrp_drops) {
+        if d > 0 {
+            out.fee_base = d;
+        }
+    } else if let Some(v) = sle.get_u64(&xrpl_codec::sf::BASE_FEE) {
+        if v > 0 {
+            out.fee_base = v;
+        }
+    }
+    if let Some(v) = sle.get_u32(&xrpl_codec::sf::REFERENCE_FEE_UNITS) {
+        if v > 0 {
+            out.fee_ref = u64::from(v);
+        }
+    } else {
+        out.fee_ref = out.fee_base;
+    }
+    if let Some(d) = sle.get_amount(&xrpl_codec::sf::RESERVE_BASE_DROPS).and_then(st_amount_xrp_drops) {
+        out.reserve_base = d;
+    } else if let Some(v) = sle.get_u32(&xrpl_codec::sf::RESERVE_BASE) {
+        out.reserve_base = u64::from(v);
+    }
+    if let Some(d) = sle.get_amount(&xrpl_codec::sf::RESERVE_INCREMENT_DROPS).and_then(st_amount_xrp_drops) {
+        out.reserve_inc = d;
+    } else if let Some(v) = sle.get_u32(&xrpl_codec::sf::RESERVE_INCREMENT) {
+        out.reserve_inc = u64::from(v);
+    }
+    out
+}
+
 #[derive(Clone)]
 enum BroadcastItem {
     Text {
@@ -575,6 +632,8 @@ enum BroadcastItem {
         skip_in_compact: bool,
     },
     HeaderOrManifest(Arc<Vec<u8>>),
+    /// Emitted only after a ledger header has cryptographically reached 80% UNL quorum.
+    QuorumLedgerClosed(Arc<Vec<u8>>),
     Validation {
         bytes: Arc<Vec<u8>>,
         surplus: bool,
@@ -1096,7 +1155,7 @@ struct AppState {
     discovered_peers: Mutex<VecDeque<SocketAddr>>,
     cached_unl: RwLock<Option<String>>,
     edge_verifier: RwLock<LightVerifier>,
-    verified_fee_cache: std::sync::Mutex<Option<(u32, u64)>>,
+    verified_fee_cache: std::sync::Mutex<Option<(u32, VerifiedFeeSettings)>>,
     recent_headers: RwLock<VecDeque<CachedHeader>>,
     recent_validations: RwLock<VecDeque<CachedValidation>>,
     latest_ledger_seq: AtomicU64,
@@ -1452,10 +1511,15 @@ impl AppState {
                 if guard.len() >= RECENT_HEADERS_CAPACITY {
                     guard.pop_front();
                 }
-                guard.push_back((hash, seq, frame));
+                guard.push_back((hash, seq, Arc::clone(&frame)));
                 true
             }
         };
+        if is_new {
+            let _ = self
+                .broadcast_tx
+                .send(BroadcastItem::QuorumLedgerClosed(Arc::clone(&frame)));
+        }
         // Proactively pre-warm FeeSettings + top-16 hot recently-queried accounts once per new
         // validated ledger close so active wallets get <1 ms cache hits even on relay-only regions.
         // Use `>=` because `latest_ledger_seq` may already have been advanced by UNL quorum
@@ -1496,8 +1560,10 @@ impl AppState {
                 for (i, k) in keys_to_warm.into_iter().enumerate() {
                     let st2 = Arc::clone(&st);
                     let lh2 = lh_hex.clone();
+                    let is_fee = k == FEE_SETTINGS_KEYLET_HEX;
+                    let raw_hdr_for_fee = if is_fee { Some(Arc::clone(&frame)) } else { None };
                     tokio::spawn(async move {
-                        let _ = handle_proof_request(
+                        let pr = handle_proof_request(
                             &st2,
                             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                             format!("prewarm-{i}"),
@@ -1506,6 +1572,35 @@ impl AppState {
                             "state".to_owned(),
                         )
                         .await;
+                        if is_fee {
+                            if let ServerMsg::ProofRes { path_hex, error: None, .. } = pr {
+                                let path: Vec<Vec<u8>> = path_hex
+                                    .iter()
+                                    .filter_map(|p| hex::decode(p).ok())
+                                    .collect();
+                                if let Ok(key_bytes) = hex::decode(FEE_SETTINGS_KEYLET_HEX) {
+                                    if let Ok(key_arr) = <[u8; 32]>::try_from(key_bytes.as_slice()) {
+                                        let hdr_slice = raw_hdr_for_fee
+                                            .as_deref()
+                                            .and_then(|f| f.get(1..119));
+                                        let ev = st2.edge_verifier.read().await;
+                                        if let Ok(verified) = ev.verify_state_proof_bytes(
+                                            hash.as_bytes(),
+                                            hdr_slice,
+                                            &key_arr,
+                                            &path,
+                                        ) {
+                                            if let Some(sle) = verified.entry {
+                                                let parsed = parse_fee_settings_sle(&sle);
+                                                if let Ok(mut g) = st2.verified_fee_cache.lock() {
+                                                    *g = Some((seq, parsed));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     });
                 }
                 for (cmd, req) in hub_rpcs_to_warm {
@@ -2486,33 +2581,44 @@ async fn handle_ws_client(
                     }
                     Ok(BroadcastItem::HeaderOrManifest(bytes)) => {
                         if rpc_mode {
-                            if rpc_sub_ledger && bytes.len() >= 119 && bytes[0] == BIN_TAG_LEDGER_HEADER {
-                                let raw = &bytes[1..119];
-                                let seq = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                                if seq > last_rpc_seq {
-                                    last_rpc_seq = seq;
-                                    if let Ok(hdr) = xrpl_light_core::decode_header_bytes(raw) {
-                                        let ev = serde_json::json!({
-                                            "type": "ledgerClosed",
-                                            "ledger_index": hdr.ledger_seq,
-                                            "ledger_hash": hex::encode_upper(hdr.hash),
-                                            "ledger_time": hdr.close_time,
-                                            "fee_base": 10,
-                                            "fee_ref": 10,
-                                            "reserve_base": 1_000_000,
-                                            "reserve_inc": 200_000,
-                                            "validated_ledgers": format!("{}", hdr.ledger_seq),
-                                        });
-                                        if !ws_send_timeout(&state, &mut ws_tx, Message::Text(ev.to_string())).await {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
                             continue;
                         }
                         if !ws_send_timeout(&state, &mut ws_tx, Message::Binary(bytes.as_ref().clone())).await {
                             break;
+                        }
+                    }
+                    Ok(BroadcastItem::QuorumLedgerClosed(bytes)) => {
+                        if !rpc_mode || !rpc_sub_ledger {
+                            continue;
+                        }
+                        if bytes.len() >= 119 && bytes[0] == BIN_TAG_LEDGER_HEADER {
+                            let raw = &bytes[1..119];
+                            let seq = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                            if seq > last_rpc_seq {
+                                last_rpc_seq = seq;
+                                if let Ok(hdr) = xrpl_light_core::decode_header_bytes(raw) {
+                                    let fees = state
+                                        .verified_fee_cache
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.map(|(_, f)| f))
+                                        .unwrap_or_default();
+                                    let ev = serde_json::json!({
+                                        "type": "ledgerClosed",
+                                        "ledger_index": hdr.ledger_seq,
+                                        "ledger_hash": hex::encode_upper(hdr.hash),
+                                        "ledger_time": hdr.close_time,
+                                        "fee_base": fees.fee_base,
+                                        "fee_ref": fees.fee_ref,
+                                        "reserve_base": fees.reserve_base,
+                                        "reserve_inc": fees.reserve_inc,
+                                        "validated_ledgers": format!("{}", hdr.ledger_seq),
+                                    });
+                                    if !ws_send_timeout(&state, &mut ws_tx, Message::Text(ev.to_string())).await {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     Ok(BroadcastItem::Validation { bytes, surplus }) => {
