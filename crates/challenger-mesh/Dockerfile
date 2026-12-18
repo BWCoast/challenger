@@ -9,11 +9,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     perl make gcc libc6-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
 ARG RUSTFLAGS=""
-RUN RUSTFLAGS="${RUSTFLAGS}" cargo build --release \
+RUN RUSTFLAGS="${RUSTFLAGS}" cargo build --release --locked \
     && strip target/release/challenger-mesh
 
 FROM debian:bookworm-slim

@@ -992,11 +992,12 @@ impl LightVerifier {
         let quorum_required = self.quorum_required();
         let quorum_count = if valid_sig && on_unl && is_full_validation {
             if !self.validations_by_ledger.contains_key(&lh) {
-                evict_fifo_map(
+                evict_validations_bucket(
                     &mut self.validations_by_ledger,
                     &mut self.validations_order,
                     128,
                     self.latest_quorum_hash,
+                    quorum_required,
                 );
                 self.validations_order.push_back(lh);
             }
@@ -1076,8 +1077,7 @@ impl LightVerifier {
                 self.latest_quorum_seq - REPLAY_FLOOR_WINDOW
             )));
         }
-        let parent_linked = self.headers.contains_key(&header.parent_hash)
-            || self.unvalidated_headers.contains_key(&header.parent_hash);
+        let parent_linked = self.headers.contains_key(&header.parent_hash);
         let quorum_validated = self.quorum_ledgers.contains(&header.hash);
 
         if quorum_validated {
@@ -1409,8 +1409,9 @@ impl LightVerifier {
 
     /// Cryptographically verifies a `DirectoryNode` page (`OwnerDirectory` or `BookDirectory`)
     /// AND a batch of child SLE Merkle proofs against `header.account_hash`.
-    /// Rejects any forged child not listed in `DirectoryNode.Indexes`, and sets `complete = true`
-    /// only when every entry in `DirectoryNode.Indexes` is proven (preventing silent omission).
+    /// Rejects non-`DirectoryNode` entries, missing `Indexes`, and any forged child not listed in
+    /// `DirectoryNode.Indexes`, and sets `complete = true` only when every entry in
+    /// `DirectoryNode.Indexes` is proven and `IndexNext` is absent.
     pub fn verify_directory_objects_proof_bytes(
         &self,
         ledger_hash: &[u8; 32],
@@ -1423,6 +1424,11 @@ impl LightVerifier {
             self.verify_state_proof_bytes(ledger_hash, ledger_header_bytes, dir_keylet, dir_path)?;
         let header = dir_proof.header;
         let Some(dir_sle) = dir_proof.entry else {
+            if !item_proofs.is_empty() {
+                return Err(LightError::Verification(
+                    "forged directory child proofs supplied for absent DirectoryNode".to_owned(),
+                ));
+            }
             return Ok(DirectoryProofResult {
                 verified: true,
                 quorum_validated: dir_proof.quorum_validated,
@@ -1439,10 +1445,16 @@ impl LightVerifier {
             });
         };
 
-        let expected_keys: std::collections::HashSet<[u8; 32]> = dir_sle
-            .get_vector256(&sf::INDEXES)
-            .map(|slice| slice.iter().map(|h| *h.as_bytes()).collect())
-            .unwrap_or_default();
+        if dir_sle.get_u16(&sf::LEDGER_ENTRY_TYPE) != Some(0x0064) {
+            return Err(LightError::Verification(
+                "verified directory entry is not a DirectoryNode".to_owned(),
+            ));
+        }
+        let indexes = dir_sle.get_vector256(&sf::INDEXES).ok_or_else(|| {
+            LightError::Verification("DirectoryNode missing required Indexes field".to_owned())
+        })?;
+        let expected_keys: std::collections::HashSet<[u8; 32]> =
+            indexes.iter().map(|h| *h.as_bytes()).collect();
         let index_next = dir_sle.get_u64(&sf::INDEX_NEXT);
         let index_previous = dir_sle.get_u64(&sf::INDEX_PREVIOUS);
 
@@ -1452,6 +1464,12 @@ impl LightVerifier {
             if !expected_keys.contains(item_key) {
                 return Err(LightError::Verification(format!(
                     "forged directory child {} not in proven DirectoryNode.Indexes",
+                    hex::encode(item_key)
+                )));
+            }
+            if !proven_keys.insert(*item_key) {
+                return Err(LightError::Verification(format!(
+                    "duplicate directory child proof {}",
                     hex::encode(item_key)
                 )));
             }
@@ -1471,11 +1489,10 @@ impl LightVerifier {
             if let Some(m) = j.as_object_mut() {
                 m.insert("index".to_owned(), serde_json::json!(hex::encode_upper(item_key)));
             }
-            proven_keys.insert(*item_key);
             items.push(j);
         }
 
-        let complete = proven_keys.len() == expected_keys.len();
+        let complete = proven_keys.len() == expected_keys.len() && index_next.is_none();
         Ok(DirectoryProofResult {
             verified: true,
             quorum_validated: dir_proof.quorum_validated,
@@ -1504,25 +1521,16 @@ impl LightVerifier {
         self.latest_quorum_hash.map(|h| (h, self.latest_quorum_seq))
     }
 
-    /// Looks up a previously verified header by ledger sequence (preferring quorum-validated headers).
+    /// Looks up a previously verified quorum-validated header by ledger sequence.
     #[must_use]
     pub fn header_by_seq(&self, seq: u32) -> Option<&LedgerHeader> {
-        self.headers
-            .values()
-            .find(|h| h.ledger_seq == seq)
-            .or_else(|| {
-                self.unvalidated_headers
-                    .values()
-                    .find(|h| h.ledger_seq == seq)
-            })
+        self.headers.values().find(|h| h.ledger_seq == seq)
     }
 
-    /// Looks up a previously verified header by 32-byte ledger hash.
+    /// Looks up a previously verified quorum-validated header by 32-byte ledger hash.
     #[must_use]
     pub fn header_by_hash(&self, hash: &[u8; 32]) -> Option<&LedgerHeader> {
-        self.headers
-            .get(hash)
-            .or_else(|| self.unvalidated_headers.get(hash))
+        self.headers.get(hash)
     }
 
     /// Returns whether `hash` has reached >= 80% UNL quorum.
@@ -1674,6 +1682,50 @@ impl LightVerifier {
         }
         self.manifests.insert(m.master, m);
         true
+    }
+}
+
+fn evict_validations_bucket(
+    map: &mut HashMap<[u8; 32], HashMap<NodePublicKey, u32>>,
+    order: &mut VecDeque<[u8; 32]>,
+    cap: usize,
+    keep: Option<[u8; 32]>,
+    quorum_required: usize,
+) {
+    while map.len() >= cap {
+        // Drop any stale keys in `order` that are no longer in `map`.
+        order.retain(|k| map.contains_key(k));
+
+        // Prefer evicting the lowest-vote-count non-quorum bucket (FIFO tie-break),
+        // never evicting `keep` (`latest_quorum_hash`). Fall back to the lowest-vote-count
+        // quorum bucket (other than `keep`) only if no non-quorum bucket exists.
+        let mut best_non_quorum: Option<(usize, usize)> = None;
+        let mut best_any: Option<(usize, usize)> = None;
+        for (idx, k) in order.iter().enumerate() {
+            if keep == Some(*k) {
+                continue;
+            }
+            let Some(votes) = map.get(k) else {
+                continue;
+            };
+            let count = votes.len();
+            let is_non_quorum = quorum_required == 0 || count < quorum_required;
+            if is_non_quorum && best_non_quorum.is_none_or(|(_, best)| count < best) {
+                best_non_quorum = Some((idx, count));
+            }
+            if best_any.is_none_or(|(_, best)| count < best) {
+                best_any = Some((idx, count));
+            }
+        }
+
+        let Some((victim_idx, _)) = best_non_quorum.or(best_any) else {
+            break;
+        };
+        if let Some(victim) = order.remove(victim_idx) {
+            map.remove(&victim);
+        } else {
+            break;
+        }
     }
 }
 
@@ -3107,5 +3159,257 @@ mod tests {
             fee_settings_keylet_hex(),
             "4bc50c9b0d8515d3eaae1e74b29a95804346c491ee1a95bf25e4aab854a6a651"
         );
+    }
+
+    #[test]
+    fn header_lookups_and_parent_linked_require_quorum() {
+        let pub_m = make_keypair(171);
+        let pub_e = make_keypair(172);
+        let val = (make_keypair(173), make_keypair(174));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        let (parent_hdr, parent_raw) = make_test_header(100, [0u8; 32], [0u8; 32], 250);
+        let mut child_hdr = LedgerHeader {
+            ledger_seq: 101,
+            drops: 100_000_000_000_000_000,
+            parent_hash: parent_hdr.hash,
+            tx_hash: [0u8; 32],
+            account_hash: [0u8; 32],
+            parent_close_time: 250,
+            close_time: 254,
+            close_time_resolution: 10,
+            close_flags: 0,
+            hash: [0u8; 32],
+            validated: false,
+            accepted: true,
+        };
+        child_hdr.update_hash();
+        let child_raw = child_hdr.encode_raw(false);
+
+        // Unvalidated parent must NOT appear in header_by_seq/header_by_hash or satisfy parent_linked.
+        assert!(!verifier.verify_ledger_header_bytes(&parent_raw).unwrap().quorum_validated);
+        assert!(verifier.header_by_seq(100).is_none());
+        assert!(verifier.header_by_hash(&parent_hdr.hash).is_none());
+        let child_res = verifier.verify_ledger_header_bytes(&child_raw).unwrap();
+        assert!(!child_res.parent_linked);
+
+        // Once parent achieves quorum, lookups succeed and child sees parent_linked == true.
+        let v_parent = make_validation_bytes(&val.1 .0, &val.1 .1, parent_hdr.hash, 100, VF_FULL_VALIDATION, 250);
+        assert!(verifier.verify_validation_bytes_at(&v_parent, 250).unwrap().quorum_met);
+        assert!(verifier.header_by_seq(100).is_some());
+        assert!(verifier.header_by_hash(&parent_hdr.hash).is_some());
+        let child_res_after = verifier.verify_ledger_header_bytes(&child_raw).unwrap();
+        assert!(child_res_after.parent_linked);
+    }
+
+    #[test]
+    fn directory_proof_enforces_type_indexes_and_index_next_completeness() {
+        use xrpl_codec::LedgerEntryType;
+        use xrpl_shamap::SHAMap;
+
+        let pub_m = make_keypair(181);
+        let pub_e = make_keypair(182);
+        let val = (make_keypair(183), make_keypair(184));
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+
+        let man = make_manifest_bytes(&val.0 .0, &val.0 .1, Some((&val.1 .0, &val.1 .1)), 1);
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &[(&val.0 .1, Some(man))],
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+
+        let acct = AccountId::from_base58("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+        let acct_key = account_keylet_bytes("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh").unwrap();
+        let mut acct_sle = STObject::new();
+        acct_sle
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::AccountRoot.as_u16())
+            .unwrap();
+        acct_sle.set_account(sf::ACCOUNT, acct).unwrap();
+        acct_sle.set_amount(sf::BALANCE, STAmount::xrp(10_000_000).unwrap()).unwrap();
+        acct_sle.set_u32(sf::FLAGS, 0).unwrap();
+        acct_sle.set_u32(sf::OWNER_COUNT, 0).unwrap();
+        acct_sle.set_h256(sf::PREVIOUS_TXN_ID, Hash256([0u8; 32])).unwrap();
+        acct_sle.set_u32(sf::PREVIOUS_TXN_LGR_SEQ, 1).unwrap();
+        acct_sle.set_u32(sf::SEQUENCE, 1).unwrap();
+
+        let mut dir_no_idx = STObject::new();
+        dir_no_idx
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::DirectoryNode.as_u16())
+            .unwrap();
+        dir_no_idx.set_u32(sf::FLAGS, 0).unwrap();
+        dir_no_idx.set_h256(sf::ROOT_INDEX, Hash256([0x11; 32])).unwrap();
+        let dir_no_idx_key = [0x22u8; 32];
+
+        let mut dir_next = STObject::new();
+        dir_next
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::DirectoryNode.as_u16())
+            .unwrap();
+        dir_next.set_u32(sf::FLAGS, 0).unwrap();
+        dir_next.set_h256(sf::ROOT_INDEX, Hash256([0x33; 32])).unwrap();
+        dir_next
+            .set_vector256(sf::INDEXES, vec![Hash256(acct_key)])
+            .unwrap();
+        dir_next.set_u64(sf::INDEX_NEXT, 1).unwrap();
+        let dir_next_key = [0x33u8; 32];
+
+        let mut dir_complete = STObject::new();
+        dir_complete
+            .set_u16(sf::LEDGER_ENTRY_TYPE, LedgerEntryType::DirectoryNode.as_u16())
+            .unwrap();
+        dir_complete.set_u32(sf::FLAGS, 0).unwrap();
+        dir_complete.set_h256(sf::ROOT_INDEX, Hash256([0x44; 32])).unwrap();
+        dir_complete
+            .set_vector256(sf::INDEXES, vec![Hash256(acct_key)])
+            .unwrap();
+        let dir_complete_key = [0x44u8; 32];
+
+        let mut map = SHAMap::new(SHAMapKind::State);
+        map.upsert(acct_key, serialize(&acct_sle).unwrap()).unwrap();
+        map.upsert(dir_no_idx_key, serialize(&dir_no_idx).unwrap()).unwrap();
+        map.upsert(dir_next_key, serialize(&dir_next).unwrap()).unwrap();
+        map.upsert(dir_complete_key, serialize(&dir_complete).unwrap()).unwrap();
+
+        let (hdr, raw_hdr) = make_test_header(300, map.root_hash(), [0u8; 32], 250);
+        let v = make_validation_bytes(&val.1 .0, &val.1 .1, hdr.hash, 300, VF_FULL_VALIDATION, 250);
+        assert!(verifier.verify_validation_bytes_at(&v, 250).unwrap().quorum_met);
+        assert!(verifier.verify_ledger_header_bytes(&raw_hdr).unwrap().quorum_validated);
+
+        // Non-DirectoryNode SLE must be rejected.
+        let acct_path = map.prove(&acct_key).unwrap().path;
+        assert!(verifier
+            .verify_directory_objects_proof_bytes(&hdr.hash, None, &acct_key, &acct_path, &[])
+            .is_err());
+
+        // DirectoryNode missing Indexes must be rejected.
+        let no_idx_path = map.prove(&dir_no_idx_key).unwrap().path;
+        assert!(verifier
+            .verify_directory_objects_proof_bytes(&hdr.hash, None, &dir_no_idx_key, &no_idx_path, &[])
+            .is_err());
+
+        // DirectoryNode with IndexNext present must set complete = false even when all page items are proven.
+        let next_path = map.prove(&dir_next_key).unwrap().path;
+        let res_next = verifier
+            .verify_directory_objects_proof_bytes(
+                &hdr.hash,
+                None,
+                &dir_next_key,
+                &next_path,
+                &[(acct_key, acct_path.clone())],
+            )
+            .unwrap();
+        assert!(!res_next.complete);
+        assert_eq!(res_next.index_next, Some(1));
+
+        // DirectoryNode with all items proven and no IndexNext sets complete = true.
+        let complete_path = map.prove(&dir_complete_key).unwrap().path;
+        let res_complete = verifier
+            .verify_directory_objects_proof_bytes(
+                &hdr.hash,
+                None,
+                &dir_complete_key,
+                &complete_path,
+                &[(acct_key, acct_path.clone())],
+            )
+            .unwrap();
+        assert!(res_complete.complete);
+        assert_eq!(res_complete.proven_count, 1);
+
+        // MED-03: Duplicate child proofs for the same key must be rejected.
+        let dup_err = verifier
+            .verify_directory_objects_proof_bytes(
+                &hdr.hash,
+                None,
+                &dir_complete_key,
+                &complete_path,
+                &[(acct_key, acct_path.clone()), (acct_key, acct_path)],
+            )
+            .unwrap_err();
+        assert!(
+            dup_err.to_string().contains("duplicate directory child proof"),
+            "unexpected error: {dup_err}"
+        );
+    }
+
+    #[test]
+    fn single_compromised_validator_spam_cannot_evict_honest_in_progress_quorum_bucket() {
+        let pub_m = make_keypair(160);
+        let pub_e = make_keypair(161);
+        // 5-validator UNL => quorum_required = 4.
+        let vals: Vec<_> = (0..5u8)
+            .map(|i| (make_keypair(170 + i * 2), make_keypair(171 + i * 2)))
+            .collect();
+        let mut verifier = LightVerifier::new(&hex::encode(pub_m.1.as_bytes())).unwrap();
+        let entries: Vec<_> = vals
+            .iter()
+            .map(|(m, e)| {
+                let man = make_manifest_bytes(&m.0, &m.1, Some((&e.0, &e.1)), 1);
+                (&m.1, Some(man))
+            })
+            .collect();
+        let unl = make_unl_json(
+            (&pub_m.0, &pub_m.1),
+            Some((&pub_e.0, &pub_e.1)),
+            1,
+            1,
+            5000,
+            &entries,
+        );
+        verifier.ingest_unl(&unl, 200).unwrap();
+        assert_eq!(verifier.quorum_required(), 4);
+
+        // First establish a latest_quorum_hash so we also verify it is never evicted.
+        let quorum_lh = [0x11u8; 32];
+        for (idx, (_, e)) in vals.iter().take(4).enumerate() {
+            let v = make_validation_bytes(&e.0, &e.1, quorum_lh, 500, VF_FULL_VALIDATION, 200);
+            let res = verifier.verify_validation_bytes_at(&v, 200).unwrap();
+            assert_eq!(res.quorum_met, idx == 3);
+        }
+        assert_eq!(verifier.latest_quorum_hash, Some(quorum_lh));
+
+        // 3 honest validators vote on an in-progress honest ledger (3 < 4 quorum).
+        let honest_lh = [0x22u8; 32];
+        for (_, e) in vals.iter().take(3) {
+            let v = make_validation_bytes(&e.0, &e.1, honest_lh, 501, VF_FULL_VALIDATION, 201);
+            let res = verifier.verify_validation_bytes_at(&v, 201).unwrap();
+            assert!(!res.quorum_met);
+        }
+
+        // Compromised validator 4 spams 200 distinct bogus ledgers (1 vote each).
+        let (_, bad_e) = &vals[4];
+        for i in 0..200u32 {
+            let mut bogus_lh = [0x99u8; 32];
+            bogus_lh[..4].copy_from_slice(&i.to_be_bytes());
+            let v = make_validation_bytes(&bad_e.0, &bad_e.1, bogus_lh, 600 + i, VF_FULL_VALIDATION, 202);
+            verifier.verify_validation_bytes_at(&v, 202).unwrap();
+        }
+        assert!(verifier.validations_by_ledger.len() <= 128);
+        // latest_quorum_hash and the 3-vote honest in-progress bucket must both survive.
+        assert!(verifier.validations_by_ledger.contains_key(&quorum_lh));
+        assert_eq!(
+            verifier.validations_by_ledger.get(&honest_lh).map(HashMap::len),
+            Some(3)
+        );
+
+        // 4th honest validator arrives and completes quorum on honest_lh.
+        let v4 = make_validation_bytes(&vals[3].1 .0, &vals[3].1 .1, honest_lh, 501, VF_FULL_VALIDATION, 203);
+        let res = verifier.verify_validation_bytes_at(&v4, 203).unwrap();
+        assert!(res.quorum_met);
+        assert_eq!(res.quorum_count, 4);
     }
 }

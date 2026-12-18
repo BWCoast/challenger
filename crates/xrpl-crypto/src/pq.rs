@@ -13,7 +13,7 @@ use rand::RngCore;
 use crate::account::AccountId;
 use crate::error::CryptoError;
 use crate::hash::{ripesha, sha512_half, HashPrefix};
-use crate::keys::{PublicKey, Signature};
+use crate::keys::{zeroize_bytes, PublicKey, Signature, Zeroizing};
 
 /// 1-byte XRPL wire prefix identifying a NIST FIPS 204 `ML-DSA-44` public key (`0xD1`).
 pub const ML_DSA_44_PREFIX: u8 = 0xD1;
@@ -27,14 +27,6 @@ pub const ML_DSA_44_SK_LEN: usize = 2560;
 pub const ML_DSA_44_SIG_LEN: usize = 2420;
 /// Domain separation context string passed to FIPS 204 `ML-DSA-44` (`XRPL-PQ-v1`).
 const ML_DSA_CTX: &[u8] = b"XRPL-PQ-v1";
-
-fn zeroize_bytes(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, exclusively borrowed mutable reference to `u8`.
-        unsafe { core::ptr::write_volatile(b, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
 
 /// Supported post-quantum signature algorithms (crypto-agile prefix dispatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -127,14 +119,8 @@ impl PqPublicKey {
     }
 }
 
-/// Heap-boxed NIST FIPS 204 `ML-DSA-44` secret key (`2,560` bytes), zeroized on drop.
-pub struct PqSecretKey(Box<[u8; ML_DSA_44_SK_LEN]>);
-
-impl Drop for PqSecretKey {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.0[..]);
-    }
-}
+/// Heap-boxed NIST FIPS 204 `ML-DSA-44` secret key (`2,560` bytes), zeroized on drop via `fips204`'s `ZeroizeOnDrop`.
+pub struct PqSecretKey(Box<FipsPrivateKey>);
 
 impl std::fmt::Debug for PqSecretKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -149,12 +135,9 @@ impl PqSecretKey {
         prefix: HashPrefix,
         chunks: &[&[u8]],
     ) -> Result<Signature, CryptoError> {
-        let mut sk_copy = *self.0;
-        let sk_res = FipsPrivateKey::try_from_bytes(sk_copy);
-        zeroize_bytes(&mut sk_copy);
-        let sk = sk_res.map_err(|_| CryptoError::InvalidSecretKey)?;
         let msg = concat_prefixed(prefix, chunks);
-        let sig = sk
+        let sig = self
+            .0
             .try_sign_with_seed(&[0u8; 32], &msg, ML_DSA_CTX)
             .map_err(|_| CryptoError::InvalidSecretKey)?;
         Ok(Signature::from_bytes(sig.to_vec()))
@@ -172,29 +155,33 @@ pub struct PqKeyPair {
 impl PqKeyPair {
     /// Generates a fresh `ML-DSA-44` keypair using OS cryptographic randomness.
     pub fn generate() -> Result<Self, CryptoError> {
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        let res = Self::from_seed(seed);
-        zeroize_bytes(&mut seed);
-        res
+        let mut seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *seed);
+        Ok(Self::from_seed_ref(&seed))
     }
 
     /// Deterministically derives an `ML-DSA-44` keypair from a 32-byte seed (`FIPS 204 KeyGen_internal`).
     pub fn from_seed(mut seed: [u8; 32]) -> Result<Self, CryptoError> {
-        let (pk, sk) = fips204::ml_dsa_44::KG::keygen_from_seed(&seed);
-        zeroize_bytes(&mut seed);
+        struct WipeOnDrop<'a>(&'a mut [u8; 32]);
+        impl Drop for WipeOnDrop<'_> {
+            fn drop(&mut self) {
+                zeroize_bytes(self.0);
+            }
+        }
+        let seed_guard = WipeOnDrop(&mut seed);
+        Ok(Self::from_seed_ref(seed_guard.0))
+    }
+
+    fn from_seed_ref(seed: &[u8; 32]) -> Self {
+        let (pk, sk) = fips204::ml_dsa_44::KG::keygen_from_seed(seed);
         let pk_raw = pk.into_bytes();
-        let mut sk_raw = sk.into_bytes();
         let mut wire = Box::new([0u8; ML_DSA_44_PK_WIRE_LEN]);
         wire[0] = ML_DSA_44_PREFIX;
         wire[1..].copy_from_slice(&pk_raw);
-        let mut sk_box = Box::new([0u8; ML_DSA_44_SK_LEN]);
-        sk_box.copy_from_slice(&sk_raw);
-        zeroize_bytes(&mut sk_raw);
-        Ok(Self {
+        Self {
             public: PqPublicKey(wire),
-            secret: PqSecretKey(sk_box),
-        })
+            secret: PqSecretKey(Box::new(sk)),
+        }
     }
 }
 

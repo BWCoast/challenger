@@ -118,7 +118,12 @@ impl VaultClawback {
         let mut shares = if amount.is_zero() {
             held
         } else {
-            redemption.assets_to_shares(amount, fix340)?
+            let requested = redemption.assets_to_shares(amount, fix340)?;
+            if requested > held {
+                held
+            } else {
+                requested
+            }
         };
         let mut assets = redemption.shares_to_assets(&shares)?;
         let available = vault_number(vault, &sf::ASSETS_AVAILABLE).map_err(|_| TER::TecPathDry)?;
@@ -126,7 +131,8 @@ impl VaultClawback {
             let limit = available
                 .to_stamount(redemption.asset, NEAREST)
                 .map_err(|_| TER::TecPathDry)?;
-            shares = redemption.assets_to_shares(&limit, true)?;
+            let capped = redemption.assets_to_shares(&limit, true)?;
+            shares = if capped > held { held } else { capped };
             assets = redemption.shares_to_assets(&shares)?;
             if Number::from_amount(&assets) > available {
                 return Err(TER::TecInternal);

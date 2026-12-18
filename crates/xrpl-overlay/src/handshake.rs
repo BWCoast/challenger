@@ -268,9 +268,9 @@ pub fn make_shared_value_from_tls_finished(
             "TLS finished message shorter than 12 bytes".to_owned(),
         ));
     }
-    let cookie1 = sha512_full(local_finished);
-    let cookie2 = sha512_full(peer_finished);
-    let mut xored = [0u8; 64];
+    let cookie1 = xrpl_crypto::keys::Zeroizing::new(sha512_full(local_finished));
+    let cookie2 = xrpl_crypto::keys::Zeroizing::new(sha512_full(peer_finished));
+    let mut xored = xrpl_crypto::keys::Zeroizing::new([0u8; 64]);
     let mut all_zero = true;
     for idx in 0..64 {
         let b = cookie1[idx] ^ cookie2[idx];
@@ -284,7 +284,7 @@ pub fn make_shared_value_from_tls_finished(
             "identical TLS finished messages produce zero shared cookie".to_owned(),
         ));
     }
-    Ok(Hash256::sha512_half(&xored))
+    Ok(Hash256::sha512_half(&*xored))
 }
 
 /// Derives a deterministic 32-byte shared session cookie for a plaintext TCP connection

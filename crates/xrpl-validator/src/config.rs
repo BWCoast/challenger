@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use xrpl_codec::{deserialize, sf};
+use xrpl_crypto::keys::Zeroizing;
 use xrpl_crypto::{Hash256, KeyType, NodePrivateKey, NodePublicKey, Seed};
 use xrpl_overlay::handshake::decode_base64;
 use xrpl_overlay::TransportMode;
@@ -633,6 +634,14 @@ pub struct ValidatorConfig {
     pub ssl_verify: bool,
     /// P2P overlay transport security mode (`Plain`, `Tls`, `Auto`; default `Tls`).
     pub peer_transport: TransportMode,
+    /// Maximum total P2P overlay peers (`[peers_max]`, default 64, clamped 1..=1000).
+    pub peers_max: usize,
+    /// Optional cap on simultaneous inbound P2P peers (`[peers_max_inbound]`, clamped 0..=peers_max).
+    pub peers_max_inbound: Option<usize>,
+    /// Private peer mode (`[peer_private]`, default `false`).
+    /// When `true`, disables outbound peer discovery / endpoint gossip advertisement and restricts
+    /// inbound peers to `[ips_fixed]` IPs.
+    pub peer_private: bool,
     /// Optional configured validator keys (`[validation_seed]` or `[validator_token]`).
     pub validator_keys: Option<ValidatorKeysConfig>,
     /// Ephemeral or derived Secp256k1 overlay node identity keypair.
@@ -682,12 +691,12 @@ impl ValidatorConfig {
     /// Loads and validates `xrpld.cfg` from disk and applies `cli` overrides.
     pub fn from_cli_and_file(cli: &CliArgs) -> Result<Self, ValidatorError> {
         let mut cfg = if let Some(conf_path) = &cli.conf {
-            let text = fs::read_to_string(conf_path).map_err(|e| {
+            let text = Zeroizing::new(fs::read_to_string(conf_path).map_err(|e| {
                 ValidatorError::Config(format!(
                     "failed to read config file `{}`: {e}",
                     conf_path.display()
                 ))
-            })?;
+            })?);
             let base_dir = conf_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -735,6 +744,9 @@ impl ValidatorConfig {
             debug_logfile: None,
             ssl_verify: false,
             peer_transport: TransportMode::Tls,
+            peers_max: 64,
+            peers_max_inbound: None,
+            peer_private: false,
             validator_keys: Some(ValidatorKeysConfig {
                 public_key: node_public_key,
                 private_key: node_private_key.clone(),
@@ -765,7 +777,7 @@ impl ValidatorConfig {
 
     /// Parses `xrpld.cfg` INI text using `base_dir` for relative paths.
     pub fn from_ini_str(contents: &str, base_dir: &Path) -> Result<Self, ValidatorError> {
-        let sections = parse_ini_sections(contents)?;
+        let sections = ZeroizingIniSections(parse_ini_sections(contents)?);
 
         if sections.contains_key("validation_seed") && sections.contains_key("validator_token") {
             return Err(ValidatorError::Config(
@@ -781,6 +793,7 @@ impl ValidatorConfig {
         let mut ports = Vec::new();
         let mut parsed_port_sections = BTreeSet::new();
 
+        let has_server_section = sections.contains_key("server");
         if let Some(server_lines) = sections.get("server") {
             for sec_name in server_lines {
                 let sec_lines = sections.get(sec_name).ok_or_else(|| {
@@ -802,20 +815,24 @@ impl ValidatorConfig {
             }
         }
 
-        // Also parse any `[port_*]` sections not explicitly listed under `[server]` so
-        // invalid port values are always caught fail-fast.
-        for (sec_name, sec_lines) in &sections {
+        // Validate any `[port_*]` sections not explicitly listed under `[server]` so
+        // invalid port values are always caught fail-fast. Only activate their roles
+        // when no `[server]` stanza is present; when `[server]` is present, unlisted
+        // `[port_*]` sections remain inactive (matching `rippled`).
+        for (sec_name, sec_lines) in sections.iter() {
             if sec_name.starts_with("port_") && !parsed_port_sections.contains(sec_name) {
                 let port_cfg = parse_port_section(sec_name, sec_lines)?;
-                assign_port_role(
-                    &port_cfg,
-                    &mut rpc_addr,
-                    &mut rpc_admin,
-                    &mut peer_addr,
-                    &mut ws_addr,
-                    &mut peer_transport,
-                );
-                ports.push(port_cfg);
+                if !has_server_section {
+                    assign_port_role(
+                        &port_cfg,
+                        &mut rpc_addr,
+                        &mut rpc_admin,
+                        &mut peer_addr,
+                        &mut ws_addr,
+                        &mut peer_transport,
+                    );
+                    ports.push(port_cfg);
+                }
             }
         }
 
@@ -823,6 +840,33 @@ impl ValidatorConfig {
             let val = parse_single_line("peer_tls", lines)?;
             peer_transport = parse_transport_mode(val, "peer_tls")?;
         }
+
+        let peers_max = if let Some(lines) = sections.get("peers_max") {
+            let val = parse_single_line("peers_max", lines)?;
+            let parsed: usize = val.parse().map_err(|e| {
+                ValidatorError::Config(format!("invalid [peers_max] `{val}`: {e}"))
+            })?;
+            parsed.clamp(1, 1_000)
+        } else {
+            64
+        };
+
+        let peers_max_inbound = if let Some(lines) = sections.get("peers_max_inbound") {
+            let val = parse_single_line("peers_max_inbound", lines)?;
+            let parsed: usize = val.parse().map_err(|e| {
+                ValidatorError::Config(format!("invalid [peers_max_inbound] `{val}`: {e}"))
+            })?;
+            Some(parsed.min(peers_max))
+        } else {
+            None
+        };
+
+        let peer_private = if let Some(lines) = sections.get("peer_private") {
+            let val = parse_single_line("peer_private", lines)?;
+            parse_bool_flag(val, "peer_private")?
+        } else {
+            false
+        };
 
         let peer_addr =
             peer_addr.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
@@ -1004,6 +1048,9 @@ impl ValidatorConfig {
             debug_logfile,
             ssl_verify,
             peer_transport,
+            peers_max,
+            peers_max_inbound,
+            peer_private,
             validator_keys,
             node_public_key,
             node_private_key,
@@ -1078,8 +1125,31 @@ fn assign_port_role(
     }
 }
 
+struct ZeroizingIniSections(BTreeMap<String, Vec<String>>);
+
+impl std::ops::Deref for ZeroizingIniSections {
+    type Target = BTreeMap<String, Vec<String>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingIniSections {
+    fn drop(&mut self) {
+        for key in ["validation_seed", "validator_token"] {
+            if let Some(lines) = self.0.get_mut(key) {
+                for line in lines.iter_mut() {
+                    drop(Zeroizing::new(std::mem::take(line)));
+                }
+            }
+        }
+    }
+}
+
 fn parse_ini_sections(contents: &str) -> Result<BTreeMap<String, Vec<String>>, ValidatorError> {
-    let normalized = contents.replace("\r\n", "\n").replace('\r', "\n");
+    let step1 = Zeroizing::new(contents.replace("\r\n", "\n"));
+    let normalized = Zeroizing::new(step1.replace('\r', "\n"));
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut current_section: Option<String> = None;
 
@@ -1280,28 +1350,30 @@ fn parse_validator_token(lines: &[String]) -> Result<ValidatorKeysConfig, Valida
             "[validator_token] cannot be empty".to_owned(),
         ));
     }
-    let b64_joined: String = lines.iter().map(|s| s.trim()).collect();
-    let decoded = decode_base64(&b64_joined)
-        .map_err(|e| ValidatorError::Config(format!("invalid [validator_token] base64: {e}")))?;
-    let json_val: Value = serde_json::from_slice(&decoded)
+    let b64_joined: Zeroizing<String> = Zeroizing::new(lines.iter().map(|s| s.trim()).collect());
+    let decoded = Zeroizing::new(
+        decode_base64(&b64_joined)
+            .map_err(|e| ValidatorError::Config(format!("invalid [validator_token] base64: {e}")))?,
+    );
+    let mut json_val: Value = serde_json::from_slice(&decoded)
         .map_err(|e| ValidatorError::Config(format!("invalid [validator_token] JSON: {e}")))?;
-    let obj = json_val.as_object().ok_or_else(|| {
+    let obj = json_val.as_object_mut().ok_or_else(|| {
         ValidatorError::Config("[validator_token] JSON must be an object".to_owned())
     })?;
 
-    let sk_hex = obj
-        .get("validation_secret_key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ValidatorError::Config(
+    let sk_hex = match obj.remove("validation_secret_key") {
+        Some(Value::String(s)) => Zeroizing::new(s),
+        _ => {
+            return Err(ValidatorError::Config(
                 "[validator_token] missing string `validation_secret_key`".to_owned(),
-            )
-        })?;
-    let sk_bytes = hex::decode(sk_hex.trim()).map_err(|e| {
+            ));
+        }
+    };
+    let sk_bytes = Zeroizing::new(hex::decode(sk_hex.trim()).map_err(|e| {
         ValidatorError::Config(format!(
             "[validator_token] invalid hex validation_secret_key: {e}"
         ))
-    })?;
+    })?);
     let private_key = NodePrivateKey::from_slice(&sk_bytes).map_err(|e| {
         ValidatorError::Config(format!(
             "[validator_token] invalid 32-byte validation_secret_key: {e}"
@@ -1941,5 +2013,114 @@ reference_fee = 18446744073709551615\r\n";
                 "effective_quorum must be >= 1 for UNL size {n}"
             );
         }
+    }
+
+    #[test]
+    fn parses_peer_private_and_shielded_validator_topology() {
+        // Default is false.
+        let default_cfg = ValidatorConfig::from_ini_str("", Path::new(".")).unwrap();
+        assert!(!default_cfg.peer_private);
+
+        // Truthy values -> true.
+        for val in ["1", "true", "yes", "TRUE", "Yes"] {
+            let ini = format!("[peer_private]\n{val}\n");
+            let cfg = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
+            assert!(cfg.peer_private, "expected peer_private=true for `{val}`");
+        }
+
+        // Falsy values -> false.
+        for val in ["0", "false", "no", "FALSE", "No"] {
+            let ini = format!("[peer_private]\n{val}\n");
+            let cfg = ValidatorConfig::from_ini_str(&ini, Path::new(".")).unwrap();
+            assert!(!cfg.peer_private, "expected peer_private=false for `{val}`");
+        }
+
+        // Invalid value fails closed.
+        assert!(ValidatorConfig::from_ini_str("[peer_private]\nmaybe\n", Path::new(".")).is_err());
+
+        // `init --topology shielded-validator` generates validator-private with `[peer_private]\n1`.
+        let tmp_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/validator_unit_tmp")
+            .join(format!("shielded_peer_private_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let init_args = InitArgs::parse_from([
+            "--dir",
+            tmp_dir.to_str().unwrap(),
+            "--topology",
+            "shielded-validator",
+            "--force",
+        ])
+        .unwrap();
+        let summary = crate::init::run_init(&init_args).unwrap();
+        let val_node = summary
+            .nodes
+            .iter()
+            .find(|n| n.dir.ends_with("validator-private"))
+            .expect("shielded-validator must generate validator-private node");
+        let raw_cfg = fs::read_to_string(&val_node.config_path).unwrap();
+        // Docker service hostnames (`hub-1`, `hub-2`) don't resolve outside compose; substitute
+        // loopback IPs so `from_ini_str` parses the full generated config.
+        let resolvable_cfg = raw_cfg
+            .replace("hub-1 51235", "127.0.0.1 51235")
+            .replace("hub-2 51236", "127.0.0.1 51236");
+        let parsed = ValidatorConfig::from_ini_str(&resolvable_cfg, &val_node.dir).unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert!(
+            parsed.peer_private,
+            "shielded-validator validator-private config must parse with peer_private == true"
+        );
+        assert_eq!(parsed.ips_fixed.len(), 2);
+    }
+
+    #[test]
+    fn unlisted_port_sections_do_not_override_server_ports() {
+        // Case 1: `[port_rpc_admin_local]` removed from `[server]` while section remains in file;
+        // `rpc_addr` must stay None and `rpc_admin` must stay empty.
+        let rpc_removed_ini = "\
+[server]
+port_peer
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+
+[port_rpc_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 127.0.0.1
+protocol = http
+";
+        let cfg = ValidatorConfig::from_ini_str(rpc_removed_ini, Path::new(".")).unwrap();
+        assert_eq!(cfg.rpc_addr, None);
+        assert!(cfg.rpc_admin.is_empty());
+        assert_eq!(cfg.peer_addr, "127.0.0.1:51235".parse().unwrap());
+
+        // Case 2: `[server]` selects `port_rpc_public` (no admin) while `[port_rpc_admin_local]`
+        // remains in the file; `[port_rpc_admin_local]` must NOT overwrite `rpc_addr` or `rpc_admin`.
+        let rpc_public_only_ini = "\
+[server]
+port_rpc_public
+port_peer
+
+[port_rpc_public]
+port = 5006
+ip = 127.0.0.1
+protocol = http
+
+[port_rpc_admin_local]
+port = 5005
+ip = 127.0.0.1
+admin = 127.0.0.1
+protocol = http
+
+[port_peer]
+port = 51235
+ip = 127.0.0.1
+protocol = peer
+";
+        let cfg2 = ValidatorConfig::from_ini_str(rpc_public_only_ini, Path::new(".")).unwrap();
+        assert_eq!(cfg2.rpc_addr, Some("127.0.0.1:5006".parse().unwrap()));
+        assert!(cfg2.rpc_admin.is_empty());
     }
 }

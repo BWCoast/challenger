@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . .
 
-RUN cargo build --release -p xrpl-light-relay
+RUN cargo build --release --locked -p xrpl-light-relay
 
 FROM debian:bookworm-slim
 

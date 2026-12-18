@@ -3287,3 +3287,78 @@ fn amm_withdraw_all_uses_amm_asset_order_and_credits_xrp_before_reserve_check() 
         .unwrap()
         .is_some());
 }
+
+#[test]
+fn amm_withdraw_limit_lp_token_rejects_full_burn_when_other_asset_nonzero() {
+    let (gw_pk, gw_sk, gw) = keypair(81);
+    let (alice_pk, alice_sk, alice) = keypair(82);
+    let usd = Currency::from_iso("USD").unwrap();
+    let mut view = setup_ledger(
+        &[(gw, 1000 * XRP, 1), (alice, 5000 * XRP, 1)],
+        amm_rules(),
+    );
+    set_account_flags(&mut view, gw, ASF_DEFAULT_RIPPLE, &gw_pk, &gw_sk, 1);
+    trust_and_fund(
+        &mut view, alice, &alice_pk, &alice_sk, 1, gw, &gw_pk, &gw_sk, 2, usd, 10_000_000, 100_000,
+    );
+
+    // Create AMM with 100 XRP (1e8 drops) and 10_000 USD (1e4), trading_fee = 0 -> LPT = 1_000_000.
+    let (amm_acct, amm_kl, usd_issue, lpt_amt) = create_xrp_usd_amm(
+        &mut view,
+        alice,
+        &alice_pk,
+        &alice_sk,
+        100 * XRP,
+        10_000,
+        usd,
+        gw,
+        0,
+    );
+    let lp_cur = match lpt_amt.issue() {
+        Issue::Iou { currency, .. } => currency,
+        _ => unreachable!(),
+    };
+
+    let amm_acct_kl = Keylet::account(&amm_acct);
+    let xrp_before = view
+        .read(&amm_acct_kl)
+        .unwrap()
+        .unwrap()
+        .get_amount(&sf::BALANCE)
+        .unwrap()
+        .mantissa();
+    assert_eq!(xrp_before, 100 * XRP);
+
+    // With tfee=0, bal=10_000 USD, LPT=1_000_000, EPrice=100 LP/USD yields tok_calc == lpt_bal (100% burn).
+    // Because Asset 1 (100 XRP) is still non-zero, tfLimitLPToken must return tecAMM_BALANCE
+    // and preserve both the AMM and its pool balances.
+    let mut wd = base_tx(TransactionType::AMMWithdraw, alice, next_seq(&view, &alice), 10);
+    wd.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | TF_LIMIT_LP_TOKEN)
+        .unwrap();
+    wd.set_issue(sf::ASSET, Issue::Xrp).unwrap();
+    wd.set_issue(sf::ASSET2, usd_issue).unwrap();
+    wd.set_amount(sf::AMOUNT, STAmount::iou(1, 0, usd, gw).unwrap())
+        .unwrap();
+    wd.set_amount(sf::E_PRICE, STAmount::iou(100, 0, lp_cur, amm_acct).unwrap())
+        .unwrap();
+    assert_eq!(
+        apply(&mut view, &sign_tx(wd, &alice_pk, &alice_sk)).ter,
+        TER::TecAmmBalance
+    );
+
+    // AMM SLE, AMM account, XRP pool balance, and USD pool balance must all be preserved.
+    assert!(view.read(&amm_kl).unwrap().is_some());
+    let xrp_after = view
+        .read(&amm_acct_kl)
+        .unwrap()
+        .unwrap()
+        .get_amount(&sf::BALANCE)
+        .unwrap()
+        .mantissa();
+    assert_eq!(xrp_after, 100 * XRP);
+    let usd_line = view
+        .read(&Keylet::ripple_state(&amm_acct, &gw, &usd))
+        .unwrap()
+        .unwrap();
+    assert!(!usd_line.get_amount(&sf::BALANCE).unwrap().is_zero());
+}

@@ -6,8 +6,8 @@ use rustls::NamedGroup;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use xrpl_overlay::pq_tls::{
-    accept_pq_tls, accept_pq_tls_bound, build_classical_client_connector,
-    build_pq_client_connector, build_pq_server_acceptor, connect_pq_tls, connect_pq_tls_bound,
+    accept_pq_tls_bound, build_classical_client_connector, build_pq_client_connector,
+    build_pq_server_acceptor, connect_pq_tls_bound,
 };
 
 async fn run_handshake(
@@ -19,22 +19,23 @@ async fn run_handshake(
 
     let server_task = tokio::spawn(async move {
         let (sock, _) = listener.accept().await.unwrap();
-        let (mut tls, kx) = accept_pq_tls(&acceptor, sock).await.unwrap();
+        let (mut tls, kx, s_cookie) = accept_pq_tls_bound(&acceptor, sock).await.unwrap();
         let mut buf = [0u8; 16];
         let n = tls.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"xrpl-pq-ping");
         tls.write_all(b"xrpl-pq-pong").await.unwrap();
         tls.shutdown().await.unwrap();
-        kx
+        (kx, s_cookie)
     });
 
     let sock = TcpStream::connect(addr).await.unwrap();
-    let (mut tls, client_kx) = connect_pq_tls(&connector, sock).await.unwrap();
+    let (mut tls, client_kx, client_cookie) = connect_pq_tls_bound(&connector, sock).await.unwrap();
     tls.write_all(b"xrpl-pq-ping").await.unwrap();
     let mut buf = [0u8; 16];
     let n = tls.read(&mut buf).await.unwrap();
     assert_eq!(&buf[..n], b"xrpl-pq-pong");
-    let server_kx = server_task.await.unwrap();
+    let (server_kx, server_cookie) = server_task.await.unwrap();
+    assert_eq!(client_cookie, server_cookie);
     (client_kx, server_kx)
 }
 

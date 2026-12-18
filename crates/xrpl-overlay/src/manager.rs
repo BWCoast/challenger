@@ -1,9 +1,10 @@
 //! Async Tokio [`OverlayManager`] and [`OverlayHandle`] for P2P peer management,
 //! broadcasts, and ledger synchronization.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -182,6 +183,8 @@ impl OverlayConfig {
     }
 }
 
+type PendingIpCounts = Arc<StdMutex<HashMap<IpAddr, usize>>>;
+
 #[derive(Debug)]
 struct OverlayInner {
     config: OverlayConfig,
@@ -190,6 +193,7 @@ struct OverlayInner {
     table: Arc<RwLock<PeerTable>>,
     pings_sent: Arc<AtomicU64>,
     inbound_sem: Arc<Semaphore>,
+    pending_inbound_by_ip: PendingIpCounts,
     event_tx: OverlayEventSender,
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -241,6 +245,7 @@ impl OverlayManager {
             table,
             pings_sent: Arc::new(AtomicU64::new(0)),
             inbound_sem: Arc::new(Semaphore::new(max_pending_inbound)),
+            pending_inbound_by_ip: Arc::new(StdMutex::new(HashMap::new())),
             event_tx,
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
@@ -646,13 +651,23 @@ async fn run_accept_loop(
                             drop(stream);
                             break;
                         }
+                        let Some(ip_guard) = try_acquire_pending_ip(&inner, peer_addr.ip()) else {
+                            tracing::debug!(
+                                %peer_addr,
+                                "dropping inbound connection before handshake: per-IP pending cap reached"
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let Ok(permit) = Arc::clone(&inner.inbound_sem).try_acquire_owned() else {
+                            drop(ip_guard);
                             drop(stream);
                             continue;
                         };
                         let inner_conn = Arc::clone(&inner);
                         let handle = tokio::spawn(async move {
-                            handle_inbound_owned(inner_conn, stream, peer_addr, permit).await;
+                            handle_inbound_owned(inner_conn, stream, peer_addr, permit, ip_guard)
+                                .await;
                         });
                         // Prune completed join handles periodically so task list stays bounded.
                         let mut tasks = inner.tasks.lock().await;
@@ -746,6 +761,55 @@ impl Drop for AcceptingReservation {
     }
 }
 
+fn effective_max_pending_per_ip(config: &OverlayConfig) -> usize {
+    let max_pending_inbound = config.max_peers.clamp(8, 64);
+    if config.max_inbound_per_ip > 0 {
+        config
+            .max_inbound_per_ip
+            .min((max_pending_inbound / 2).max(1))
+    } else {
+        (max_pending_inbound / 4).clamp(2, 8)
+    }
+}
+
+struct PendingIpGuard {
+    inner: Option<(PendingIpCounts, IpAddr)>,
+}
+
+impl Drop for PendingIpGuard {
+    fn drop(&mut self) {
+        if let Some((pending, canonical_ip)) = self.inner.take() {
+            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = map.get_mut(&canonical_ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&canonical_ip);
+                }
+            }
+        }
+    }
+}
+
+fn try_acquire_pending_ip(inner: &OverlayInner, peer_ip: IpAddr) -> Option<PendingIpGuard> {
+    let canonical_ip = peer_ip.to_canonical();
+    if canonical_ip.is_loopback() {
+        return Some(PendingIpGuard { inner: None });
+    }
+    let cap = effective_max_pending_per_ip(&inner.config);
+    let mut map = inner
+        .pending_inbound_by_ip
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let current = map.get(&canonical_ip).copied().unwrap_or(0);
+    if current >= cap {
+        return None;
+    }
+    map.insert(canonical_ip, current + 1);
+    Some(PendingIpGuard {
+        inner: Some((Arc::clone(&inner.pending_inbound_by_ip), canonical_ip)),
+    })
+}
+
 fn redirect_addrs(table: &Arc<RwLock<PeerTable>>) -> Vec<SocketAddr> {
     let tbl = table.read().expect("peer table lock poisoned");
     tbl.by_id
@@ -760,6 +824,7 @@ async fn handle_inbound_owned(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     _permit: OwnedSemaphorePermit,
+    _ip_guard: PendingIpGuard,
 ) {
     if *inner.shutdown_tx.borrow() {
         return;
@@ -1471,5 +1536,46 @@ mod tests {
             p.shutdown().await;
         }
         hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pending_inbound_per_ip_cap_canonicalizes_and_frees_on_drop() {
+        let (pk, sk) = Seed::from_passphrase("pending-ip-cap")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut cfg = OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap());
+        cfg.max_inbound_per_ip = 2;
+        let (handle, _rx) = OverlayManager::start(cfg).await.unwrap();
+
+        let ip4: IpAddr = "203.0.113.10".parse().unwrap();
+        let ip6_mapped: IpAddr = "::ffff:203.0.113.10".parse().unwrap();
+        let other_ip: IpAddr = "203.0.113.11".parse().unwrap();
+
+        let g1 = try_acquire_pending_ip(&handle.inner, ip4).expect("first slot");
+        let g2 =
+            try_acquire_pending_ip(&handle.inner, ip6_mapped).expect("second slot same canonical");
+        assert!(
+            try_acquire_pending_ip(&handle.inner, ip4).is_none(),
+            "third pending handshake from same canonical IP must be rejected"
+        );
+        let g_other = try_acquire_pending_ip(&handle.inner, other_ip).expect("distinct IP allowed");
+
+        drop(g1);
+        let g3 = try_acquire_pending_ip(&handle.inner, ip4).expect("slot freed after drop");
+        drop(g2);
+        drop(g3);
+        drop(g_other);
+
+        assert!(
+            handle
+                .inner
+                .pending_inbound_by_ip
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "map entry must be cleaned up when counts return to zero"
+        );
+
+        handle.shutdown().await;
     }
 }

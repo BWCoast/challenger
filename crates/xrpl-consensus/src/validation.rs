@@ -16,6 +16,9 @@ use crate::trie::{LedgerHistory, LedgerTrie};
 
 /// Minimum serialized byte size accepted for a peer validation (`PeerImp.cpp:2466`).
 pub const MIN_VALIDATION_WIRE_BYTES: usize = 50;
+/// Maximum serialized byte size accepted for a peer validation (guards against oversized
+/// or non-signing-field-bloated `STValidation` messages).
+pub const MAX_VALIDATION_WIRE_BYTES: usize = 4096;
 
 /// Outcome of submitting a validation to [`ValidationTracker::add`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -296,6 +299,13 @@ impl SignedValidation {
                 MIN_VALIDATION_WIRE_BYTES
             )));
         }
+        if bytes.len() > MAX_VALIDATION_WIRE_BYTES {
+            return Err(ConsensusError::InvalidValidation(format!(
+                "validation too large: {} bytes (maximum {})",
+                bytes.len(),
+                MAX_VALIDATION_WIRE_BYTES
+            )));
+        }
         let obj = deserialize(bytes)?;
         Self::from_stobject_inner(obj, seen_time, sig_preverified, Some(bytes.to_vec()))
     }
@@ -321,6 +331,15 @@ impl SignedValidation {
         sig_preverified: bool,
         raw_bytes: Option<Vec<u8>>,
     ) -> Result<Self, ConsensusError> {
+        for (field, _) in stobject.iter() {
+            if !field.is_signing && *field != sf::SIGNATURE {
+                return Err(ConsensusError::InvalidValidation(format!(
+                    "unexpected non-signing field {}",
+                    field.name
+                )));
+            }
+        }
+
         let flags = stobject
             .get_u32(&sf::FLAGS)
             .ok_or_else(|| ConsensusError::InvalidValidation("missing sfFlags".to_owned()))?;
@@ -358,6 +377,13 @@ impl SignedValidation {
             Some(bytes) => bytes,
             None => serialize(&stobject)?,
         };
+        if raw_bytes.len() > MAX_VALIDATION_WIRE_BYTES {
+            return Err(ConsensusError::InvalidValidation(format!(
+                "validation too large: {} bytes (maximum {})",
+                raw_bytes.len(),
+                MAX_VALIDATION_WIRE_BYTES
+            )));
+        }
         let node_id = signer_pub_key.node_id();
         let consensus_hash = stobject.get_h256(&sf::CONSENSUS_HASH);
         let close_time = stobject.get_u32(&sf::CLOSE_TIME);
@@ -488,9 +514,37 @@ impl ValidationTracker {
         self.quorum_override = quorum;
     }
 
-    /// Updates Negative UNL membership.
+    /// Updates Negative UNL membership and reconciles `LedgerTrie` / `acquiring` eligibility.
     pub fn set_negative_unl(&mut self, negative: HashSet<[u8; 20]>) {
-        self.negative_unl = negative;
+        if self.negative_unl == negative {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.negative_unl, negative);
+        let changed: Vec<([u8; 20], u32, Hash256, bool)> = self
+            .current
+            .iter()
+            .filter_map(|(&node_id, val)| {
+                let was_neg = prev.contains(&node_id);
+                let is_neg = self.negative_unl.contains(&node_id);
+                if val.trusted && was_neg != is_neg {
+                    Some((
+                        node_id,
+                        val.ledger_seq,
+                        val.ledger_hash,
+                        val.is_full && !is_neg,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (node_id, seq, hash, should_include) in changed {
+            if should_include {
+                self.insert_trie_for(node_id, seq, hash, None);
+            } else {
+                self.remove_trie_for(node_id, seq, hash);
+            }
+        }
     }
 
     /// Updates trusted UNL membership (`added` / `removed`) and refreshes trie state.
@@ -570,7 +624,12 @@ impl ValidationTracker {
             if let Some(history) = self.build_history(&hash) {
                 for node_id in waiting_nodes {
                     if let Some(cur) = self.current.get(&node_id) {
-                        if cur.trusted && cur.ledger_seq == seq && cur.ledger_hash == hash {
+                        if cur.trusted
+                            && cur.is_full
+                            && !self.negative_unl.contains(&node_id)
+                            && cur.ledger_seq == seq
+                            && cur.ledger_hash == hash
+                        {
                             self.trie.insert(&history, 1);
                             self.last_ledger.insert(node_id, history.clone());
                         }
@@ -693,6 +752,14 @@ impl ValidationTracker {
             self.remove_trie_for(node_id, old_seq, old_hash);
         }
 
+        let eligible = !self.negative_unl.contains(&node_id)
+            && self.current.get(&node_id).is_some_and(|v| {
+                v.trusted && v.is_full && v.ledger_seq == new_seq && v.ledger_hash == new_hash
+            });
+        if !eligible {
+            return;
+        }
+
         if let Some(history) = self.build_history(&new_hash) {
             self.trie.insert(&history, 1);
             self.last_ledger.insert(node_id, history);
@@ -712,8 +779,6 @@ impl ValidationTracker {
             }
         }
         if let Some(history) = self.last_ledger.remove(&node_id) {
-            self.trie.remove(&history, 1);
-        } else if let Some(history) = self.build_history(&hash) {
             self.trie.remove(&history, 1);
         }
     }
@@ -790,13 +855,20 @@ impl ValidationTracker {
         self.acquiring.retain(|&(seq, hash), peers| {
             peers.retain(|node_id| {
                 self.current.get(node_id).is_some_and(|cur| {
-                    cur.trusted && cur.ledger_seq == seq && cur.ledger_hash == hash
+                    cur.trusted
+                        && cur.is_full
+                        && !self.negative_unl.contains(node_id)
+                        && cur.ledger_seq == seq
+                        && cur.ledger_hash == hash
                 })
             });
             !peers.is_empty()
         });
         self.last_ledger
             .retain(|node_id, _| self.current.contains_key(node_id));
+        self.seq_enforcers.retain(|node_id, _| {
+            self.current.contains_key(node_id) || self.trusted_unl.contains_key(node_id)
+        });
     }
 
     /// Returns voting validations for the exact ledger, excluding the Negative UNL.
@@ -820,22 +892,21 @@ impl ValidationTracker {
 
     /// Returns the number of trusted **full** validations for `ledger_hash`
     /// (excluding Negative UNL validators).
+    ///
+    /// When `ledger_hash` is registered in `known_ledgers`, only validations whose
+    /// `ledger_seq` matches the cryptographically committed `header.ledger_seq` are counted.
+    /// Otherwise, counts are grouped by `ledger_seq` and the largest consistent group is returned.
     #[must_use]
     pub fn trusted_full_count(&self, ledger_hash: &Hash256) -> usize {
-        let Some(map) = self.by_ledger.get(ledger_hash) else {
-            return 0;
-        };
-        map.iter()
-            .filter(|(node_id, val)| {
-                val.is_full
-                    && self.trusted_unl.contains_key(*node_id)
-                    && !self.negative_unl.contains(*node_id)
-            })
-            .count()
+        self.trusted_peer_full_count(ledger_hash, None)
     }
 
     /// Returns the number of trusted **full** peer validations for `ledger_hash`,
     /// excluding `self_id` when provided.
+    ///
+    /// When `ledger_hash` is registered in `known_ledgers`, only validations whose
+    /// `ledger_seq` matches the cryptographically committed `header.ledger_seq` are counted.
+    /// Otherwise, counts are grouped by `ledger_seq` and the largest consistent group is returned.
     #[must_use]
     pub fn trusted_peer_full_count(
         &self,
@@ -845,14 +916,29 @@ impl ValidationTracker {
         let Some(map) = self.by_ledger.get(ledger_hash) else {
             return 0;
         };
-        map.iter()
-            .filter(|(node_id, val)| {
-                self_id.is_none_or(|sid| *node_id != sid)
-                    && val.is_full
-                    && self.trusted_unl.contains_key(*node_id)
-                    && !self.negative_unl.contains(*node_id)
-            })
-            .count()
+        if let Some(expected_seq) = self.known_ledgers.get(ledger_hash).map(|h| h.ledger_seq) {
+            return map
+                .iter()
+                .filter(|(node_id, val)| {
+                    self_id.is_none_or(|sid| *node_id != sid)
+                        && val.is_full
+                        && val.ledger_seq == expected_seq
+                        && self.trusted_unl.contains_key(*node_id)
+                        && !self.negative_unl.contains(*node_id)
+                })
+                .count();
+        }
+        let mut counts_by_seq: HashMap<u32, usize> = HashMap::new();
+        for (node_id, val) in map {
+            if self_id.is_none_or(|sid| node_id != sid)
+                && val.is_full
+                && self.trusted_unl.contains_key(node_id)
+                && !self.negative_unl.contains(node_id)
+            {
+                *counts_by_seq.entry(val.ledger_seq).or_insert(0) += 1;
+            }
+        }
+        counts_by_seq.into_values().max().unwrap_or(0)
     }
 
     /// Returns `true` if `ledger_hash` has reached UNL quorum (`>= 80%`).
@@ -890,15 +976,28 @@ impl ValidationTracker {
         let acq_preempt = self
             .acquiring
             .iter()
-            .filter(|(&(acq_seq, acq_hash), peers)| {
-                acq_hash != curr_hash
+            .filter_map(|(&(acq_seq, acq_hash), peers)| {
+                let eligible_count = peers
+                    .iter()
+                    .filter(|node_id| {
+                        !self.negative_unl.contains(*node_id)
+                            && self.current.get(*node_id).is_some_and(|v| {
+                                v.trusted
+                                    && v.is_full
+                                    && v.ledger_seq == acq_seq
+                                    && v.ledger_hash == acq_hash
+                            })
+                    })
+                    .count();
+                (acq_hash != curr_hash
                     && q > 0
-                    && peers.len() >= q
+                    && eligible_count >= q
                     && (acq_seq == curr_lcl.ledger_seq
-                        || acq_seq > curr_lcl.ledger_seq.saturating_add(1))
+                        || acq_seq > curr_lcl.ledger_seq.saturating_add(1)))
+                .then_some((acq_seq, acq_hash, eligible_count))
             })
-            .max_by_key(|(&(seq, hash), peers)| (peers.len(), hash, seq))
-            .map(|(&(seq, hash), _)| (seq, hash));
+            .max_by_key(|&(seq, hash, count)| (count, hash, seq))
+            .map(|(seq, hash, _)| (seq, hash));
 
         // Only allow unacquired `acquiring` entries to preempt `curr_lcl` when UNL quorum
         // agrees on a same-sequence fork (`acq_seq == curr_seq`) or a ledger >= 2 ahead
@@ -1012,6 +1111,24 @@ impl ValidationTracker {
     #[must_use]
     pub const fn current_validations(&self) -> &HashMap<[u8; 20], SignedValidation> {
         &self.current
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn by_ledger_len(&self) -> usize {
+        self.by_ledger.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn by_seq_len(&self) -> usize {
+        self.by_seq.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn seq_enforcers_len(&self) -> usize {
+        self.seq_enforcers.len()
     }
 }
 
@@ -1574,5 +1691,239 @@ mod tests {
             .expect("preverified valid validation should parse");
         assert_eq!(parsed.ledger_seq, 42);
         assert_eq!(parsed.signer_pub_key, pk);
+    }
+
+    #[test]
+    fn partial_and_negative_unl_validations_never_enter_acquiring_or_preempt() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..5)
+            .map(|i| make_key(&format!("m5-preempt-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut tracker = ValidationTracker::new(unl.clone(), ConsensusParms::default());
+        assert_eq!(tracker.quorum(), 4);
+
+        let genesis = make_header(1, [0u8; 32], 100);
+        let l_curr = make_header(2, genesis.hash, 110);
+        let l_unacq_fork = make_header(2, genesis.hash, 120);
+        let l_known_fork = make_header(2, genesis.hash, 130);
+        tracker.register_ledger_header(genesis.clone());
+        tracker.register_ledger_header(l_curr.clone());
+
+        let now = 300u32;
+        // 4/5 partial (is_full = false) validations on an unacquired fork must NOT enter
+        // `acquiring` or trigger `acq_preempt` in `get_preferred`.
+        for (idx, (pk, sk)) in keys.iter().take(4).enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(2, l_unacq_fork.hash256(), now, false, idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
+        assert!(tracker.acquiring_ledgers().is_empty());
+        assert_eq!(tracker.get_preferred(&l_curr), None);
+
+        // Partial validations on a known fork must also NOT enter `trie` or swing preference.
+        let mut tracker_known = ValidationTracker::new(unl.clone(), ConsensusParms::default());
+        tracker_known.register_ledger_header(genesis.clone());
+        tracker_known.register_ledger_header(l_curr.clone());
+        tracker_known.register_ledger_header(l_known_fork.clone());
+        for (idx, (pk, sk)) in keys.iter().take(4).enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(2, l_known_fork.hash256(), now + 1, false, idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker_known.add(now + 1, v), ValStatus::Current);
+        }
+        assert_eq!(tracker_known.get_preferred(&l_curr), None);
+
+        // Place keys[0] on Negative UNL: with explicit quorum override 3,
+        // 2 active + 1 Negative-UNL must NOT enter `acquiring` or trigger preemption.
+        let mut tracker_neg = ValidationTracker::new(unl, ConsensusParms::default());
+        tracker_neg.register_ledger_header(genesis);
+        tracker_neg.register_ledger_header(l_curr.clone());
+        let mut neg = HashSet::new();
+        neg.insert(keys[0].0.node_id());
+        tracker_neg.set_negative_unl(neg);
+        tracker_neg.set_quorum_override(Some(3));
+
+        let l_unacq_fork2 = Hash256([0x77; 32]);
+        for (idx, (pk, sk)) in keys.iter().take(3).enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(2, l_unacq_fork2, now + 2, true, idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker_neg.add(now + 2, v), ValStatus::Current);
+        }
+        assert_eq!(
+            tracker_neg.acquiring_ledgers(),
+            vec![(2, l_unacq_fork2, 2)],
+            "Negative-UNL validator must not be stored in acquiring"
+        );
+        assert_eq!(
+            tracker_neg.get_preferred(&l_curr),
+            None,
+            "Negative-UNL validation must not count toward acq_preempt"
+        );
+
+        // A 3rd active full validation DOES meet quorum = 3 and triggers preemption; then
+        // moving keys[1] onto Negative UNL immediately withdraws preemption.
+        let v3 = SignedValidation::build_and_sign(
+            &make_payload(2, l_unacq_fork2, now + 2, true, 3),
+            &keys[3].0,
+            &keys[3].1,
+        )
+        .unwrap();
+        assert_eq!(tracker_neg.add(now + 2, v3), ValStatus::Current);
+        assert_eq!(tracker_neg.get_preferred(&l_curr), Some((2, l_unacq_fork2)));
+
+        let mut neg2 = HashSet::new();
+        neg2.insert(keys[0].0.node_id());
+        neg2.insert(keys[1].0.node_id());
+        tracker_neg.set_negative_unl(neg2);
+        assert_eq!(tracker_neg.get_preferred(&l_curr), None);
+    }
+
+    #[test]
+    fn partial_validation_after_full_removes_only_own_trie_support() {
+        let keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..2)
+            .map(|i| make_key(&format!("m5-remove-{i}"), KeyType::Secp256k1))
+            .collect();
+        let unl: Vec<NodePublicKey> = keys.iter().map(|(pk, _)| *pk).collect();
+        let mut tracker = ValidationTracker::new(unl, ConsensusParms::default());
+        let genesis = make_header(1, [0u8; 32], 100);
+        let l2 = make_header(2, genesis.hash, 110);
+        let l3 = make_header(3, l2.hash, 120);
+        let l4 = make_header(4, l3.hash, 130);
+        let l5 = make_header(5, l4.hash, 140);
+        tracker.register_ledger_header(genesis);
+        tracker.register_ledger_header(l2.clone());
+        tracker.register_ledger_header(l3.clone());
+        tracker.register_ledger_header(l4.clone());
+        tracker.register_ledger_header(l5.clone());
+
+        let now = 500u32;
+        // Both validators send full validation on l3.
+        for (idx, (pk, sk)) in keys.iter().enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(3, l3.hash256(), now, true, idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
+        assert_eq!(tracker.get_nodes_after(&l2, &l2.hash256()), 2);
+
+        // Validator 1 switches to partial on l4, then partial on l5: validator 0's support
+        // on l3 must remain intact (count == 1), never double-removed.
+        let p1 = SignedValidation::build_and_sign(
+            &make_payload(4, l4.hash256(), now + 1, false, 10),
+            &keys[1].0,
+            &keys[1].1,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now + 1, p1), ValStatus::Current);
+        assert_eq!(tracker.get_nodes_after(&l2, &l2.hash256()), 1);
+
+        let p2 = SignedValidation::build_and_sign(
+            &make_payload(5, l5.hash256(), now + 2, false, 11),
+            &keys[1].0,
+            &keys[1].1,
+        )
+        .unwrap();
+        assert_eq!(tracker.add(now + 2, p2), ValStatus::Current);
+        assert_eq!(tracker.get_nodes_after(&l2, &l2.hash256()), 1);
+    }
+
+    #[test]
+    fn expire_prunes_stale_untrusted_seq_enforcers_and_quorum_rejects_mismatched_seq() {
+        let trusted_keys: Vec<(NodePublicKey, NodePrivateKey)> = (0..3)
+            .map(|i| make_key(&format!("trusted-q-{i}"), KeyType::Ed25519))
+            .collect();
+        let unl: Vec<NodePublicKey> = trusted_keys.iter().map(|(pk, _)| *pk).collect();
+        let mut tracker = ValidationTracker::new(unl, ConsensusParms::default());
+        let genesis = make_header(1, [0u8; 32], 100);
+        let l2 = make_header(2, genesis.hash, 110);
+        tracker.register_ledger_header(genesis);
+        tracker.register_ledger_header(l2.clone());
+
+        let now = 500u32;
+        // 3 trusted validators send mismatched ledger_seq = 999 for known ledger l2 (seq = 2).
+        for (idx, (pk, sk)) in trusted_keys.iter().enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &make_payload(999, l2.hash256(), now, true, idx as u64),
+                pk,
+                sk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
+        assert_eq!(tracker.trusted_full_count(&l2.hash256()), 0);
+        assert!(!tracker.is_quorum_met(&l2.hash256()));
+
+        // Untrusted validations added directly to tracker must have their seq_enforcers pruned on expire.
+        for i in 0..10 {
+            let (upk, usk) = make_key(&format!("untrusted-prune-{i}"), KeyType::Ed25519);
+            let v = SignedValidation::build_and_sign(
+                &make_payload(2, l2.hash256(), now, true, 100 + i as u64),
+                &upk,
+                &usk,
+            )
+            .unwrap();
+            assert_eq!(tracker.add(now, v), ValStatus::Current);
+        }
+        assert_eq!(tracker.seq_enforcers_len(), 13);
+
+        // Expire after TTL: untrusted entries are pruned from current and seq_enforcers,
+        // while trusted validators remain tracked.
+        let after_ttl = now + ConsensusParms::default().validation_set_expires_s + 10;
+        tracker.expire(after_ttl, None, None);
+        assert!(tracker.current_validations().is_empty());
+        assert_eq!(tracker.seq_enforcers_len(), 3);
+    }
+
+    #[test]
+    fn rejects_oversized_and_unexpected_non_signing_field_validation() {
+        let (pk, sk) = make_key("med02-val", KeyType::Ed25519);
+        let base = SignedValidation::build_and_sign(
+            &make_payload(10, Hash256([0x11; 32]), 500, true, 1),
+            &pk,
+            &sk,
+        )
+        .unwrap();
+
+        // 1. Unexpected non-signing field (e.g., sfTxnSignature) injected after signing must be rejected
+        //    even though the VAL\0 signature over signing fields still verifies.
+        let mut bloated = base.stobject.clone();
+        bloated
+            .set_vl(sf::TXN_SIGNATURE, vec![0xAA; 64])
+            .unwrap();
+        let bloated_bytes = serialize(&bloated).unwrap();
+        assert!(bloated_bytes.len() <= MAX_VALIDATION_WIRE_BYTES);
+        let err = SignedValidation::from_bytes(&bloated_bytes, 500).unwrap_err();
+        assert!(
+            err.to_string().contains("unexpected non-signing field"),
+            "unexpected error: {err}"
+        );
+        let err_obj = SignedValidation::from_stobject(bloated, 500).unwrap_err();
+        assert!(
+            err_obj.to_string().contains("unexpected non-signing field"),
+            "unexpected error: {err_obj}"
+        );
+
+        // 2. Wire bytes exceeding MAX_VALIDATION_WIRE_BYTES must be rejected before deserialization.
+        let mut oversized = base.to_bytes().to_vec();
+        oversized.resize(MAX_VALIDATION_WIRE_BYTES + 1, 0u8);
+        let err_big = SignedValidation::from_bytes(&oversized, 500).unwrap_err();
+        assert!(
+            err_big.to_string().contains("validation too large"),
+            "unexpected error: {err_big}"
+        );
     }
 }

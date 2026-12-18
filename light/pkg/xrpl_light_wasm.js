@@ -177,7 +177,7 @@ export class LightVerifier {
     }
     /**
      * Decodes a compact `0x04` proposal payload, verifies its `PRP\0` signature locally in WASM,
-     * checks UNL membership, and updates live consensus round convergence state.
+     * checks UNL membership and `close_time` freshness, and updates live consensus round convergence state.
      * @param {Uint8Array | number[]} bytes
      * @returns {string}
      */
@@ -314,8 +314,35 @@ export class LightVerifier {
         }
     }
     /**
+     * Hex wrapper around [`Self::verify_validation_bytes_at`].
+     * @param {string} raw_hex
+     * @param {number} now_ripple_epoch
+     * @returns {string}
+     */
+    verify_validation_at(raw_hex, now_ripple_epoch) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val2 = +now_ripple_epoch;
+            const ptr0 = passStringToWasm0(raw_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lightverifier_verify_validation_at(this.__wbg_ptr, ptr0, len0, val2);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
-     * checks UNL membership, and updates quorum state.
+     * checks UNL membership and wall-clock `SigningTime` freshness, and updates quorum state.
      * @param {Uint8Array | number[]} bytes
      * @returns {string}
      */
@@ -337,6 +364,35 @@ export class LightVerifier {
             return getStringFromWasm0(ptr2, len2);
         } finally {
             wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
+     * enforces `±300s` `SigningTime` clock-skew bounds against `now_ripple_epoch`, checks UNL
+     * membership, and updates quorum state.
+     * @param {Uint8Array | number[]} raw
+     * @param {number} now_ripple_epoch
+     * @returns {string}
+     */
+    verify_validation_bytes_at(raw, now_ripple_epoch) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const val2 = +now_ripple_epoch;
+            const ptr0 = passArray8ToWasm0(raw, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.lightverifier_verify_validation_bytes_at(this.__wbg_ptr, ptr0, len0, val2);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
     }
 }
@@ -589,6 +645,10 @@ function __wbg_get_imports() {
         },
         __wbg_node_86166ff8ce1f2002: function(arg0) {
             const ret = arg0.node;
+            return ret;
+        },
+        __wbg_now_e3f5602b88474473: function() {
+            const ret = Date.now();
             return ret;
         },
         __wbg_process_91f425a63f58e399: function(arg0) {

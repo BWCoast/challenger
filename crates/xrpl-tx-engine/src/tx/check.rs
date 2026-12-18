@@ -18,8 +18,8 @@ use crate::flags::{
 use crate::helpers::{
     account_funds, account_reserve_apply, can_mpt_transfer, check_destination_and_tag,
     direct_send_no_fee, has_expired, is_frozen, is_global_frozen, is_mpt_authorized, is_mpt_frozen,
-    is_mpt_global_frozen, is_pseudo_account, mpt_transfer_rate, read_account, trust_create,
-    xrp_liquid_apply, FreezeHandling, TrustCreateParams, QUALITY_ONE,
+    is_mpt_global_frozen, is_pseudo_account, mpt_transfer_rate, read_account,
+    trust_create_sponsored, xrp_liquid_apply, FreezeHandling, TrustCreateParams, QUALITY_ONE,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -610,14 +610,33 @@ impl Transactor for CheckCash {
                                 let Some(sle_dst) = psb.peek(&Keylet::account(&acct))? else {
                                     return Ok(TER::TecFailedProcessing);
                                 };
-                                let reserve = account_reserve_apply(&psb, &sle_dst, 1);
-                                if ctx.pre_fee_balance < reserve {
-                                    return Ok(TER::TecNoLineInsufReserve);
+                                let sponsor = effective_tx_reserve_sponsor(ctx.tx, &sle_dst);
+                                if sponsor.is_some() {
+                                    let ter = check_new_object_reserve_in_view(
+                                        &psb,
+                                        ctx.tx,
+                                        ctx.pre_fee_balance,
+                                        &sle_dst,
+                                        sponsor.as_ref(),
+                                        1,
+                                    )?;
+                                    if !ter.is_tes_success() {
+                                        return Ok(if ter == TER::TecInsufficientReserve {
+                                            TER::TecNoLineInsufReserve
+                                        } else {
+                                            ter
+                                        });
+                                    }
+                                } else {
+                                    let reserve = account_reserve_apply(&psb, &sle_dst, 1);
+                                    if ctx.pre_fee_balance < reserve {
+                                        return Ok(TER::TecNoLineInsufReserve);
+                                    }
                                 }
                                 let zero_bal = STAmount::zero_iou(currency, AccountId::NO_ACCOUNT)?;
                                 let zero_lim = STAmount::zero_iou(currency, acct)?;
                                 let no_ripple = !sle_dst.is_flag(LSF_DEFAULT_RIPPLE);
-                                let ter = trust_create(
+                                let ter = trust_create_sponsored(
                                     &mut psb,
                                     &TrustCreateParams {
                                         src: deliver_issuer,
@@ -632,6 +651,7 @@ impl Transactor for CheckCash {
                                         quality_in: 0,
                                         quality_out: 0,
                                     },
+                                    sponsor.as_ref(),
                                 )?;
                                 if !ter.is_tes_success() {
                                     return Ok(ter);
@@ -841,5 +861,215 @@ impl Transactor for CheckCancel {
         ctx.view.erase(check_k.key, sle_check)?;
 
         Ok(TER::TesSuccess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::amendments::Rules;
+    use crate::fees::FeeSettings;
+    use crate::flags::ApplyFlags;
+    use crate::helpers::create_account_root;
+    use crate::apply_transaction;
+    use crate::transactor::SPF_SPONSOR_RESERVE;
+    use crate::view::OpenView;
+    use xrpl_codec::{sign_transaction, TransactionType};
+    use xrpl_crypto::{KeyType, PublicKey, SecretKey, Seed};
+
+    fn acct(tag: u8) -> (PublicKey, SecretKey, AccountId) {
+        let seed = Seed::from_passphrase(&format!("check-spon-{tag}"));
+        let (apk, ask) = seed.derive_account_keypair(KeyType::Secp256k1).unwrap();
+        let id = apk.account_id();
+        (apk.0, ask.as_secret_key().clone(), id)
+    }
+
+    fn apply_tx(
+        view: &mut OpenView,
+        sender: AccountId,
+        pk: &PublicKey,
+        sk: &SecretKey,
+        mut tx: STObject,
+    ) -> TER {
+        let seq = read_account(view, &sender)
+            .unwrap()
+            .unwrap()
+            .get_u32(&sf::SEQUENCE)
+            .unwrap();
+        tx.set_account(sf::ACCOUNT, sender).unwrap();
+        tx.set_u32(sf::SEQUENCE, seq).unwrap();
+        tx.set_amount(sf::FEE, STAmount::xrp(10).unwrap()).unwrap();
+        sign_transaction(&mut tx, pk, sk).unwrap();
+        apply_transaction(view, tx, ApplyFlags::NONE).unwrap().ter
+    }
+
+    #[test]
+    fn sponsored_check_cash_iou_sets_side_sponsor_and_adjusts_counts() {
+        let (issuer_pk, issuer_sk, issuer) = acct(1);
+        let (sender_pk, sender_sk, sender) = acct(2);
+        let (recip_pk, recip_sk, recip) = acct(3);
+        let (sponsor_pk, sponsor_sk, sponsor) = acct(4);
+
+        let rules = Rules::from_ids([feature_ids::SPONSOR]);
+        let mut view = OpenView::genesis(rules, FeeSettings::default(), false);
+        view.header_mut().ledger_seq = 2;
+        let start = 200_000_000u64;
+        for id in [issuer, sender, recip, sponsor] {
+            view.raw_insert(
+                Keylet::account(&id).key,
+                &create_account_root(id, start, 1).unwrap(),
+            )
+            .unwrap();
+        }
+        // Enable DefaultRipple on issuer so sender -> issuer -> recip IOU check payment can ripple.
+        let mut issuer_sle = read_account(&view, &issuer).unwrap().unwrap();
+        issuer_sle
+            .set_u32(sf::FLAGS, LSF_DEFAULT_RIPPLE)
+            .unwrap();
+        view.raw_replace(Keylet::account(&issuer).key, &issuer_sle)
+            .unwrap();
+
+        let usd = Currency::from_iso("USD").unwrap();
+        // Sender sets trustline to issuer and receives 100 USD.
+        let mut ts = STObject::new();
+        ts.set_u16(sf::TRANSACTION_TYPE, TransactionType::TrustSet.as_u16())
+            .unwrap();
+        ts.set_amount(
+            sf::LIMIT_AMOUNT,
+            STAmount::iou_from_u64(1_000, 0, false, usd, issuer).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(apply_tx(&mut view, sender, &sender_pk, &sender_sk, ts), TER::TesSuccess);
+
+        let mut pay = STObject::new();
+        pay.set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment.as_u16())
+            .unwrap();
+        pay.set_account(sf::DESTINATION, sender).unwrap();
+        pay.set_amount(
+            sf::AMOUNT,
+            STAmount::iou_from_u64(100, 0, false, usd, issuer).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(apply_tx(&mut view, issuer, &issuer_pk, &issuer_sk, pay), TER::TesSuccess);
+
+        // Sender creates a 50 USD Check for recip.
+        let sender_seq = read_account(&view, &sender)
+            .unwrap()
+            .unwrap()
+            .get_u32(&sf::SEQUENCE)
+            .unwrap();
+        let check_k = Keylet::check_entry(&sender, sender_seq);
+        let mut chk = STObject::new();
+        chk.set_u16(sf::TRANSACTION_TYPE, TransactionType::CheckCreate.as_u16())
+            .unwrap();
+        chk.set_account(sf::DESTINATION, recip).unwrap();
+        chk.set_amount(
+            sf::SEND_MAX,
+            STAmount::iou_from_u64(50, 0, false, usd, issuer).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(apply_tx(&mut view, sender, &sender_pk, &sender_sk, chk), TER::TesSuccess);
+
+        // Clamp recip to base reserve + 10 drops fee (cannot pay 1-object trustline reserve).
+        let base_res = view.fees().reserve_base_drops;
+        let mut recip_sle = read_account(&view, &recip).unwrap().unwrap();
+        recip_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(base_res + 10).unwrap())
+            .unwrap();
+        view.raw_replace(Keylet::account(&recip).key, &recip_sle)
+            .unwrap();
+
+        let mut cash_plain = STObject::new();
+        cash_plain
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::CheckCash.as_u16())
+            .unwrap();
+        cash_plain.set_h256(sf::CHECK_ID, check_k.key).unwrap();
+        cash_plain
+            .set_amount(
+                sf::AMOUNT,
+                STAmount::iou_from_u64(50, 0, false, usd, issuer).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            apply_tx(&mut view, recip, &recip_pk, &recip_sk, cash_plain.clone()),
+            TER::TecNoLineInsufReserve
+        );
+
+        // Grant reserve sponsorship for 1 object; check sponsor reserve check first.
+        let mut grant = STObject::new();
+        grant
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::SponsorshipSet.as_u16())
+            .unwrap();
+        grant.set_account(sf::SPONSEE, recip).unwrap();
+        grant.set_i32(sf::REMAINING_OWNER_COUNT_DELTA, 1).unwrap();
+        assert_eq!(
+            apply_tx(&mut view, sponsor, &sponsor_pk, &sponsor_sk, grant),
+            TER::TesSuccess
+        );
+
+        let spon_req = view.fees().account_reserve(2, 1); // agreement + recip trustline
+        let mut spon_sle = read_account(&view, &sponsor).unwrap().unwrap();
+        spon_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(spon_req - 1).unwrap())
+            .unwrap();
+        view.raw_replace(Keylet::account(&sponsor).key, &spon_sle)
+            .unwrap();
+        let mut recip_sle = read_account(&view, &recip).unwrap().unwrap();
+        recip_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(base_res + 10).unwrap())
+            .unwrap();
+        view.raw_replace(Keylet::account(&recip).key, &recip_sle)
+            .unwrap();
+
+        let mut cash_spon = cash_plain;
+        cash_spon.set_account(sf::SPONSOR, sponsor).unwrap();
+        cash_spon
+            .set_u32(sf::SPONSOR_FLAGS, SPF_SPONSOR_RESERVE)
+            .unwrap();
+        assert_eq!(
+            apply_tx(&mut view, recip, &recip_pk, &recip_sk, cash_spon.clone()),
+            TER::TecNoLineInsufReserve
+        );
+
+        // Fund sponsor to exact reserve requirement; sponsored CheckCash succeeds and sets
+        // LOW_SPONSOR / HIGH_SPONSOR and updates sponsored owner counts.
+        let mut spon_sle = read_account(&view, &sponsor).unwrap().unwrap();
+        spon_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(spon_req).unwrap())
+            .unwrap();
+        view.raw_replace(Keylet::account(&sponsor).key, &spon_sle)
+            .unwrap();
+        let mut recip_sle = read_account(&view, &recip).unwrap().unwrap();
+        recip_sle
+            .set_amount(sf::BALANCE, STAmount::xrp(base_res + 10).unwrap())
+            .unwrap();
+        view.raw_replace(Keylet::account(&recip).key, &recip_sle)
+            .unwrap();
+
+        assert_eq!(
+            apply_tx(&mut view, recip, &recip_pk, &recip_sk, cash_spon),
+            TER::TesSuccess
+        );
+
+        let tl = view
+            .read(&Keylet::ripple_state(&recip, &issuer, &usd))
+            .unwrap()
+            .unwrap();
+        let sponsor_field = if recip < issuer {
+            sf::LOW_SPONSOR
+        } else {
+            sf::HIGH_SPONSOR
+        };
+        assert_eq!(tl.get_account(&sponsor_field), Some(sponsor));
+        let recip_after = read_account(&view, &recip).unwrap().unwrap();
+        assert_eq!(recip_after.get_u32(&sf::OWNER_COUNT), Some(1));
+        assert_eq!(recip_after.get_u32(&sf::SPONSORED_OWNER_COUNT), Some(1));
+        let spon_after = read_account(&view, &sponsor).unwrap().unwrap();
+        assert_eq!(spon_after.get_u32(&sf::SPONSORING_OWNER_COUNT), Some(1));
+        let agree = view
+            .read(&Keylet::sponsorship(&sponsor, &recip))
+            .unwrap()
+            .unwrap();
+        assert!(!agree.contains(&sf::REMAINING_OWNER_COUNT));
     }
 }

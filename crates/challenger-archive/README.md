@@ -2,7 +2,7 @@
 
 **Immutable Rust + Cloudflare R2 full-history XRPL archive & state engine** — serving 13+ years of XRPL Mainnet history (Genesis `#32,570` Jan 2013 → live tip `#108.8M+`, `5.34B+` transactions) from **~2.08 TB** on zero-egress object storage (`~$31/mo`), with **100% Clio historical RPC parity (`29/29`)** and no 15–30 TB database cluster.
 
-- **Public Archive & Integration Guide:** [https://archive.challenger.sh](https://archive.challenger.sh)
+- **Public Archive & Integration Guide:** [https://archive.lukejudges.com](https://archive.lukejudges.com)
 - **Live Public RPC / WebSocket:** `https://mesh.lukejudges.com/rpc` · `wss://mesh.lukejudges.com`
 - **Reference Rust Reader:** [`crates/xrpl-light-relay/src/lakehouse.rs`](../xrpl-light-relay/src/lakehouse.rs)
 
@@ -40,8 +40,8 @@ Measured head-to-head over persistent HTTPS keep-alive across 2013 Genesis `#32,
 Set R2/S3 credentials (`R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`) or pass `--local-dir <DIR>` for local staging.
 
 ```bash
-# 1. Zero-trust mirror from https://archive.challenger.sh (verifies LWR\0 + parent_hash locally)
-challenger-archive --from-archive https://archive.challenger.sh \
+# 1. Zero-trust mirror from https://archive.lukejudges.com (verifies LWR\0 + parent_hash locally)
+challenger-archive --from-archive https://archive.lukejudges.com \
   --from 32570 --to 108800000 --pack-size 1000 --workers 10
 
 # 2. Stream & verify directly from xrpla bundles into R2

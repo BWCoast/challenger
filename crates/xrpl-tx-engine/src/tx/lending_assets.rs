@@ -1305,10 +1305,25 @@ pub(crate) fn mptoken_holder_create(
     mpt_id: &[u8; 24],
     account: &AccountId,
 ) -> Result<TER, TxEngineError> {
+    mptoken_holder_create_sponsored(view, prior_balance, mpt_id, account, None)
+}
+
+/// Sponsored variant of [`mptoken_holder_create`]. When `sponsor` is `Some`,
+/// skips the holder's own reserve check (the caller already verified the sponsor's
+/// reserve and agreement), records `sfSponsor`, and updates owner counts via
+/// [`crate::tx::sponsor::adjust_owner_count_sponsored`].
+pub(crate) fn mptoken_holder_create_sponsored(
+    view: &mut dyn ApplyView,
+    prior_balance: u64,
+    mpt_id: &[u8; 24],
+    account: &AccountId,
+    sponsor: Option<&AccountId>,
+) -> Result<TER, TxEngineError> {
     let Some(acct) = read_account(view, account)? else {
         return Ok(TER::TecInternal);
     };
-    if crate::tx::sponsor::effective_owner_count(&acct) >= 2
+    if sponsor.is_none()
+        && crate::tx::sponsor::effective_owner_count(&acct) >= 2
         && prior_balance < crate::helpers::account_reserve_apply(view, &acct, 1)
     {
         return Ok(TER::TecInsufficientReserve);
@@ -1334,8 +1349,11 @@ pub(crate) fn mptoken_holder_create(
     tok.set_account(sf::ACCOUNT, *account)?;
     tok.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(*mpt_id))?;
     tok.set_u64(sf::OWNER_NODE, page)?;
+    if let Some(sp) = sponsor {
+        tok.set_account(sf::SPONSOR, *sp)?;
+    }
     view.insert(tok_k.key, tok)?;
-    crate::directory::adjust_owner_count(view, account, 1)?;
+    crate::tx::sponsor::adjust_owner_count_sponsored(view, account, sponsor, 1)?;
     Ok(TER::TesSuccess)
 }
 

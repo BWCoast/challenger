@@ -3,22 +3,22 @@
 # Works With or Without Docker · Zero Open Ports · Zero Home IP Exposure · Self-Healing
 #
 # Quick start (24/7 persistent background service — survives closing terminal & reboots):
-#   curl -fsSL https://challenger.sh/install-relay.sh | bash
+#   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash
 #
 # Optional custom label / region (note: env vars go on `bash`, not `curl`):
-#   curl -fsSL https://challenger.sh/install-relay.sh | CHALLENGER_LABEL="My Mac Mini" CHALLENGER_REGION=us-east bash
+#   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | CHALLENGER_LABEL="My Mac Mini" CHALLENGER_REGION=us-east bash
 #
 # Force native (non-Docker) mode (also selected automatically if Docker is unavailable):
-#   curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --native
+#   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --native
 #
 # Check live status & tunnel URL:
-#   curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --status
+#   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --status
 #
 # Stop & remove:
-#   curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --stop
+#   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop
 #
 # Foreground mode (Ctrl-C stops):
-#   curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --foreground
+#   curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --foreground
 set -euo pipefail
 
 DAEMON=1
@@ -60,8 +60,8 @@ RAW_LABEL="${CHALLENGER_LABEL:-}"
 LABEL=$(sanitize_json "${RAW_LABEL:-Community Relay}")
 [ -z "$LABEL" ] && LABEL="Community Relay"
 
-REGISTER_URL="${CHALLENGER_REGISTER_URL:-https://challenger.sh/api/mesh/register}"
-LAKEHOUSE_URL="${LAKEHOUSE_PUBLIC_URL:-https://archive.challenger.sh}"
+REGISTER_URL="${CHALLENGER_REGISTER_URL:-https://challenger.lukejudges.com/api/mesh/register}"
+LAKEHOUSE_URL="${LAKEHOUSE_PUBLIC_URL:-https://archive.lukejudges.com}"
 MAX_BANDWIDTH_MBPS="${CHALLENGER_MAX_BANDWIDTH_MBPS:-10}"
 NET="challenger-mesh-net"
 RELAY_CTR="challenger-community-relay"
@@ -600,8 +600,8 @@ EOF
   else
     echo "  Relay starting in background (logs: ${NATIVE_LOG_FILE})."
   fi
-  echo "  Check status: curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --status"
-  echo "  Stop anytime: curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --stop"
+  echo "  Check status: curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --status"
+  echo "  Stop anytime: curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop"
   exit 0
 }
 
@@ -686,7 +686,7 @@ if ! docker run -d \
   --max-global-proofs-per-min 1200 \
   --max-inflight-proofs 32 \
   --allowed-origin https://light.lukejudges.com \
-  --allowed-origin https://challenger.sh \
+  --allowed-origin https://challenger.lukejudges.com \
   --trust-cf-headers >/dev/null 2>&1; then
   echo "Docker relay container failed to start — automatically falling back to Native (Non-Docker) mode..."
   stop_docker
@@ -832,8 +832,8 @@ if [ "$DAEMON" = "1" ]; then
   fi
   echo ""
   echo "  Live in 24/7 persistent mode! Your relay now serves real XRPL Mesh traffic."
-  echo "  Check status: curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --status"
-  echo "  Stop anytime: curl -fsSL https://challenger.sh/install-relay.sh | bash -s -- --stop"
+  echo "  Check status: curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --status"
+  echo "  Stop anytime: curl -fsSL https://challenger.lukejudges.com/install-relay.sh | bash -s -- --stop"
   exit 0
 fi
 

@@ -1005,7 +1005,12 @@ async fn process_buffered_frames(
         }
         let decoded = match try_decode_frame(read_buf) {
             Ok(Some(frame)) => frame,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                if read_buf.is_empty() && read_buf.capacity() > 1024 * 1024 {
+                    *read_buf = BytesMut::with_capacity(64 * 1024);
+                }
+                return Ok(());
+            }
             Err(e) => return Err(format!("frame error: {e}")),
         };
 

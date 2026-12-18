@@ -1,6 +1,7 @@
 //! `LoanPay` (`ttLOAN_PAY = 84`).
 //!
-//! Repay a loan using the post-cleanup devnet rules.
+//! Repay a loan. fixCleanup3_1_3 and fixCleanup3_2_0 are honoured: with either off,
+//! the legacy rippled behaviour (payment factor, rounding, overpayment, fee cap) applies.
 use xrpl_codec::{sf, Issue, RoundingMode, STAmount, STObject};
 use xrpl_crypto::{AccountId, Hash256};
 
@@ -22,12 +23,13 @@ use super::lending_assets::{
     adjust_vault_balances, asset_issuer, associate_asset_fields, associate_broker_asset,
     broker_keylet, check_deep_frozen, check_frozen_asset, credit_to_posterior_available_scale,
     credit_to_posterior_broker_cover_scale, direct_send_no_fee_mpt, is_payment_late, loan_keylet,
-    max_mpt_amount, minimum_broker_cover, number_field, number_power as power, require_auth,
-    round_to_asset_scale, scale_of, set_number_field, tenth_bips_of_value, vault_asset,
-    vault_keylet, vault_scale, vault_version, AuthType, VaultBalanceChange, LOAN_NUMBER_FIELDS,
-    LSF_LOAN_IMPAIRED, VAULT_NUMBER_FIELDS,
+    max_mpt_amount, minimum_broker_cover, number_field, require_auth, round_to_asset_scale,
+    scale_of, set_number_field, tenth_bips_of_value, vault_asset, vault_keylet, vault_scale,
+    vault_version, AuthType, VaultBalanceChange, LOAN_NUMBER_FIELDS, LSF_LOAN_IMPAIRED,
+    VAULT_NUMBER_FIELDS,
 };
 use super::lending_manage::{set_u32_default, unimpair_loan};
+use super::lending_set::payment_factor;
 use super::vault::VaultVersion;
 
 const OVERPAYMENT: u32 = 0x0001_0000;
@@ -141,7 +143,9 @@ impl Transactor for LoanPay {
             }
             let amount = Number::from_amount(&amount);
             let mode = if flags & OVERPAYMENT != 0 { UP } else { DOWN };
-            if amount >= periodic.mul_round(n(MAX_PAYMENTS as i64), mode).ok()? {
+            if ctx.view.rules().enabled(&feature_ids::FIX_CLEANUP3_1_3)
+                && amount >= periodic.mul_round(n(MAX_PAYMENTS as i64), mode).ok()?
+            {
                 return Some(MAX_PAYMENTS / PAYMENTS_PER_FEE);
             }
             let payments = amount
@@ -590,6 +594,9 @@ struct Schedule {
     scale: i32,
     rate: Number,
     management_rate: u32,
+    /// fixCleanup3_2_0: stabilized payment factor, up/down target rounding and
+    /// the exact-principal pin on overpayment. Off = rippled's legacy behaviour.
+    fix_3_2_0: bool,
 }
 
 impl Schedule {
@@ -598,30 +605,9 @@ impl Schedule {
     }
 
     fn factor(&self, count: u32) -> Result<Number, TxEngineError> {
-        let product = self.rate.mul_round(n(i64::from(count)), NEAR)?;
-        // Avoid cancellation in (1 + r)^n - 1 when n*r is tiny.
-        let base = n(1).add_round(self.rate, NEAR)?;
-        let growth = if product < Number::new(1, -9)? {
-            let mut term = product;
-            let mut sum = term;
-            for k in 1..count {
-                term = term
-                    .mul_round(self.rate, NEAR)?
-                    .mul_round(n(i64::from(count - k)), NEAR)?
-                    .div_round(n(i64::from(k + 1)), NEAR)?;
-                let next = sum.add_round(term, NEAR)?;
-                if next == sum {
-                    break;
-                }
-                sum = next;
-            }
-            sum
-        } else {
-            power(base, count)?.sub_round(n(1), NEAR)?
-        };
-        self.rate
-            .mul_round(n(1).add_round(growth, NEAR)?, NEAR)?
-            .div_round(growth, NEAR)
+        // Same formula LoanSet uses (rippled computePaymentFactor), including the
+        // pre-fixCleanup3_2_0 direct `(1 + r)^n - 1` form.
+        payment_factor(self.rate, count, self.fix_3_2_0)
     }
 
     fn principal(&self, payment: Number, count: u32) -> Result<Number, TxEngineError> {
@@ -679,13 +665,20 @@ impl Schedule {
         let target = self.theoretical(payment, count - 1)?;
         let zero = Number::ZERO;
         let old_interest = old.interest()?;
+        // fixCleanup3_2_0 rounds the target principal up and interest down;
+        // before it, both use the ambient (to-nearest) mode.
+        let (principal_mode, interest_mode) = if self.fix_3_2_0 {
+            (UP, DOWN)
+        } else {
+            (NEAR, NEAR)
+        };
         let mut principal = old
             .principal
-            .sub_round(self.round(target.principal, UP)?, NEAR)?
+            .sub_round(self.round(target.principal, principal_mode)?, NEAR)?
             .max(zero)
             .min(old.principal);
         let mut interest = old_interest
-            .sub_round(self.round(target.interest()?, DOWN)?, NEAR)?
+            .sub_round(self.round(target.interest()?, interest_mode)?, NEAR)?
             .max(zero)
             .min(cap.sub_round(principal, NEAR)?.max(zero))
             .min(old_interest);
@@ -762,9 +755,28 @@ impl Schedule {
         let f_error = old.fee.sub_round(theoretical_old.fee, NEAR)?;
         let errors = p_error.add_round(i_error, NEAR)?.add_round(f_error, NEAR)?;
         let theoretical_value = new_value.add_round(errors, NEAR)?;
-        let theoretical_principal = old.principal.sub_round(reduction, NEAR)?;
-        let gross = theoretical_value.sub_round(theoretical_principal, NEAR)?;
-        let theoretical_fee = tenth_bips_of_value(gross, self.management_rate, NEAR)?;
+        let (theoretical_principal, gross, theoretical_fee) = if self.fix_3_2_0 {
+            // Pin the principal to the exact reduction and re-derive the fee.
+            let principal = old.principal.sub_round(reduction, NEAR)?;
+            let gross = theoretical_value.sub_round(principal, NEAR)?;
+            (
+                principal,
+                gross,
+                tenth_bips_of_value(gross, self.management_rate, NEAR)?,
+            )
+        } else {
+            // Legacy: the new theoretical state plus each component's preserved
+            // error; gross interest is interest + management fee (rippled
+            // LoanState::interestOutstanding).
+            let state = self.theoretical(new_payment, count)?;
+            let interest = state.interest()?.add_round(i_error, NEAR)?;
+            let fee = state.fee.add_round(f_error, NEAR)?;
+            (
+                state.principal.add_round(p_error, NEAR)?,
+                interest.add_round(fee, NEAR)?,
+                fee,
+            )
+        };
         let rounded_principal = self
             .round(theoretical_principal, UP)?
             .max(zero)
@@ -836,6 +848,7 @@ fn loan_make_payment(
         scale: payment_scale(loan),
         rate: periodic_rate(rate, interval)?,
         management_rate: u32::from(broker.get_u16(&sf::MANAGEMENT_FEE_RATE).unwrap_or_default()),
+        fix_3_2_0: view.rules().enabled(&feature_ids::FIX_CLEANUP3_2_0),
     };
     let first = match flags {
         FULL_PAYMENT => {
@@ -912,12 +925,20 @@ fn loan_make_payment(
         && installments < MAX_PAYMENTS
         && payments_remaining(loan) != 0
     {
-        let limit = schedule.round(amount, RoundingMode::TowardsZero)?;
+        let limit = if view.rules().enabled(&feature_ids::FIX_CLEANUP3_1_3) {
+            schedule.round(amount, RoundingMode::TowardsZero)?
+        } else {
+            amount
+        };
         if limit > paid {
             let raw = limit
                 .sub_round(paid, NEAR)?
                 .min(number_field(loan, &sf::TOTAL_VALUE_OUTSTANDING)?);
-            let extra = schedule.round(raw, DOWN)?;
+            let extra = if schedule.fix_3_2_0 {
+                schedule.round(raw, DOWN)?
+            } else {
+                raw
+            };
             if let Some(tail) = schedule.overpay(loan, extra)? {
                 parts.accumulate(tail)?;
             }
@@ -1452,5 +1473,175 @@ mod tests {
         assert!(!l.contains(&sf::NEXT_PAYMENT_DUE_DATE));
         assert!(!l.contains(&sf::PRINCIPAL_OUTSTANDING));
         assert_eq!(xrp_balance(&e.view, &pseudo), 10_000);
+    }
+    // ---- amendment gating: fixCleanup3_1_3 / fixCleanup3_2_0 off ----------
+
+    /// devnet_rules with some amendments removed.
+    fn rules_without(off: &[Hash256]) -> crate::amendments::Rules {
+        let ids: Vec<Hash256> = [
+            feature_ids::ENFORCE_INVARIANTS,
+            feature_ids::DEEP_FREEZE,
+            feature_ids::LENDING_PROTOCOL_V1_1,
+            feature_ids::CREDENTIALS,
+            feature_ids::PERMISSIONED_DOMAINS,
+            feature_ids::FIX_CLEANUP3_1_3,
+            feature_ids::FIX_CLEANUP3_2_0,
+            feature_ids::FIX_CLEANUP3_3_0,
+            feature_ids::FIX_CLEANUP3_4_0,
+            feature_ids::FIX_CLEANUP3_5_0,
+        ]
+        .into_iter()
+        .filter(|id| !off.contains(id))
+        .collect();
+        crate::tx::lending_tests::rules(&ids)
+    }
+
+    #[test]
+    fn loan_pay_base_fee_is_uncapped_before_fix_cleanup3_1_3() {
+        use crate::{flags::ApplyFlags, tx::calculate_base_fee_tx};
+        let (mut e, _, _) = fixture(1);
+        e.view
+            .set_rules(rules_without(&[feature_ids::FIX_CLEANUP3_1_3]));
+        let fee = calculate_base_fee_tx(&e.view, &pay_tx(&e, 1, 50_000, 0), ApplyFlags::NONE, None);
+        // rippled LoanPay::calculateBaseFee without the cap: 50_000 / 102 = 490 payments,
+        // ceil(490 / 5) = 98 increments of the 10-drop base fee (200 with the fix).
+        assert_eq!(fee, 980);
+    }
+
+    #[test]
+    fn loan_pay_zero_rate_overpayment_unchanged_without_fix_cleanup3_2_0() {
+        // With no interest the payment factor is never used and the legacy
+        // re-amortization lands on the same state as the fixed path.
+        let (mut e, broker, pseudo) = fixture(1);
+        e.view
+            .set_rules(rules_without(&[feature_ids::FIX_CLEANUP3_2_0]));
+        edit_loan(&mut e, |l| l.set_flag(ALLOW_OVERPAYMENT));
+        let payment = pay_tx(&e, 1, 111, OVERPAYMENT);
+        assert_eq!(apply(&mut e.view, payment), TER::TesSuccess);
+        let l = loan(&e.view);
+        assert_eq!(
+            number_field(&l, &sf::PRINCIPAL_OUTSTANDING).unwrap(),
+            n(891)
+        );
+        assert_eq!(number_field(&l, &sf::PERIODIC_PAYMENT).unwrap(), n(99));
+        let b = e.view.read(&broker).unwrap().unwrap();
+        assert_eq!(number_field(&b, &sf::DEBT_TOTAL).unwrap(), n(891));
+        assert_eq!(xrp_balance(&e.view, &pseudo), 9109);
+    }
+
+    /// Port of rippled LoanRounding_test testBugOverpaymentPrincipalChange,
+    /// scenario 2 ("feeCase"): a 10% / 10%-management-fee IOU loan, one regular
+    /// payment plus a 0.0214367363 overpayment. With fixCleanup3_2_0 the new
+    /// principal is exactly old - regular principal - overpayment principal;
+    /// without it the legacy (P * factor) / factor round trip leaves it one
+    /// scale unit high.
+    fn overpayment_principal_case(rules: crate::amendments::Rules) -> (Number, Number, Number) {
+        use crate::tx::lending_tests::{
+            create_broker, edit_entry, env_with, fund_iou, num, tx as fixture_tx,
+        };
+        use xrpl_codec::{serialize_for_signing, STNumber};
+
+        let fix_3_2_0 = rules.enabled(&feature_ids::FIX_CLEANUP3_2_0);
+        let mut e = env_with(rules, Issue::Xrp, None, None);
+        let vault = Keylet::new(e.vault_id, LedgerEntryType::Vault);
+        let asset = Issue::Iou {
+            currency: e.currency,
+            issuer: e.issuer.2,
+        };
+        let mut entry = e.view.read(&vault).unwrap().unwrap();
+        entry.set_issue(sf::ASSET, asset).unwrap();
+        entry.set_u32(sf::SUBSCRIPTION_DATE, 900).unwrap();
+        entry.set_u32(sf::REDEMPTION_DATE, 100_000_000).unwrap();
+        let deposit = n(900_000);
+        set_number_field(&mut entry, sf::ASSETS_AVAILABLE, deposit).unwrap();
+        set_number_field(&mut entry, sf::ASSETS_TOTAL, deposit).unwrap();
+        e.view.raw_replace(vault.key, &entry).unwrap();
+        e.view.header_mut().close_time = 1_000;
+        let pseudo = entry.get_account(&sf::ACCOUNT).unwrap();
+        let (borrower, owner) = (e.evan.2, e.alice.2);
+        for (holder, amount) in [(pseudo, deposit), (borrower, n(500)), (owner, n(10))] {
+            fund_iou(&mut e, holder, amount.to_stamount(asset, NEAR).unwrap());
+        }
+        let (broker, _) = create_broker(&mut e);
+        edit_entry(&mut e.view, &broker, |b| {
+            b.set_u16(sf::MANAGEMENT_FEE_RATE, 10_000).unwrap()
+        });
+
+        let interval = 30 * 24 * 60 * 60;
+        let mut set = fixture_tx(&e.evan, 1, TransactionType::LoanSet, |t| {
+            t.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | 0x0001_0000)
+                .unwrap(); // tfLoanOverpayment
+            t.set_h256(sf::LOAN_BROKER_ID, broker.key).unwrap();
+            t.set_number(sf::PRINCIPAL_REQUESTED, STNumber::new(1000, 0))
+                .unwrap();
+            t.set_u32(sf::INTEREST_RATE, 10_000).unwrap();
+            t.set_u32(sf::PAYMENT_TOTAL, 6).unwrap();
+            t.set_u32(sf::PAYMENT_INTERVAL, interval).unwrap();
+            t.set_u32(sf::GRACE_PERIOD, interval).unwrap();
+            t.set_amount(sf::FEE, STAmount::xrp(20).unwrap()).unwrap();
+        });
+        let mut bytes = b"CPT\0".to_vec();
+        bytes.extend_from_slice(&serialize_for_signing(&set).unwrap());
+        let signature = e.alice.1.sign(&e.alice.0, &bytes).unwrap();
+        let mut sig = STObject::new();
+        sig.set_vl(sf::SIGNING_PUB_KEY, e.alice.0.as_bytes().to_vec())
+            .unwrap();
+        sig.set_vl(sf::TXN_SIGNATURE, signature.into_bytes())
+            .unwrap();
+        set.set_object(sf::COUNTERPARTY_SIGNATURE, sig).unwrap();
+        assert_eq!(apply(&mut e.view, set), TER::TesSuccess);
+
+        let loan_key = Keylet::loan(&broker.key, 1);
+        let before = e.view.read(&loan_key).unwrap().unwrap();
+        let schedule = Schedule {
+            asset,
+            scale: payment_scale(&before),
+            rate: periodic_rate(10_000, interval).unwrap(),
+            management_rate: 10_000,
+            fix_3_2_0,
+        };
+        // The regular installment, computed under the same rules (as rippled's
+        // test does with computePaymentComponents).
+        let installment = schedule.installment(&before).unwrap();
+        let due = installment.due().unwrap();
+        let regular_principal = installment.apply(&mut before.clone()).unwrap().principal;
+        // Zero overpayment interest and fee: all of it reduces principal.
+        let overpayment = num(214_367_363, -10);
+        let old_principal = number_field(&before, &sf::PRINCIPAL_OUTSTANDING).unwrap();
+        let expected = old_principal
+            .sub_round(regular_principal, NEAR)
+            .unwrap()
+            .sub_round(overpayment, NEAR)
+            .unwrap();
+
+        let pay = fixture_tx(&e.evan, 2, TransactionType::LoanPay, |t| {
+            t.set_u32(sf::FLAGS, TF_FULLY_CANONICAL_SIG | OVERPAYMENT)
+                .unwrap();
+            t.set_h256(sf::LOAN_ID, loan_key.key).unwrap();
+            let amount = due.add_round(overpayment, NEAR).unwrap();
+            t.set_amount(sf::AMOUNT, amount.to_stamount(asset, NEAR).unwrap())
+                .unwrap();
+        });
+        assert_eq!(apply(&mut e.view, pay), TER::TesSuccess);
+        let after = e.view.read(&loan_key).unwrap().unwrap();
+        let unit = Number::new(1, payment_scale(&after)).unwrap();
+        (
+            number_field(&after, &sf::PRINCIPAL_OUTSTANDING).unwrap(),
+            expected,
+            unit,
+        )
+    }
+
+    #[test]
+    fn loan_pay_overpayment_pins_principal_with_fix_cleanup3_2_0() {
+        let (principal, expected, _) = overpayment_principal_case(rules_without(&[]));
+        assert_eq!(principal, expected);
+    }
+
+    #[test]
+    fn loan_pay_overpayment_legacy_principal_one_unit_high_without_fix_cleanup3_2_0() {
+        let (principal, expected, unit) =
+            overpayment_principal_case(rules_without(&[feature_ids::FIX_CLEANUP3_2_0]));
+        assert_eq!(principal, expected.add_round(unit, NEAR).unwrap());
     }
 }

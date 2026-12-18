@@ -22,6 +22,8 @@ const SANDBOX_TTL: Duration = Duration::from_secs(30 * 60);
 pub const MAX_FUND_ACCOUNTS: usize = 16;
 /// Maximum number of transactions that may be executed in a single sandbox `exec` call.
 pub const MAX_EXEC_TXS: usize = 32;
+/// Maximum cumulative transactions permitted over the lifetime of a single sandbox.
+pub const MAX_CUMULATIVE_SANDBOX_TXS: u64 = 256;
 /// Maximum number of entries cached in [`RpcLazyBacking`].
 pub const MAX_BACKING_CACHE_ENTRIES: usize = 4_096;
 /// Default safety cap on transaction `Fee` (`1 XRP` = `1,000,000` drops) unless `allow_high_fee: true`.
@@ -581,11 +583,11 @@ fn summarize_account_diffs(backing: &RpcLazyBacking, view: &OpenView) -> Vec<Val
 
 /// Synthetic 33-byte Ed25519 public key used to authorize unsigned transactions inside
 /// isolated ephemeral sandboxes via `RegularKey` + `ApplyFlags::PREVERIFIED_SIG`.
-const SANDBOX_SIGNER_PUBKEY: [u8; 33] = {
-    let mut k = [0x42u8; 33];
-    k[0] = 0xED;
-    k
-};
+const SANDBOX_SIGNER_PUBKEY: [u8; 33] = [
+    0xED, 0x04, 0xEE, 0xC3, 0x18, 0xD6, 0xB1, 0x5C, 0x51, 0x2E, 0xF2, 0x6C, 0x8D, 0x12, 0x71,
+    0xE2, 0x2F, 0x3F, 0x55, 0x2F, 0x54, 0x2C, 0x2F, 0x67, 0xB1, 0xB0, 0x36, 0xCD, 0x24, 0xDC,
+    0x2D, 0x1D, 0xAE,
+];
 
 fn sandbox_signer_account_id() -> AccountId {
     AccountId::from_public_key(&SANDBOX_SIGNER_PUBKEY)
@@ -956,6 +958,14 @@ impl SandboxManager {
                 .ok_or_else(|| format!("sandbox `{sandbox_id}` not found or expired"))?
         };
         let mut sb = sb_arc.lock().map_err(|_| "sandbox lock poisoned")?;
+        let requested = u64::try_from(txs.len()).unwrap_or(u64::MAX);
+        if sb.tx_count.saturating_add(requested) > MAX_CUMULATIVE_SANDBOX_TXS {
+            return Err(format!(
+                "sandbox `{sandbox_id}` would exceed cumulative limit of {MAX_CUMULATIVE_SANDBOX_TXS} transactions (executed: {}, requested: {})",
+                sb.tx_count,
+                txs.len()
+            ));
+        }
         sb.last_used = Instant::now();
 
         let _ = sb.backing.take_sticky_error();
@@ -1113,5 +1123,48 @@ impl SandboxManager {
             "sandbox_id": sandbox_id,
             "dropped": existed,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_signer_pubkey_is_valid_ed25519_point() {
+        assert!(xrpl_crypto::PublicKey::from_slice(&SANDBOX_SIGNER_PUBKEY).is_ok());
+    }
+
+    #[test]
+    fn sandbox_enforces_cumulative_tx_cap() {
+        let mgr = SandboxManager::new();
+        let alice = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        let bob = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+        let created = mgr
+            .create(None, LiveTip::default(), &[(Some(alice.to_owned()), 10_000)], false)
+            .unwrap();
+        let id = created["sandbox_id"].as_str().unwrap().to_owned();
+
+        let batch: Vec<Value> = (0..MAX_EXEC_TXS)
+            .map(|_| {
+                json!({
+                    "TransactionType": "Payment",
+                    "Account": alice,
+                    "Destination": bob,
+                    "Amount": "1000000"
+                })
+            })
+            .collect();
+
+        // Execute 8 full batches of 32 = 256 txs (exact cap).
+        let batches = MAX_CUMULATIVE_SANDBOX_TXS / (MAX_EXEC_TXS as u64);
+        for _ in 0..batches {
+            let res = mgr.exec(&id, &batch, false).unwrap();
+            assert_eq!(res["results"][0]["engine_result"], "tesSUCCESS");
+        }
+
+        // Next exec exceeding 256 cumulative txs must fail cleanly.
+        let err = mgr.exec(&id, &batch[..1], false).unwrap_err();
+        assert!(err.contains("cumulative limit"), "got: {err}");
     }
 }

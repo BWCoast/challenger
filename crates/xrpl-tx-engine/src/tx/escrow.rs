@@ -16,7 +16,7 @@ use crate::flags::{LSF_ALLOW_TRUST_LINE_LOCKING, LSF_DEFAULT_RIPPLE, LSF_MPT_CAN
 use crate::helpers::{
     check_destination_and_tag, direct_send_no_fee, divide_rate, is_deep_frozen, is_frozen,
     is_mpt_frozen, is_pseudo_account, mpt_transfer_rate, mul_ratio, read_account, ripple_credit,
-    transfer_rate, trust_create, TrustCreateParams, QUALITY_ONE,
+    transfer_rate, trust_create_sponsored, TrustCreateParams, QUALITY_ONE,
 };
 use crate::keylet::Keylet;
 use crate::ter::TER;
@@ -24,7 +24,7 @@ use crate::transactor::{
     default_base_fee, ApplyContext, PreclaimContext, PreflightContext, Transactor,
 };
 use crate::tx::lending_assets::{
-    self, can_transfer, mptoken_holder_create, require_auth, AuthType,
+    self, can_transfer, mptoken_holder_create_sponsored, require_auth, AuthType,
 };
 use crate::tx::sponsor::{
     adjust_owner_count_sponsored, check_new_object_reserve_with_delta, effective_tx_reserve_sponsor,
@@ -679,7 +679,7 @@ fn escrow_unlock_apply_iou(
                 reserve_ter
             });
         }
-        let ter = trust_create(
+        let ter = trust_create_sponsored(
             ctx.view,
             &TrustCreateParams {
                 src: issuer,
@@ -694,6 +694,7 @@ fn escrow_unlock_apply_iou(
                 quality_in: 0,
                 quality_out: 0,
             },
+            sponsor.as_ref(),
         )?;
         if !ter.is_tes_success() {
             return Ok(ter);
@@ -766,7 +767,13 @@ fn escrow_unlock_apply_mpt(
         if !reserve_ter.is_tes_success() {
             return Ok(reserve_ter);
         }
-        let ter = mptoken_holder_create(ctx.view, ctx.pre_fee_balance, &mpt_id, receiver)?;
+        let ter = mptoken_holder_create_sponsored(
+            ctx.view,
+            ctx.pre_fee_balance,
+            &mpt_id,
+            receiver,
+            sponsor.as_ref(),
+        )?;
         if !ter.is_tes_success() {
             return Ok(ter);
         }
@@ -2032,7 +2039,7 @@ mod tests {
             let lim = STAmount::iou_from_u64(limit, 0, false, currency, holder).unwrap();
             let zero = STAmount::zero_iou(currency, AccountId::NO_ACCOUNT).unwrap();
             let mut sb = Sandbox::new(v, ApplyFlags::NONE);
-            let ter = trust_create(
+            let ter = trust_create_sponsored(
                 &mut sb,
                 &TrustCreateParams {
                     src: issuer,
@@ -2047,6 +2054,7 @@ mod tests {
                     quality_in: 0,
                     quality_out: 0,
                 },
+                None,
             )
             .unwrap();
             assert_eq!(ter, TER::TesSuccess);
@@ -2581,6 +2589,219 @@ mod tests {
                 run(&mut v, fin, &carol_pk, &carol_sk),
                 TER::TecBadCredentials
             );
+        }
+
+        fn grant_reserve_sponsorship(
+            v: &mut OpenView,
+            sponsor: AccountId,
+            sponsor_pk: &PublicKey,
+            sponsor_sk: &SecretKey,
+            sponsee: AccountId,
+            count: i32,
+        ) {
+            let seq = v
+                .read(&Keylet::account(&sponsor))
+                .unwrap()
+                .unwrap()
+                .get_u32(&sf::SEQUENCE)
+                .unwrap();
+            let mut tx = tx_base(TransactionType::SponsorshipSet, sponsor, seq);
+            tx.set_account(sf::SPONSEE, sponsee).unwrap();
+            tx.set_i32(sf::REMAINING_OWNER_COUNT_DELTA, count).unwrap();
+            assert_eq!(run(v, tx, sponsor_pk, sponsor_sk), TER::TesSuccess);
+        }
+
+        #[test]
+        fn sponsored_escrow_finish_iou_sets_side_sponsor_and_adjusts_counts() {
+            let (_issuer_pk, _issuer_sk, issuer) = kp(0x61);
+            let (alice_pk, alice_sk, alice) = kp(0x62);
+            let (bob_pk, bob_sk, bob) = kp(0x63);
+            let (sponsor_pk, sponsor_sk, sponsor) = kp(0x64);
+
+            let mut rules = make_rules();
+            rules.enable(feature_ids::SPONSOR);
+            let mut v = OpenView::genesis(rules, FeeSettings::default(), false);
+            v.header_mut().parent_close_time = 10;
+            v.header_mut().ledger_seq = 2;
+            let base_res = v.fees().reserve_base_drops;
+            let start = 200_000_000u64;
+            for acct in [issuer, alice, bob, sponsor] {
+                v.raw_insert(
+                    Keylet::account(&acct).key,
+                    &create_account_root(acct, start, 1).unwrap(),
+                )
+                .unwrap();
+            }
+
+            // Issuer enables TrustLine locking + DefaultRipple, funds Alice with 100 USD.
+            modify_sle(&mut v, &Keylet::account(&issuer), |sle| {
+                let f = sle.get_u32(&sf::FLAGS).unwrap_or(0);
+                sle.set_u32(
+                    sf::FLAGS,
+                    f | crate::flags::LSF_ALLOW_TRUST_LINE_LOCKING | LSF_DEFAULT_RIPPLE,
+                )
+                .unwrap();
+            });
+            let usd = Currency::from_iso("USD").unwrap();
+            setup_iou_line(&mut v, issuer, alice, usd, 1_000, 100, false);
+
+            // Alice locks 25 USD in escrow for Bob (`finish_after = 20`).
+            let mut create = tx_base(TransactionType::EscrowCreate, alice, 1);
+            create.set_account(sf::DESTINATION, bob).unwrap();
+            create
+                .set_amount(sf::AMOUNT, STAmount::iou_from_u64(25, 0, false, usd, issuer).unwrap())
+                .unwrap();
+            create.set_u32(sf::FINISH_AFTER, 20).unwrap();
+            assert_eq!(run(&mut v, create, &alice_pk, &alice_sk), TER::TesSuccess);
+
+            // Clamp Bob to exact base reserve + 10 drops fee (cannot pay 1-object owner reserve himself).
+            modify_sle(&mut v, &Keylet::account(&bob), |sle| {
+                sle.set_amount(sf::BALANCE, STAmount::xrp(base_res + 10).unwrap())
+                    .unwrap();
+            });
+            grant_reserve_sponsorship(&mut v, sponsor, &sponsor_pk, &sponsor_sk, bob, 1);
+
+            v.header_mut().parent_close_time = 25;
+            // Unsponsored EscrowFinish fails with TecNoLineInsufReserve.
+            let mut fin_unspon = tx_base(TransactionType::EscrowFinish, bob, 1);
+            fin_unspon.set_account(sf::OWNER, alice).unwrap();
+            fin_unspon.set_u32(sf::OFFER_SEQUENCE, 1).unwrap();
+            assert_eq!(
+                run(&mut v, fin_unspon, &bob_pk, &bob_sk),
+                TER::TecNoLineInsufReserve
+            );
+
+            // Sponsored EscrowFinish succeeds and records LOW_SPONSOR / HIGH_SPONSOR + counts.
+            modify_sle(&mut v, &Keylet::account(&bob), |sle| {
+                sle.set_amount(sf::BALANCE, STAmount::xrp(base_res + 10).unwrap())
+                    .unwrap();
+                sle.set_u32(sf::SEQUENCE, 1).unwrap();
+            });
+            let mut fin_spon = tx_base(TransactionType::EscrowFinish, bob, 1);
+            fin_spon.set_account(sf::OWNER, alice).unwrap();
+            fin_spon.set_u32(sf::OFFER_SEQUENCE, 1).unwrap();
+            fin_spon.set_account(sf::SPONSOR, sponsor).unwrap();
+            fin_spon
+                .set_u32(sf::SPONSOR_FLAGS, crate::transactor::SPF_SPONSOR_RESERVE)
+                .unwrap();
+            assert_eq!(run(&mut v, fin_spon, &bob_pk, &bob_sk), TER::TesSuccess);
+
+            let tl = v.read(&Keylet::ripple_state(&bob, &issuer, &usd)).unwrap().unwrap();
+            let sponsor_field = if bob < issuer {
+                sf::LOW_SPONSOR
+            } else {
+                sf::HIGH_SPONSOR
+            };
+            assert_eq!(tl.get_account(&sponsor_field), Some(sponsor));
+            let bob_sle = v.read(&Keylet::account(&bob)).unwrap().unwrap();
+            assert_eq!(bob_sle.get_u32(&sf::OWNER_COUNT), Some(1));
+            assert_eq!(bob_sle.get_u32(&sf::SPONSORED_OWNER_COUNT), Some(1));
+            let spon_sle = v.read(&Keylet::account(&sponsor)).unwrap().unwrap();
+            assert_eq!(spon_sle.get_u32(&sf::SPONSORING_OWNER_COUNT), Some(1));
+            let sp_agree = v.read(&Keylet::sponsorship(&sponsor, &bob)).unwrap().unwrap();
+            assert!(!sp_agree.contains(&sf::REMAINING_OWNER_COUNT));
+        }
+
+        #[test]
+        fn sponsored_escrow_finish_mpt_sets_sponsor_and_adjusts_counts() {
+            let (issuer_pk, issuer_sk, issuer) = kp(0x71);
+            let (alice_pk, alice_sk, alice) = kp(0x72);
+            let (bob_pk, bob_sk, bob) = kp(0x73);
+            let (sponsor_pk, sponsor_sk, sponsor) = kp(0x74);
+
+            let mut rules = make_rules();
+            rules.enable(feature_ids::SPONSOR);
+            rules.enable(feature_ids::MP_TOKENS_V2);
+            let mut v = OpenView::genesis(rules, FeeSettings::default(), false);
+            v.header_mut().parent_close_time = 10;
+            v.header_mut().ledger_seq = 2;
+            let start = 200_000_000u64;
+            for acct in [issuer, alice, bob, sponsor] {
+                v.raw_insert(
+                    Keylet::account(&acct).key,
+                    &create_account_root(acct, start, 1).unwrap(),
+                )
+                .unwrap();
+            }
+
+            // Issuer creates transferable + escrowable MPTokenIssuance at seq 1.
+            let mpt_id = Keylet::make_mpt_id(1, &issuer);
+            let mut iss_tx = tx_base(TransactionType::MPTokenIssuanceCreate, issuer, 1);
+            iss_tx
+                .set_u32(
+                    sf::FLAGS,
+                    crate::flags::TF_MPT_CAN_ESCROW | crate::flags::TF_MPT_CAN_TRANSFER,
+                )
+                .unwrap();
+            assert_eq!(run(&mut v, iss_tx, &issuer_pk, &issuer_sk), TER::TesSuccess);
+
+            // Alice opts in and receives 500 MPT.
+            let mut auth = tx_base(TransactionType::MPTokenAuthorize, alice, 1);
+            auth.set_h192(sf::MPTOKEN_ISSUANCE_ID, xrpl_codec::Hash192(mpt_id))
+                .unwrap();
+            assert_eq!(run(&mut v, auth, &alice_pk, &alice_sk), TER::TesSuccess);
+            let mut pay = tx_base(TransactionType::Payment, issuer, 2);
+            pay.set_account(sf::DESTINATION, alice).unwrap();
+            pay.set_amount(sf::AMOUNT, STAmount::mpt(500, false, mpt_id).unwrap())
+                .unwrap();
+            assert_eq!(run(&mut v, pay, &issuer_pk, &issuer_sk), TER::TesSuccess);
+
+            // Alice locks 100 MPT in escrow for Bob.
+            let mut create = tx_base(TransactionType::EscrowCreate, alice, 2);
+            create.set_account(sf::DESTINATION, bob).unwrap();
+            create
+                .set_amount(sf::AMOUNT, STAmount::mpt(100, false, mpt_id).unwrap())
+                .unwrap();
+            create.set_u32(sf::FINISH_AFTER, 20).unwrap();
+            assert_eq!(run(&mut v, create, &alice_pk, &alice_sk), TER::TesSuccess);
+
+            // Give Bob 2 existing objects (effective_owner_count >= 2) and clamp Bob to just
+            // enough for those 2 objects + 10 drops fee (NOT enough for a 3rd object).
+            let bob_two_obj_res = v.fees().account_reserve(2, 1);
+            modify_sle(&mut v, &Keylet::account(&bob), |sle| {
+                sle.set_u32(sf::OWNER_COUNT, 2).unwrap();
+                sle.set_amount(sf::BALANCE, STAmount::xrp(bob_two_obj_res + 10).unwrap())
+                    .unwrap();
+            });
+            grant_reserve_sponsorship(&mut v, sponsor, &sponsor_pk, &sponsor_sk, bob, 1);
+
+            v.header_mut().parent_close_time = 25;
+            // Unsponsored EscrowFinish fails with TecInsufficientReserve.
+            let mut fin_unspon = tx_base(TransactionType::EscrowFinish, bob, 1);
+            fin_unspon.set_account(sf::OWNER, alice).unwrap();
+            fin_unspon.set_u32(sf::OFFER_SEQUENCE, 2).unwrap();
+            assert_eq!(
+                run(&mut v, fin_unspon, &bob_pk, &bob_sk),
+                TER::TecInsufficientReserve
+            );
+
+            // Sponsored EscrowFinish succeeds even with effective_owner_count >= 2 and
+            // insufficient self-reserve, setting sfSponsor and sponsored owner counts!
+            modify_sle(&mut v, &Keylet::account(&bob), |sle| {
+                sle.set_amount(sf::BALANCE, STAmount::xrp(bob_two_obj_res + 10).unwrap())
+                    .unwrap();
+                sle.set_u32(sf::SEQUENCE, 1).unwrap();
+            });
+            let mut fin_spon = tx_base(TransactionType::EscrowFinish, bob, 1);
+            fin_spon.set_account(sf::OWNER, alice).unwrap();
+            fin_spon.set_u32(sf::OFFER_SEQUENCE, 2).unwrap();
+            fin_spon.set_account(sf::SPONSOR, sponsor).unwrap();
+            fin_spon
+                .set_u32(sf::SPONSOR_FLAGS, crate::transactor::SPF_SPONSOR_RESERVE)
+                .unwrap();
+            assert_eq!(run(&mut v, fin_spon, &bob_pk, &bob_sk), TER::TesSuccess);
+
+            let iss_k = Keylet::mptoken_issuance(&mpt_id);
+            let tok = v.read(&Keylet::mptoken(&iss_k.key, &bob)).unwrap().unwrap();
+            assert_eq!(tok.get_account(&sf::SPONSOR), Some(sponsor));
+            assert_eq!(tok.get_u64(&sf::MPT_AMOUNT), Some(100));
+            let bob_sle = v.read(&Keylet::account(&bob)).unwrap().unwrap();
+            assert_eq!(bob_sle.get_u32(&sf::OWNER_COUNT), Some(3));
+            assert_eq!(bob_sle.get_u32(&sf::SPONSORED_OWNER_COUNT), Some(1));
+            let spon_sle = v.read(&Keylet::account(&sponsor)).unwrap().unwrap();
+            assert_eq!(spon_sle.get_u32(&sf::SPONSORING_OWNER_COUNT), Some(1));
+            let sp_agree = v.read(&Keylet::sponsorship(&sponsor, &bob)).unwrap().unwrap();
+            assert!(!sp_agree.contains(&sf::REMAINING_OWNER_COUNT));
         }
     }
 }

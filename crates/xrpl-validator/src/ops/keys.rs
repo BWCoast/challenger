@@ -11,6 +11,7 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use xrpl_codec::{deserialize_with_options, serialize, serialize_for_signing, sf, STObject};
+use xrpl_crypto::keys::Zeroizing;
 use xrpl_crypto::{HashPrefix, KeyType, NodePrivateKey, NodePublicKey, Seed};
 
 use crate::error::ValidatorError;
@@ -180,10 +181,13 @@ fn parse_master_keys(
         .try_into()
         .map_err(|_| ValidatorError::Config("master_public_key_hex must be 33 bytes".to_owned()))?;
     let pub_key = NodePublicKey::from_bytes(pub_arr)?;
-    let sec_bytes = hex::decode(&kf.master_secret_hex)?;
-    let sec_arr: [u8; 32] = sec_bytes
-        .try_into()
-        .map_err(|_| ValidatorError::Config("master_secret_hex must be 32 bytes".to_owned()))?;
+    let sec_bytes = Zeroizing::new(hex::decode(&kf.master_secret_hex)?);
+    let sec_arr: Zeroizing<[u8; 32]> = Zeroizing::new(
+        sec_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| ValidatorError::Config("master_secret_hex must be 32 bytes".to_owned()))?,
+    );
     let kt = match kf.key_type.as_str() {
         "ed25519" => KeyType::Ed25519,
         "secp256k1" => KeyType::Secp256k1,
@@ -193,7 +197,7 @@ fn parse_master_keys(
             )));
         }
     };
-    let sec_key = NodePrivateKey::from_bytes(sec_arr);
+    let sec_key = NodePrivateKey::from_bytes(*sec_arr);
     Ok((kt, pub_key, sec_key))
 }
 
@@ -254,11 +258,18 @@ fn cmd_token(args: &[String]) -> Result<ExitCode, ValidatorError> {
         domain,
     )?;
 
-    let token_json = json!({
-        "validation_secret_key": hex::encode_upper(eph_sec.as_secret_key().as_bytes()),
+    let eph_sk_hex = Zeroizing::new(hex::encode_upper(eph_sec.as_secret_key().as_bytes()));
+    let mut token_json = json!({
+        "validation_secret_key": eph_sk_hex.as_str(),
         "manifest": base64_encode(&manifest_bytes),
     });
-    let token_b64 = base64_encode(token_json.to_string().as_bytes());
+    let token_json_str = Zeroizing::new(token_json.to_string());
+    if let Some(obj) = token_json.as_object_mut() {
+        if let Some(serde_json::Value::String(s)) = obj.remove("validation_secret_key") {
+            drop(Zeroizing::new(s));
+        }
+    }
+    let token_b64 = Zeroizing::new(base64_encode(token_json_str.as_bytes()));
 
     kf.manifest_sequence = seq;
     write_keyfile_secure(Path::new(path), &kf)?;

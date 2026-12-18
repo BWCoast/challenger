@@ -19,8 +19,8 @@ Run with `make tla`:
 |---|---|---|---|---|
 | `specs/XRPLConsensus.tla` | 4,559,952 | 665,664 | `TypeOK`, `Agreement` (no conflicting honest validations), `NoHonestEquivocation` (`SeqEnforcer`), `AvalancheBounds` | **PROVEN** (0 errors) |
 | `specs/PreferredBranch.tla` | 24,577 | 4,096 | `TypeOK`, `NoSplitQuorum` (conflicting forks cannot both reach 80%), `QuorumImpliesPreferred` | **PROVEN** (0 errors) |
-| `specs/NegativeUNL.tla` | 253 | 93 | `TypeOK`, `DisabledBound` (`|Disabled| <= (N-1)/4`), `EffectiveQuorumSafety` (`2*Q_eff > N + |Byzantine|`) | **PROVEN** (0 errors) |
-| `specs/BonnevilleCrash.tla` | 53 | 28 | `TypeOK`, crash/checkpoint/journal recovery preserves committed ledger prefix & state root consistency | **PROVEN** (0 errors) |
+| `specs/NegativeUNL.tla` | 19,486,171 | 905,418 | `TypeOK`, `DisabledBound` (`|Disabled| <= (N-1)/4`), `EffectiveQuorumSafety` (`2*Q_eff > N + |Byzantine|`), `AcquiringExcludesPartialAndDisabled`, `PartialAndNegativeUNLNeverPreempt` | **PROVEN** (0 errors) |
+| `specs/BonnevilleCrash.tla` | 77,616 | 22,677 | `TypeOK`, `DurableMatchesCommitted`, `NoTornCommit`, `CheckpointIntegrity`, `CompactionGuardMutualExclusion` (`compaction_commit_in_flight` + `checkpoint.tmp` vs `checkpoint.state.<gen>.tmp` isolation across `reseed_bulk_load`), `StaleCompactionNeverOverwritesCheckpoint` | **PROVEN** (0 errors) |
 | `specs/LedgerSync.tla` | 82 | 40 | `TypeOK`, ledger catchup/sync convergence and validated-prefix monotonicity | **PROVEN** (0 errors) |
 | `specs/PaymentSandbox.tla` | 18 | 18 | `TypeOK`, deferred-credit isolation and atomic rollback/apply semantics | **PROVEN** (0 errors) |
 | `specs/TicketPool.tla` | 1,177 | 343 | `TypeOK`, non-double-spend and monotonic ticket allocation/consumption invariants | **PROVEN** (0 errors) |
@@ -32,7 +32,7 @@ Run with `make tla`:
 
 ## 2. Kani Symbolic Proofs on Live Rust Crates (`src/kani_*.rs`)
 
-Run with `make kani-fast` (36/36 verified, 0 failures):
+Run with `make kani-fast` (38/38 verified, 0 failures):
 
 | Module | Harness | Property Formally Proven (All Symbolic Inputs) | Status |
 |---|---|---|---|
@@ -50,6 +50,8 @@ Run with `make kani-fast` (36/36 verified, 0 failures):
 | `src/kani_consensus.rs` | `proof_seq_enforcer_try_advance_monotonic_never_expires` | `SeqEnforcer::try_advance_monotonic` strictly rejects every `seq <= largest` forever across arbitrary wall-clock jumps | **VERIFIED** |
 | `src/kani_consensus.rs` | `proof_round_close_time_aligned_and_idempotent` | `round_close_time` is aligned to `r in {10, 20, 30, 60, 120}`, preserves `0` sentinel, and is idempotent | **VERIFIED** |
 | `src/kani_consensus.rs` | `proof_proposal_seq_bow_out_absorbing` | `Proposal` advances monotonically from `SEQ_JOIN` without wrap-around and `bow_out` (`SEQ_LEAVE`) is absorbing | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_negative_unl_quorum_prevents_byzantine_preemption` | Live `calculate_quorum(n, n - disabled)` under `disabled <= (n-1)/4` and `5*f < n` satisfies `q > f` and `2*q > n + f`, preventing `<20%` Byzantine/Negative-UNL preemption | **VERIFIED** |
+| `src/kani_consensus.rs` | `proof_validation_partial_and_negative_unl_never_preempt` | Symbolic `ValidationTracker` model (`add`, `set_negative_unl`, `expire`, `acq_preempt`): partial (`!is_full`), Negative-UNL, and `curr_seq + 1` validations never enter `acquiring` or trigger `acq_preempt` | **VERIFIED** |
 | `src/kani_dispute.rs` | `proof_disputed_tx_vote_tally_no_double_count` | `DisputedTx` vote tallying never double-counts peers, preserves totals on flips, and cleanly decrements on `un_vote` | **VERIFIED** |
 | `src/kani_dispute.rs` | `proof_disputed_tx_unanimous_never_flips` | Unanimous `DisputedTx` votes (`our_vote && nays == 0` or `!our_vote && yays == 0`) never flip or advance avalanche state | **VERIFIED** |
 | `src/kani_dispute.rs` | `proof_disputed_tx_avalanche_flip_requires_threshold` | Proposing `DisputedTx::update_vote` flips iff `weight > required_pct` and `avalanche_state` never regresses | **VERIFIED** |
@@ -77,11 +79,14 @@ Run with `make kani-fast` (36/36 verified, 0 failures):
 
 ## 3. Miri UB & Conformance Verification (`src/conformance.rs`)
 
-Run with `make miri` and `make test` (6/6 passed under Miri):
+Run with `make miri` and `make test` (9/9 passed under Miri; 37/37 total tests passed under `make test`):
 
 | Test | What It Verifies | Status |
 |---|---|---|
 | `miri_secret_key_zeroize_no_ub` | `xrpl-crypto` Secp256k1 & Ed25519 `unsafe { write_volatile }` secret-key zeroization has 0 UB | **PASSED (Miri)** |
+| `miri_crypto_zeroize_buffers_no_ub` | `xrpl-crypto` `ZeroizeSha512`, `ZeroizeSha256`, `ZeroizeVec`, and `Zeroizing` drop guards across key derivation, Base58Check encode/decode, and error early-return drops have 0 UB | **PASSED (Miri)** |
+| `miri_light_quorum_headers_and_directory_proofs` | `xrpl-light-core` `header_by_seq`/`header_by_hash`/`parent_linked` quorum-only isolation and `verify_directory_objects_proof_bytes` (`DirectoryNode` type, `Indexes`, forged-child rejection, `IndexNext` completeness) under Miri | **PASSED (Miri)** |
+| `conformance_validation_tracker_partial_and_neg_unl_no_preempt` | Live `xrpl-consensus::ValidationTracker` under Miri: partial (`!is_full`) and Negative-UNL validations never enter `acquiring` or trigger `acq_preempt` | **PASSED (Miri)** |
 | `conformance_ledger_trie_preferred_branch` | Live `xrpl-consensus::LedgerTrie` fork tie-breaking & convergence matches `PreferredBranch.tla` | **PASSED (Miri)** |
 | `conformance_quorum_intersection_all_unl_sizes` | BFT quorum intersection across UNL sizes `5..=50` | **PASSED (Miri)** |
 | `conformance_seq_enforcer_restart_safety` | `SeqEnforcer` restart watermark prevents double-signing | **PASSED (Miri)** |

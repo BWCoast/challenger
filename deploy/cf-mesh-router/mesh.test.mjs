@@ -26,7 +26,7 @@ async function fixture(nodes = [community], reply = () => upgrade, archive) {
     }},
     fetch: async (url, options) => {
       if (new URL(url).pathname === '/network.json') return Response.json({ nodes })
-      calls.push({ url: new URL(url), headers: new Headers(options.headers) })
+      calls.push({ url: new URL(url), headers: new Headers(options.headers), signal: options?.signal })
       return reply(calls.length)
     }
   }, { filename: 'worker.js' })
@@ -42,22 +42,33 @@ async function fixture(nodes = [community], reply = () => upgrade, archive) {
   return { calls, writes, send, connect }
 }
 
-test('community handshake keeps the upgrade and removes credentials and raw IP', async () => {
-  const { connect, calls } = await fixture()
+test('community handshake on /ws keeps the upgrade and removes credentials and raw IP', async () => {
+  const { send, calls } = await fixture()
   const client = {
     'CF-Connecting-IP': '192.0.2.1', Cookie: 'session=fixture',
     Authorization: 'Bearer fixture', 'X-Forwarded-For': '192.0.2.1'
   }
-  assert.equal(await connect(client), upgrade)
-  const { url, headers } = calls[0]
-  assert.equal(url.href, 'https://relay.example/rpc')
+  assert.equal(await send('/ws', { headers: { Upgrade: 'websocket', ...client } }), upgrade)
+  const { url, headers, signal } = calls[0]
+  assert.equal(url.href, 'https://relay.example/ws')
   assert.equal(headers.get('Upgrade'), 'websocket')
+  assert.ok(signal instanceof AbortSignal)
   for (const key of [...Object.keys(client), 'X-Challenger-Edge-Key', 'X-Challenger-Client-IP'])
     assert.equal(headers.has(key), false, key)
   const hash = headers.get('X-Challenger-Client-Hash')
   assert.match(hash, /^[a-f0-9]{16}$/)
-  await connect({ 'CF-Connecting-IP': '192.0.2.2' })
+  await send('/ws', { headers: { Upgrade: 'websocket', 'CF-Connecting-IP': '192.0.2.2' } })
   assert.notEqual(calls[1].headers.get('X-Challenger-Client-Hash'), hash)
+})
+
+test('/rpc and /unl strictly route to trusted core origins even with healthy community relays', async () => {
+  const { connect, send, calls } = await fixture([community], () => new Response('ok', { status: 200 }))
+  await connect()
+  assert.match(calls[0].url.hostname, /\.lukejudges\.com$/)
+  assert.equal(calls[0].url.pathname, '/rpc')
+  await send('/unl')
+  assert.match(calls[1].url.hostname, /\.lukejudges\.com$/)
+  assert.equal(calls[1].url.pathname, '/unl')
 })
 
 for (const [label, change] of [
@@ -74,11 +85,27 @@ for (const [label, change] of [
   })
 }
 
-test('a stale relay is skipped in favor of a current one', async () => {
+test('a stale or zero-seq community relay is skipped in favor of a current one', async () => {
+  const core = {
+    id: 'eu-relayer', kind: 'relay', url: 'https://eu-origin.light.lukejudges.com',
+    healthy: true, peers: 10, region: 'us-west', latest_ledger_seq: 42000
+  }
   const stale = { ...community, id: 'behind', url: 'https://behind.example', latest_ledger_seq: 41990 }
-  const { connect, calls } = await fixture([stale, community])
-  assert.equal(await connect(), upgrade)
+  const zeroSeq = { ...community, id: 'zero', url: 'https://zero.example', latest_ledger_seq: 0 }
+  const bogus = { ...community, id: 'bogus', url: 'https://bogus.example', latest_ledger_seq: 4294967295 }
+  const { send, calls } = await fixture([core, stale, zeroSeq, community])
+  assert.equal(await send('/ws', { headers: { Upgrade: 'websocket' } }), upgrade)
   assert.equal(calls[0].url.origin, community.url)
+  const { send: send2, calls: calls2 } = await fixture([core, bogus, community])
+  assert.equal(await send2('/ws', { headers: { Upgrade: 'websocket' } }), upgrade)
+  assert.ok(calls2[0].url.origin === community.url || calls2[0].url.origin === bogus.url)
+})
+
+test('dot-segment /metrics traversal is blocked with 403', async () => {
+  const { send, calls } = await fixture()
+  assert.equal((await send('/%2e%2e/metrics')).status, 403)
+  assert.equal((await send('/foo/%2e%2e/metrics')).status, 403)
+  assert.equal(calls.length, 0)
 })
 
 test('/ws and /light route light-proof WebSockets to non-parity community relays', async () => {
@@ -108,10 +135,10 @@ test('client rejection is returned without retries', async () => {
   assert.equal(calls.length, 1)
 })
 
-test('full outage returns 503 after one attempt per configured relay', async () => {
+test('full outage returns 503 after one attempt per configured core relay', async () => {
   const { connect, calls } = await fixture(undefined, () => new Response(null, { status: 503 }))
   assert.equal((await connect()).status, 503)
-  assert.equal(calls.length, 6)
+  assert.equal(calls.length, 5)
   assert.equal(new Set(calls.map(c => c.url.origin)).size, calls.length)
 })
 

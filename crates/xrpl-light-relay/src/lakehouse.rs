@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{oneshot, OnceCell, RwLock, Semaphore};
 use xrpl_codec::{deserialize as decode_stobject, stobject_to_json, STObject, STValue};
+use xrpl_crypto::keys::Zeroizing;
 use xrpl_crypto::AccountId;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -34,6 +35,8 @@ const ACCT_IDX_NEG_CACHE_TTL_SECS: u64 = 60;
 const MAX_CACHED_ACCT_IDX_NEG: usize = 4096;
 const DEFAULT_MAX_CONCURRENT_LAKEHOUSE_OPS: usize = 24;
 const MAX_SHARD_SCAN: usize = 40;
+const MAX_LAKEHOUSE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_R2_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Simple bounded LRU cache with monotonic access ticks (zero external dependencies).
 struct BoundedLru<K, V> {
@@ -139,7 +142,7 @@ pub struct LakehouseReader {
     host: String,
     bucket: String,
     access_key: String,
-    secret_key: String,
+    secret_key: Zeroizing<String>,
     dict: OnceCell<Vec<u8>>,
     footer_cache: RwLock<HashMap<u32, Vec<(u64, u32)>>>,
     ledger_cache: RwLock<BoundedLru<u32, Arc<BinaryLedger>>>,
@@ -162,7 +165,7 @@ pub struct LakehouseReader {
 impl LakehouseReader {
     /// Initializes an R2 Lakehouse reader from either:
     /// 1. Authenticated R2 S3 credentials (`R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`,
-    ///    `R2_SECRET_ACCESS_KEY`) + optional `LAKEHOUSE_PUBLIC_URL` (default `https://archive.challenger.sh`), OR
+    ///    `R2_SECRET_ACCESS_KEY`) + optional `LAKEHOUSE_PUBLIC_URL` (default `https://archive.lukejudges.com`), OR
     /// 2. Public read-only mode via `LAKEHOUSE_PUBLIC_URL` alone (zero credentials — ideal for community relays).
     pub fn from_env(http: reqwest::Client) -> Option<Self> {
         let s3_creds = (|| {
@@ -186,7 +189,7 @@ impl LakehouseReader {
         let public_base_url = match explicit_public.as_deref() {
             Some(v) if v.trim().eq_ignore_ascii_case("none") || v.trim().is_empty() => None,
             Some(v) => Some(v.trim().trim_end_matches('/').to_owned()),
-            None if s3_creds.is_some() => Some("https://archive.challenger.sh".to_owned()),
+            None if s3_creds.is_some() => Some("https://archive.lukejudges.com".to_owned()),
             None => None,
         };
 
@@ -232,7 +235,7 @@ impl LakehouseReader {
             host,
             bucket,
             access_key,
-            secret_key,
+            secret_key: Zeroizing::new(secret_key),
             dict: OnceCell::new(),
             footer_cache: RwLock::new(HashMap::new()),
             ledger_cache: RwLock::new(BoundedLru::new(ledger_cap)),
@@ -324,7 +327,7 @@ impl LakehouseReader {
                 }
             }
         }
-        // Small whole-object immutable artifacts ride `archive.challenger.sh` (CF Edge Cache).
+        // Small whole-object immutable artifacts ride `archive.lukejudges.com` (CF Edge Cache).
         // Large byte-range `.cpack`, `.cstate`, and `tx_global/` reads go straight to R2 S3
         // to avoid Cloudflare CDN range cache-fill latency on 100MB-1GB objects.
         let public_only = self.endpoint.is_empty();
@@ -353,17 +356,24 @@ impl LakehouseReader {
                                     self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
                                     return Ok(None);
                                 }
-                                // Public CDN (archive.challenger.sh) may serve a stale cached 404
+                                // Public CDN (archive.lukejudges.com) may serve a stale cached 404
                                 // for recently flushed shards queried before their 1,000-ledger
                                 // pack closed; fall through to authoritative R2 S3 (issue #12).
                             } else if status.is_success() {
-                                if let Ok(bytes) = resp.bytes().await {
-                                    self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
-                                    self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-                                    self.stats
-                                        .r2_bytes_read
-                                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                                    return Ok(Some(bytes.to_vec()));
+                                match read_response_bounded(resp, MAX_R2_BODY_BYTES).await {
+                                    Ok(bytes) => {
+                                        self.stats.r2_requests.fetch_add(1, Ordering::Relaxed);
+                                        self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
+                                        self.stats
+                                            .r2_bytes_read
+                                            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                        return Ok(Some(bytes));
+                                    }
+                                    Err(e) if public_only => {
+                                        self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
+                                        return Err(format!("public lakehouse body {key_clean}: {e}"));
+                                    }
+                                    Err(_) => {}
                                 }
                             } else if public_only {
                                 self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
@@ -452,17 +462,17 @@ impl LakehouseReader {
             self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
             return Err(format!("R2 GET {key} HTTP {status}"));
         }
-        let bytes = match resp.bytes().await {
+        let bytes = match read_response_bounded(resp, MAX_R2_BODY_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 self.stats.r2_errors.fetch_add(1, Ordering::Relaxed);
                 self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-                return Err(e.to_string());
+                return Err(e);
             }
         };
         self.stats.r2_bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         self.stats.observe_r2_ms(t0.elapsed().as_millis() as u64);
-        Ok(Some(bytes.to_vec()))
+        Ok(Some(bytes))
     }
 
     async fn get_pack_footer(&self, base: u32) -> Result<Option<Vec<(u64, u32)>>, String> {
@@ -565,8 +575,12 @@ impl LakehouseReader {
         if len == 0 {
             return Ok(None);
         }
+        let end = off
+            .checked_add(u64::from(len))
+            .and_then(|v| v.checked_sub(1))
+            .ok_or_else(|| "byte range overflow".to_owned())?;
         let key = format!("ledgers_v3/{base:09}.cpack");
-        let range = format!("bytes={}-{}", off, off + len as u64 - 1);
+        let range = format!("bytes={off}-{end}");
         let Some(comp) = self.r2_get(&key, Some(&range)).await? else {
             return Ok(None);
         };
@@ -1046,7 +1060,9 @@ impl LakehouseReader {
         let mut is_not_found = false;
         let decoded = match self.r2_get(&key, None).await {
             Ok(Some(comp)) => tokio::task::spawn_blocking(move || {
-                zstd::decode_all(Cursor::new(&comp)).ok().map(Arc::new)
+                zstd_decode_bounded(&comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)
+                    .ok()
+                    .map(Arc::new)
             })
             .await
             .ok()
@@ -1533,6 +1549,13 @@ impl LakehouseReader {
                 return Ok(None);
             }
             let (_, off, len) = idx[pos - 1];
+            if len == 0 {
+                return Ok(None);
+            }
+            let end = off
+                .checked_add(u64::from(len))
+                .and_then(|v| v.checked_sub(1))
+                .ok_or_else(|| "byte range overflow".to_owned())?;
             let disk_path = self
                 .disk_cache_dir
                 .as_ref()
@@ -1550,7 +1573,7 @@ impl LakehouseReader {
                     b
                 } else {
                     let key = format!("state_v3/{cp_seq:09}.cstate");
-                    let range = format!("bytes={}-{}", off, off + len as u64 - 1);
+                    let range = format!("bytes={off}-{end}");
                     match self.r2_get(&key, Some(&range)).await {
                         Ok(Some(b)) => {
                             if let Some(ref p) = disk_path {
@@ -1653,13 +1676,21 @@ impl LakehouseReader {
             if first_k > hi_key {
                 break;
             }
+            if len == 0 {
+                blk_i += 1;
+                continue;
+            }
+            let end = off
+                .checked_add(u64::from(len))
+                .and_then(|v| v.checked_sub(1))
+                .ok_or_else(|| "byte range overflow".to_owned())?;
             scanned_blocks += 1;
             let cached_block = self.state_block_cache.write().await.get(&(cp_seq, off));
             let comp: Arc<Vec<u8>> = if let Some(hit) = cached_block {
                 hit
             } else {
                 let key = format!("state_v3/{cp_seq:09}.cstate");
-                let range = format!("bytes={}-{}", off, off + len as u64 - 1);
+                let range = format!("bytes={off}-{end}");
                 let Some(b) = self.r2_get(&key, Some(&range)).await? else {
                     break;
                 };
@@ -2054,6 +2085,10 @@ impl LakehouseReader {
         limit: usize,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let hi = target_seq.min(tip_seq);
@@ -2209,6 +2244,10 @@ impl LakehouseReader {
         binary: bool,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let hi = target_seq.min(tip_seq);
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
             return Ok(None);
@@ -2433,6 +2472,10 @@ impl LakehouseReader {
         target_seq: u32,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let hi = target_seq.min(tip_seq);
         let Some(cp_seq) = self.get_nearest_checkpoint(hi).await else {
@@ -2525,6 +2568,10 @@ impl LakehouseReader {
         limit: usize,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         let Some((pays_iss, pays_cur)) = encode_issue_parts(taker_pays) else {
             return Ok(None);
         };
@@ -2606,6 +2653,10 @@ impl LakehouseReader {
         limit: usize,
         tip_seq: u32,
     ) -> Result<Option<Value>, String> {
+        let _permit = self
+            .op_sem
+            .try_acquire()
+            .map_err(|_| "lakehouse concurrency limit".to_owned())?;
         self.stats.account_tx_lookups.fetch_add(1, Ordering::Relaxed);
         let acct = AccountId::from_base58(account_str).map_err(|_| "actMalformed".to_owned())?;
         let acct_bytes = *acct.as_bytes();
@@ -3472,8 +3523,50 @@ fn extract_account_txs_from_ledger(
     Ok(out)
 }
 
+fn zstd_decode_bounded(comp: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let decoder = zstd::stream::Decoder::new(Cursor::new(comp))
+        .map_err(|e| format!("zstd decoder init: {e}"))?;
+    let mut out = Vec::new();
+    decoder
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("zstd decode: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "zstd decompressed payload exceeds limit ({max_bytes} bytes)"
+        ));
+    }
+    Ok(out)
+}
+
+async fn read_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "response content-length {len} exceeds limit ({max_bytes} bytes)"
+            ));
+        }
+    }
+    let mut out = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
+            .unwrap_or(0),
+    );
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds limit ({max_bytes} bytes)"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 fn find_tx_prefix_in_shard(comp: &[u8], target_p8: [u8; 8]) -> Result<Vec<u32>, String> {
-    let raw = zstd::decode_all(Cursor::new(comp)).map_err(|e| e.to_string())?;
+    let raw = zstd_decode_bounded(comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)?;
     if raw.len() < 12 || &raw[0..8] != b"CHALTXFP" {
         return Err("invalid CHALTXFP shard".into());
     }
@@ -3510,7 +3603,7 @@ fn find_account_bitmap_in_shard(
     comp: &[u8],
     acct_bytes: [u8; 20],
 ) -> Result<Option<RoaringBitmap>, String> {
-    let raw = zstd::decode_all(Cursor::new(comp)).map_err(|e| e.to_string())?;
+    let raw = zstd_decode_bounded(comp, MAX_LAKEHOUSE_DECOMPRESSED_BYTES)?;
     find_account_bitmap_in_raw(&raw, acct_bytes)
 }
 
@@ -3546,18 +3639,20 @@ fn find_account_bitmap_in_raw(
     Ok(None)
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut mac = HmacSha256::new_from_slice(key).expect("hmac key");
     mac.update(data);
-    mac.finalize().into_bytes().to_vec()
+    Zeroizing::new(mac.finalize().into_bytes().to_vec())
 }
 
 fn sign_v4(secret_key: &str, date_stamp: &str, string_to_sign: &str) -> String {
-    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let signing_root = Zeroizing::new(format!("AWS4{secret_key}"));
+    let k_date = hmac_sha256(signing_root.as_bytes(), date_stamp.as_bytes());
     let k_region = hmac_sha256(&k_date, b"auto");
     let k_service = hmac_sha256(&k_region, b"s3");
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()))
+    let sig = hmac_sha256(&k_signing, string_to_sign.as_bytes());
+    hex::encode(sig.as_slice())
 }
 
 fn unix_secs_to_ymd_hms(secs: u64) -> (i64, u64, u64, u64, u64, u64) {
@@ -3642,9 +3737,10 @@ fn read_local_range(path: &std::path::Path, range: Option<&str>) -> std::io::Res
 mod local_tests {
     use super::{
         extract_account_txs_from_ledger, read_local_range, ripple_epoch_to_iso,
-        sha512_half_prefixed, BinaryLedger,
+        sha512_half_prefixed, zstd_decode_bounded, BinaryLedger,
     };
     use serde_json::json;
+    use std::io::Cursor;
     use xrpl_codec::{serialize as encode_stobject, stobject_from_json};
     use xrpl_crypto::AccountId;
 
@@ -3771,5 +3867,17 @@ mod local_tests {
         assert_eq!(v2_bin[0].1["ledger_index"], 90_000_000);
         assert_eq!(v2_bin[0].1["close_time_iso"], "2026-12-10T01:23:45Z");
         assert_eq!(v2_bin[0].1["validated"], true);
+    }
+
+    #[test]
+    fn zstd_decode_bounded_enforces_limit() {
+        let payload = vec![b'A'; 4096];
+        let comp = zstd::encode_all(Cursor::new(&payload), 3).unwrap();
+        // Exact limit succeeds.
+        let decoded = zstd_decode_bounded(&comp, 4096).unwrap();
+        assert_eq!(decoded, payload);
+        // Limit smaller than decompressed payload fails.
+        let err = zstd_decode_bounded(&comp, 4095).unwrap_err();
+        assert!(err.contains("exceeds limit"), "unexpected err: {err}");
     }
 }

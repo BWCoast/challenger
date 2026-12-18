@@ -66,10 +66,33 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    fn encode(&self) -> Vec<u8> {
-        let mut e = Enc(Vec::with_capacity(
-            160 + self.header.len() + self.undo.len() * 40,
-        ));
+    fn encode(&self) -> Result<Vec<u8>, FlatStateError> {
+        let header_len = u32::try_from(self.header.len()).map_err(|_| {
+            FlatStateError::Limit(format!(
+                "journal entry header too large ({} bytes)",
+                self.header.len()
+            ))
+        })?;
+        let undo_count = u32::try_from(self.undo.len()).map_err(|_| {
+            FlatStateError::Limit(format!(
+                "journal entry undo list too large ({} items)",
+                self.undo.len()
+            ))
+        })?;
+        let body_len = 122usize
+            .checked_add(self.header.len())
+            .and_then(|n| self.undo.len().checked_mul(40).and_then(|u| n.checked_add(u)))
+            .ok_or_else(|| {
+                FlatStateError::Limit(format!(
+                    "journal entry body exceeds maximum size ({MAX_ENTRY_BODY} bytes)"
+                ))
+            })?;
+        if body_len > MAX_ENTRY_BODY {
+            return Err(FlatStateError::Limit(format!(
+                "journal entry body of {body_len} bytes exceeds maximum ({MAX_ENTRY_BODY} bytes)"
+            )));
+        }
+        let mut e = Enc(Vec::with_capacity(body_len));
         e.u8(self.kind);
         e.u8(self.flags);
         e.u32(self.seq);
@@ -82,13 +105,14 @@ impl Entry {
         e.u64(self.start.1);
         e.u32(self.end.0);
         e.u64(self.end.1);
-        e.var_bytes(&self.header);
-        e.u32(self.undo.len() as u32);
+        e.u32(header_len);
+        e.bytes(&self.header);
+        e.u32(undo_count);
         for (key, loc) in &self.undo {
             e.bytes(key);
             e.u64(loc.0);
         }
-        e.0
+        Ok(e.0)
     }
 
     fn decode(body: &[u8]) -> Option<Self> {
@@ -128,14 +152,29 @@ impl Entry {
         })
     }
 
-    fn frame(&self) -> Vec<u8> {
-        let body = self.encode();
-        let mut out = Vec::with_capacity(body.len() + 12);
+    fn frame(&self) -> Result<Vec<u8>, FlatStateError> {
+        let body = self.encode()?;
+        if body.len() > MAX_ENTRY_BODY {
+            return Err(FlatStateError::Limit(format!(
+                "journal entry body of {} bytes exceeds maximum ({MAX_ENTRY_BODY} bytes)",
+                body.len()
+            )));
+        }
+        let body_len_u32 = u32::try_from(body.len()).map_err(|_| {
+            FlatStateError::Limit(format!(
+                "journal entry body of {} bytes exceeds u32::MAX",
+                body.len()
+            ))
+        })?;
+        let total_len = body.len().checked_add(12).ok_or_else(|| {
+            FlatStateError::Limit("journal entry frame length overflow".to_owned())
+        })?;
+        let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(ENTRY_MAGIC);
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body_len_u32.to_le_bytes());
         out.extend_from_slice(&body);
         out.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
-        out
+        Ok(out)
     }
 }
 
@@ -230,7 +269,7 @@ impl Journal {
 
     /// Appends one entry at the current position.
     pub(crate) fn append(&mut self, entry: &Entry) -> Result<(), FlatStateError> {
-        let frame = entry.frame();
+        let frame = entry.frame()?;
         self.dirty.store(true, Ordering::Release);
         self.file.write_all_at(&frame, self.len)?;
         self.len += frame.len() as u64;
@@ -275,7 +314,7 @@ impl Journal {
             .open(&tmp)?;
         let mut buf = Self::header().to_vec();
         for e in entries {
-            buf.extend_from_slice(&e.frame());
+            buf.extend_from_slice(&e.frame()?);
         }
         file.write_all_at(&buf, 0)?;
         if durable {
@@ -332,8 +371,9 @@ mod tests {
     fn entries_roundtrip_and_torn_tail() {
         let a = sample(5);
         let b = sample(6);
-        let mut bytes = a.frame();
-        bytes.extend_from_slice(&b.frame());
+        let a_frame = a.frame().unwrap();
+        let mut bytes = a_frame.clone();
+        bytes.extend_from_slice(&b.frame().unwrap());
         let (got, used) = parse_entries(&bytes);
         assert_eq!(got, vec![a.clone(), b]);
         assert_eq!(used, bytes.len());
@@ -341,7 +381,7 @@ mod tests {
             let (got, used) = parse_entries(&bytes[..cut]);
             assert!(got.len() <= 1);
             assert!(used <= cut);
-            if cut >= a.frame().len() {
+            if cut >= a_frame.len() {
                 assert_eq!(got.len(), 1);
             } else {
                 assert!(got.is_empty());

@@ -1269,9 +1269,11 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
     }
 
     let mut ws_buf = WsReadBuf::new(initial_buf);
-    let mut telemetry_rx = handle.subscribe_telemetry();
+    let mut tip_rx = handle.subscribe_validated_tip();
+    let mut proposed_rx = handle.subscribe_proposed_txs();
     let mut subscribed_ledger = false;
-    let mut last_pushed_seq: u32 = 0;
+    let mut subscribed_proposed = false;
+    let mut last_pushed_seq: u32 = tip_rx.borrow().validated_seq;
 
     loop {
         tokio::select! {
@@ -1286,6 +1288,7 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                             handle,
                             is_admin,
                             &mut subscribed_ledger,
+                            &mut subscribed_proposed,
                         )
                         .await;
                         let bytes = serde_json::to_vec(&resp).unwrap_or_default();
@@ -1308,44 +1311,43 @@ Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     _ => {}
                 }
             }
-            changed = telemetry_rx.changed(), if subscribed_ledger => {
+            changed = tip_rx.changed(), if subscribed_ledger => {
                 if changed.is_err() {
                     break;
                 }
-                let next = telemetry_rx.borrow_and_update().clone();
-                if let Some(cached) = next {
-                    if let Ok(snap) = serde_json::from_slice::<Value>(&cached.json_bytes) {
-                        let vl = snap.get("ledger").and_then(|l| l.get("validated"));
-                        let seq = vl
-                            .and_then(|v| v.get("ledger_seq"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as u32;
-                        if seq > last_pushed_seq {
-                            last_pushed_seq = seq;
-                            let fees = snap
-                                .get("ledger")
-                                .and_then(|l| l.get("open"))
-                                .and_then(|o| o.get("fees"));
-                            let event = json!({
-                                "type": "ledgerClosed",
-                                "ledger_index": seq,
-                                "ledger_hash": vl.and_then(|v| v.get("ledger_hash")).cloned().unwrap_or(json!("")),
-                                "ledger_time": vl.and_then(|v| v.get("close_time")).cloned().unwrap_or(json!(0)),
-                                "fee_base": fees.and_then(|f| f.get("base_drops")).cloned().unwrap_or(json!(10)),
-                                "reserve_base": fees.and_then(|f| f.get("reserve_base_drops")).cloned().unwrap_or(json!(1_000_000)),
-                                "reserve_inc": fees.and_then(|f| f.get("reserve_increment_drops")).cloned().unwrap_or(json!(200_000)),
-                                "validated_ledgers": snap
-                                    .get("node")
-                                    .and_then(|n| n.get("complete_ledgers"))
-                                    .cloned()
-                                    .unwrap_or(json!("empty")),
-                            });
-                            let bytes = serde_json::to_vec(&event).unwrap_or_default();
-                            if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
-                                break;
-                            }
+                let tip = tip_rx.borrow_and_update().clone();
+                let seq = tip.validated_seq;
+                if seq > last_pushed_seq {
+                    last_pushed_seq = seq;
+                    let close_time = tip
+                        .validated_header
+                        .as_ref()
+                        .map(|h| h.close_time)
+                        .unwrap_or(0);
+                    let event = json!({
+                        "type": "ledgerClosed",
+                        "ledger_index": seq,
+                        "ledger_hash": hex::encode_upper(tip.validated_hash.0),
+                        "ledger_time": close_time,
+                        "fee_base": tip.fees.base_drops,
+                        "reserve_base": tip.fees.reserve_base_drops,
+                        "reserve_inc": tip.fees.reserve_increment_drops,
+                    });
+                    let bytes = serde_json::to_vec(&event).unwrap_or_default();
+                    if write_ws_frame(stream, 0x01, &bytes).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            tx_ev = proposed_rx.recv(), if subscribed_proposed => {
+                match tx_ev {
+                    Ok(json_text) => {
+                        if write_ws_frame(stream, 0x01, json_text.as_bytes()).await.is_err() {
+                            break;
                         }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
@@ -1357,6 +1359,7 @@ async fn process_ws_rpc_frame(
     handle: &ValidatorHandle,
     is_admin: bool,
     subscribed_ledger: &mut bool,
+    subscribed_proposed: &mut bool,
 ) -> Value {
     let parsed: Value = match serde_json::from_slice(payload) {
         Ok(v) => v,
@@ -1398,6 +1401,9 @@ async fn process_ws_rpc_frame(
             if streams.iter().any(|s| s.as_str() == Some("ledger")) {
                 *subscribed_ledger = true;
             }
+            if streams.iter().any(|s| s.as_str() == Some("transactions_proposed")) {
+                *subscribed_proposed = true;
+            }
         }
         let mut resp = json!({
             "status": "success",
@@ -1413,6 +1419,9 @@ async fn process_ws_rpc_frame(
         if let Some(streams) = obj.get("streams").and_then(Value::as_array) {
             if streams.iter().any(|s| s.as_str() == Some("ledger")) {
                 *subscribed_ledger = false;
+            }
+            if streams.iter().any(|s| s.as_str() == Some("transactions_proposed")) {
+                *subscribed_proposed = false;
             }
         }
         let mut resp = json!({

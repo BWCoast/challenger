@@ -27,7 +27,7 @@ impl DerefMut for ZeroizeVec {
 
 impl Drop for ZeroizeVec {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.0);
+        k256::elliptic_curve::zeroize::Zeroize::zeroize(&mut self.0);
     }
 }
 
@@ -73,11 +73,27 @@ impl TokenType {
     }
 }
 
+struct ZeroizeSha256(Sha256);
+
+impl Drop for ZeroizeSha256 {
+    fn drop(&mut self) {
+        // SAFETY: `Sha256` (`CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, U32>>`) is a flat
+        // POD struct of integer state, byte block buffer, cursor, and `PhantomData` where
+        // all-zero bytes are valid and no destructor invariants exist.
+        unsafe { k256::elliptic_curve::zeroize::zeroize_flat_type(&mut self.0) };
+    }
+}
+
 fn double_sha256_checksum(data: &[u8]) -> [u8; 4] {
-    let first = Sha256::digest(data);
-    let second = Sha256::digest(first);
+    let mut hasher = ZeroizeSha256(Sha256::new());
+    hasher.0.update(data);
+    let mut first = hasher.0.finalize_reset();
+    hasher.0.update(first);
+    zeroize_bytes(&mut first);
+    let mut second = hasher.0.finalize_reset();
     let mut checksum = [0u8; 4];
     checksum.copy_from_slice(&second[..4]);
+    zeroize_bytes(&mut second);
     checksum
 }
 

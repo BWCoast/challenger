@@ -8,7 +8,7 @@
 use crate::r2::ObjectStore;
 use rayon::prelude::*;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Cursor, Write};
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -65,7 +65,17 @@ pub async fn run_build_tx_global(
                         match st.get(&key).await {
                             Ok(Some(comp)) => {
                                 let raw = tokio::task::spawn_blocking(move || {
-                                    zstd::decode_all(Cursor::new(&comp)).ok()
+                                    const MAX_TXFP_DECOMPRESSED: u64 = 32 * 1024 * 1024;
+                                    let dec =
+                                        zstd::stream::Decoder::new(Cursor::new(&comp)).ok()?;
+                                    let mut buf = Vec::new();
+                                    dec.take(MAX_TXFP_DECOMPRESSED + 1)
+                                        .read_to_end(&mut buf)
+                                        .ok()?;
+                                    if buf.len() as u64 > MAX_TXFP_DECOMPRESSED {
+                                        return None;
+                                    }
+                                    Some(buf)
                                 })
                                 .await
                                 .ok()

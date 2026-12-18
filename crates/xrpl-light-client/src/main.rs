@@ -1180,12 +1180,17 @@ async fn run_overlay_loop(
                     let mut guard = state.discovered_peers.lock().await;
                     for ep in eps.endpoints_v2 {
                         if let Ok(addr) = ep.endpoint.parse::<SocketAddr>() {
-                            if is_public_ip(addr.ip()) && addr.port() != 0 && !guard.contains(&addr)
+                            let canon_ip = addr.ip().to_canonical();
+                            if is_public_ip(canon_ip)
+                                && addr.port() != 0
+                                && !guard
+                                    .iter()
+                                    .any(|existing| existing.ip().to_canonical() == canon_ip)
                             {
                                 if guard.len() >= 64 {
                                     guard.pop_front();
                                 }
-                                guard.push_back(addr);
+                                guard.push_back(SocketAddr::new(canon_ip, addr.port()));
                             }
                         }
                     }
@@ -3252,8 +3257,11 @@ fn json_response(status: StatusCode, body: Value) -> Response {
 }
 
 fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            let is_this_network = a == 0;
             !v4.is_private()
                 && !v4.is_loopback()
                 && !v4.is_link_local()
@@ -3261,9 +3269,15 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 && !v4.is_documentation()
                 && !v4.is_unspecified()
                 && !v4.is_multicast()
+                && !is_cgnat
+                && !is_this_network
         }
         IpAddr::V6(v6) => {
-            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !v6.is_unique_local()
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
         }
     }
 }

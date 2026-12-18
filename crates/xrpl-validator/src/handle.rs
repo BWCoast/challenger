@@ -323,6 +323,7 @@ pub struct ValidatorHandle {
     cmd_tx: mpsc::Sender<QueuedCommand>,
     shutdown_tx: watch::Sender<bool>,
     telemetry_rx: watch::Receiver<Option<Arc<CachedTelemetry>>>,
+    proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
     validated_tip_rx: watch::Receiver<Arc<PublishedTip>>,
     rpc_metrics: Arc<RpcRuntimeMetrics>,
     rpc_read_sem: Arc<Semaphore>,
@@ -341,6 +342,7 @@ impl ValidatorHandle {
         cmd_tx: mpsc::Sender<QueuedCommand>,
         shutdown_tx: watch::Sender<bool>,
         telemetry_rx: watch::Receiver<Option<Arc<CachedTelemetry>>>,
+        proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
         validated_tip_rx: watch::Receiver<Arc<PublishedTip>>,
         rpc_metrics: Arc<RpcRuntimeMetrics>,
         local_peer_addr: SocketAddr,
@@ -351,6 +353,7 @@ impl ValidatorHandle {
             cmd_tx,
             shutdown_tx,
             telemetry_rx,
+            proposed_tx_tx,
             validated_tip_rx,
             rpc_metrics,
             rpc_read_sem: Arc::new(Semaphore::new(MAX_INFLIGHT_RPC_READS)),
@@ -914,6 +917,20 @@ impl ValidatorHandle {
         &self,
     ) -> tokio::sync::watch::Receiver<Option<Arc<CachedTelemetry>>> {
         self.telemetry_rx.clone()
+    }
+
+    /// Subscribes to live admitted P2P mempool transactions (`transactions_proposed`).
+    #[must_use]
+    pub(crate) fn subscribe_proposed_txs(&self) -> tokio::sync::broadcast::Receiver<Arc<String>> {
+        self.proposed_tx_tx.subscribe()
+    }
+
+    /// Subscribes to instant validated-tip updates (fires immediately on ledger validation, zero telemetry-tick lag).
+    #[must_use]
+    pub(crate) fn subscribe_validated_tip(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<PublishedTip>> {
+        self.validated_tip_rx.clone()
     }
 
     /// Dials an outbound peer address via the node's overlay manager.

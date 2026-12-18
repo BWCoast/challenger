@@ -2436,6 +2436,9 @@ mod tests {
 
         let mut amm_root = sb.peek(&Keylet::account(&amm_acct.id)).unwrap().unwrap();
         amm_root.set_h256(sf::AMMID, amm_k.key).unwrap();
+        amm_root
+            .set_amount(sf::BALANCE, STAmount::zero_xrp())
+            .unwrap();
         sb.update(Keylet::account(&amm_acct.id).key, amm_root)
             .unwrap();
 

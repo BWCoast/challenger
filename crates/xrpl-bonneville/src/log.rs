@@ -577,13 +577,17 @@ pub(crate) fn segment_path(dir: &Path, id: u32) -> PathBuf {
     dir.join(format!("objects-{id:06}.log"))
 }
 
-/// Parses `objects-NNNNNN.log` into its id.
+/// Parses `objects-NNNNNN.log` into its id, rejecting out-of-range ids (`0` or `> MAX_SEGMENT_ID`).
 pub(crate) fn parse_segment_name(name: &str) -> Option<u32> {
     let digits = name.strip_prefix("objects-")?.strip_suffix(".log")?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok()
+    let id: u32 = digits.parse().ok()?;
+    if id == 0 || id > MAX_SEGMENT_ID {
+        return None;
+    }
+    Some(id)
 }
 
 /// Lists `(id, path, file_len)` of every segment file in `dir`, ascending by id.
@@ -735,6 +739,11 @@ impl Log {
         live_bytes: u64,
         tomb_bytes: u64,
     ) -> Result<(), FlatStateError> {
+        if id == 0 || id > MAX_SEGMENT_ID {
+            return Err(FlatStateError::corrupt(format!(
+                "segment id {id} out of range (1..={MAX_SEGMENT_ID})"
+            )));
+        }
         let path = segment_path(&self.dir, id);
         let file = OpenOptions::new().read(true).write(true).open(&path)?;
         let (hid, clean_seq) = read_segment_header(&file)?;
@@ -1043,8 +1052,14 @@ mod tests {
 
     #[test]
     fn segment_names() {
+        assert_eq!(parse_segment_name("objects-000001.log"), Some(1));
         assert_eq!(parse_segment_name("objects-000012.log"), Some(12));
-        assert_eq!(parse_segment_name("objects-1234567.log"), Some(1_234_567));
+        assert_eq!(
+            parse_segment_name(&format!("objects-{MAX_SEGMENT_ID:06}.log")),
+            Some(MAX_SEGMENT_ID)
+        );
+        assert_eq!(parse_segment_name("objects-000000.log"), None);
+        assert_eq!(parse_segment_name("objects-1234567.log"), None);
         assert_eq!(parse_segment_name("objects-.log"), None);
         assert_eq!(parse_segment_name("journal.log"), None);
     }

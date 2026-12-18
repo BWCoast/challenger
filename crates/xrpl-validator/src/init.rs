@@ -420,13 +420,14 @@ fn write_owner_only(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     use std::io::Write as _;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let mut f = fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
             .open(path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
         f.write_all(data)?;
         f.flush()
     }

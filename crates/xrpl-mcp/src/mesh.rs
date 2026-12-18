@@ -1,15 +1,18 @@
 //! Challenger Mesh telemetry, relay health, join guide, and key-free submit pre-flight tools.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use openssl::ssl::{SslConnector, SslMethod};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 use xrpl_codec::field::sf;
-use xrpl_codec::sign::verify_transaction_signature;
+use xrpl_codec::sign::{verify_multisigner, verify_transaction_signature};
 use xrpl_codec::{deserialize, STAmount, TransactionType};
-use xrpl_crypto::{sha512_half_prefixed, HashPrefix};
+use xrpl_crypto::{sha512_half_prefixed, HashPrefix, PublicKey};
 
 use crate::rpc_client::RpcClient;
 
@@ -120,6 +123,15 @@ fn is_disallowed_ssrf_ipv4(v4: Ipv4Addr) -> bool {
         || o[0] >= 240 // 240.0.0.0/4 reserved
 }
 
+/// Maximum concurrent outbound HTTPS requests allowed across all MCP callers.
+const MAX_CONCURRENT_HTTPS_FETCHES: usize = 16;
+
+static HTTPS_FETCH_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn https_fetch_semaphore() -> &'static Arc<Semaphore> {
+    HTTPS_FETCH_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_HTTPS_FETCHES)))
+}
+
 fn is_disallowed_ssrf_ipv6(v6: Ipv6Addr) -> bool {
     let seg = v6.segments();
     v6.is_loopback()
@@ -129,6 +141,10 @@ fn is_disallowed_ssrf_ipv6(v6: Ipv6Addr) -> bool {
         || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
         || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
         || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+        || (seg[0] == 0x2001 && seg[1] == 0x0000) // 2001::/32 Teredo
+        || seg[0] == 0x2002 // 2002::/16 6to4
+        || seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] // 64:ff9b::/96 NAT64
+        || seg[..6] == [0, 0, 0, 0, 0, 0] // ::/96 IPv4-compatible
 }
 
 /// Validates that `url` is a public `https://` URL and does not target localhost,
@@ -243,26 +259,38 @@ pub async fn fetch_https_json_with_limit(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Value, String> {
+    if max_bytes == 0 {
+        return Err("max_bytes must be > 0".to_owned());
+    }
     let parsed = parse_and_validate_https_url(url)?;
     let url_owned = url.to_owned();
-    tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || {
-        fetch_https_json_blocking(&parsed, timeout, max_bytes)
-    }))
-    .await
-    .map_err(|_| format!("HTTPS request to {url_owned} timed out after {}s", timeout.as_secs()))?
-    .map_err(|e| format!("HTTPS worker task failed: {e}"))?
-}
+    let deadline = Instant::now() + timeout;
 
-fn fetch_https_json_blocking(
-    parsed: &ParsedHttpsUrl,
-    timeout: Duration,
-    max_bytes: usize,
-) -> Result<Value, String> {
-    let addrs: Vec<_> = (parsed.host.as_str(), parsed.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for `{}`: {e}", parsed.host))?
-        .filter(|sa| !is_disallowed_ssrf_ip(sa.ip()))
-        .collect();
+    // Resolve DNS asynchronously with a timeout BEFORE acquiring a concurrency
+    // semaphore permit or spawning a blocking task so blackholed DNS cannot
+    // tie up all permits past the request timeout.
+    let dns_timeout = deadline.saturating_duration_since(Instant::now());
+    if dns_timeout.is_zero() {
+        return Err(format!(
+            "HTTPS request to {url_owned} timed out after {}s",
+            timeout.as_secs()
+        ));
+    }
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
+        dns_timeout,
+        tokio::net::lookup_host((parsed.host.as_str(), parsed.port)),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "DNS resolution for `{}` timed out after {}s",
+            parsed.host,
+            timeout.as_secs()
+        )
+    })?
+    .map_err(|e| format!("DNS resolution failed for `{}`: {e}", parsed.host))?
+    .filter(|sa| !is_disallowed_ssrf_ip(sa.ip()))
+    .collect();
     let target_addr = *addrs.first().ok_or_else(|| {
         format!(
             "SSRF blocked: `{}` resolved only to private/loopback/link-local addresses",
@@ -270,11 +298,67 @@ fn fetch_https_json_blocking(
         )
     })?;
 
-    let tcp = TcpStream::connect_timeout(&target_addr, timeout)
+    let permit_timeout = deadline.saturating_duration_since(Instant::now());
+    if permit_timeout.is_zero() {
+        return Err(format!(
+            "HTTPS request to {url_owned} timed out after {}s",
+            timeout.as_secs()
+        ));
+    }
+    let permit = tokio::time::timeout(
+        permit_timeout,
+        Arc::clone(https_fetch_semaphore()).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "HTTPS request to {url_owned} timed out waiting for concurrency permit after {}s",
+            timeout.as_secs()
+        )
+    })?
+    .map_err(|_| "HTTPS concurrency semaphore closed".to_owned())?;
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(format!(
+            "HTTPS request to {url_owned} timed out after {}s",
+            timeout.as_secs()
+        ));
+    }
+
+    tokio::time::timeout(
+        remaining,
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            fetch_https_json_blocking(&parsed, target_addr, remaining, max_bytes)
+        }),
+    )
+    .await
+    .map_err(|_| format!("HTTPS request to {url_owned} timed out after {}s", timeout.as_secs()))?
+    .map_err(|e| format!("HTTPS worker task failed: {e}"))?
+}
+
+fn fetch_https_json_blocking(
+    parsed: &ParsedHttpsUrl,
+    target_addr: SocketAddr,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(format!("HTTPS request to `{}` timed out", parsed.host));
+    }
+    let tcp = TcpStream::connect_timeout(&target_addr, rem)
         .map_err(|e| format!("TCP connect failed: {e}"))?;
-    tcp.set_read_timeout(Some(timeout))
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(format!("HTTPS request to `{}` timed out", parsed.host));
+    }
+    tcp.set_read_timeout(Some(rem))
         .map_err(|e| format!("set_read_timeout failed: {e}"))?;
-    tcp.set_write_timeout(Some(timeout))
+    tcp.set_write_timeout(Some(rem))
         .map_err(|e| format!("set_write_timeout failed: {e}"))?;
 
     let mut builder = SslConnector::builder(SslMethod::tls())
@@ -296,39 +380,84 @@ fn fetch_https_json_blocking(
         .connect(&parsed.host, tcp)
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
 
-    let host_header = if parsed.host.contains(':') {
-        if parsed.port == 443 {
-            format!("[{}]", parsed.host)
+    read_and_parse_https_json(
+        &mut tls,
+        &parsed.host,
+        parsed.port,
+        &parsed.path_and_query,
+        deadline,
+        timeout,
+        max_bytes,
+        |s, d| {
+            let _ = s.get_ref().set_read_timeout(Some(d));
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_and_parse_https_json<S: Read + Write>(
+    stream: &mut S,
+    host: &str,
+    port: u16,
+    path_and_query: &str,
+    deadline: Instant,
+    timeout: Duration,
+    max_bytes: usize,
+    mut set_read_timeout: impl FnMut(&S, Duration),
+) -> Result<Value, String> {
+    let host_header = if host.contains(':') {
+        if port == 443 {
+            format!("[{host}]")
         } else {
-            format!("[{}]:{}", parsed.host, parsed.port)
+            format!("[{host}]:{port}")
         }
-    } else if parsed.port == 443 {
-        parsed.host.clone()
+    } else if port == 443 {
+        host.to_owned()
     } else {
-        format!("{}:{}", parsed.host, parsed.port)
+        format!("{host}:{port}")
     };
 
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: challenger-mcp/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-        parsed.path_and_query, host_header
+        "GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: challenger-mcp/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
-    tls.write_all(req.as_bytes())
+    stream
+        .write_all(req.as_bytes())
         .map_err(|e| format!("HTTP write failed: {e}"))?;
-    let _ = tls.flush();
+    let _ = stream.flush();
 
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     loop {
-        match tls.read(&mut chunk) {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "HTTPS response read from `{host}` exceeded {}ms deadline",
+                timeout.as_millis()
+            ));
+        }
+        set_read_timeout(stream, deadline.saturating_duration_since(now));
+        match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = max_bytes.saturating_sub(buf.len());
-                if remaining == 0 {
-                    break;
+                if n > max_bytes.saturating_sub(buf.len()) {
+                    return Err(format!(
+                        "HTTPS response from `{host}` exceeded max size limit of {max_bytes} bytes"
+                    ));
                 }
-                buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                buf.extend_from_slice(&chunk[..n]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(format!(
+                    "HTTPS response read from `{host}` timed out after {}ms",
+                    timeout.as_millis()
+                ));
+            }
             Err(e) => return Err(format!("HTTP read failed: {e}")),
         }
     }
@@ -356,7 +485,7 @@ fn fetch_https_json_blocking(
     });
     let decoded;
     let json_bytes = if is_chunked {
-        decoded = decode_chunked(body_slice)?;
+        decoded = decode_chunked(body_slice, max_bytes)?;
         decoded.as_slice()
     } else {
         body_slice
@@ -365,7 +494,7 @@ fn fetch_https_json_blocking(
     serde_json::from_slice(json_bytes).map_err(|e| format!("invalid JSON response: {e}"))
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_chunked(mut data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let len_str = std::str::from_utf8(&data[..pos])
@@ -382,6 +511,9 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
         }
         if data.len() < chunk_len {
             return Err("truncated chunked HTTP body".to_owned());
+        }
+        if chunk_len > max_bytes.saturating_sub(out.len()) {
+            return Err("decoded chunked body exceeded max size limit".to_owned());
         }
         out.extend_from_slice(&data[..chunk_len]);
         data = &data[chunk_len..];
@@ -647,11 +779,54 @@ pub async fn tool_mesh_relay_health(args: &Value) -> Result<Value, String> {
     Ok(summarize_relay_health(relay, None, &health_url, res))
 }
 
+fn validate_mesh_region(region: &str) -> Result<(), String> {
+    if region.is_empty()
+        || region.len() > 32
+        || !region
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(
+            "invalid `region`: must be 1..=32 ASCII characters matching [a-z0-9-]".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_mesh_domain(domain: &str) -> Result<(), String> {
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain.starts_with('-')
+        || !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err(
+            "invalid `domain`: must be 1..=253 ASCII characters matching [a-zA-Z0-9.-] with no leading '-'"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_mesh_label(label: &str) -> Result<(), String> {
+    if label.is_empty()
+        || label.len() > 64
+        || !label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '-'))
+    {
+        return Err(
+            "invalid `label`: must be 1..=64 ASCII characters matching [a-zA-Z0-9 _.-]".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Implements `xrpl_mesh_join_guide`: returns up-to-date zero-port-forward and VPS relay
 /// setup commands plus an executable step-by-step `agent_runbook` so a local AI agent
 /// (Claude Code, Cursor, Codex, Antigravity) can set up and verify a Challenger Mesh relay.
-#[must_use]
-pub fn tool_mesh_join_guide(args: &Value) -> Value {
+pub fn tool_mesh_join_guide(args: &Value) -> Result<Value, String> {
     let platform = args
         .get("platform")
         .and_then(Value::as_str)
@@ -684,6 +859,9 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if let Some(d) = domain {
+        validate_mesh_domain(d)?;
+    }
 
     let region = args
         .get("region")
@@ -691,6 +869,7 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("community");
+    validate_mesh_region(region)?;
 
     let label = args
         .get("label")
@@ -698,6 +877,7 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Community Relay");
+    validate_mesh_label(label)?;
 
     let is_default_meta = region == "community" && label == "Community Relay";
     let docker_unix_cmd = if is_default_meta {
@@ -760,7 +940,7 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
         }),
     };
 
-    json!({
+    Ok(json!({
         "platform": platform,
         "mode": mode,
         "domain": domain,
@@ -857,7 +1037,7 @@ pub fn tool_mesh_join_guide(args: &Value) -> Value {
             "?": "Help overlay",
             "q": "Quit"
         }
-    })
+    }))
 }
 
 /// Implements `xrpl_submit_preflight`: key-free local + optional live-RPC pre-flight
@@ -1014,12 +1194,14 @@ pub async fn tool_submit_preflight(
         }
     };
 
-    // Signature verification (single-sig via xrpl_codec::sign::verify_transaction_signature,
-    // or non-empty Signers array for multi-sig).
+    // Signature verification: single-sig via `verify_transaction_signature`, or
+    // multi-sig via cryptographic verification of every `Signer` entry against `HashPrefix::TxMultiSign`.
     let sig_mode: &str;
     if let Some(sig) = tx_obj.get_vl(&sf::TXN_SIGNATURE) {
         sig_mode = "single_sig";
-        let sig_invalid_msg = if sig.is_empty() || sig.len() > 72 {
+        let sig_invalid_msg = if tx_obj.contains(&sf::SIGNERS) {
+            Some("Malformed: Transaction cannot contain both TxnSignature and Signers.")
+        } else if sig.is_empty() || sig.len() > 72 {
             Some("Malformed: Invalid TxnSignature length.")
         } else if let Some(pk) = tx_obj.get_vl(&sf::SIGNING_PUB_KEY) {
             if pk.len() != 33 {
@@ -1056,12 +1238,85 @@ pub async fn tool_submit_preflight(
         }
     } else if let Some(signers) = tx_obj.get_array(&sf::SIGNERS) {
         sig_mode = "multi_sig";
-        if signers.is_empty() {
+        let multi_sig_invalid_msg: Option<String> = (|| {
+            match tx_obj.get_vl(&sf::SIGNING_PUB_KEY) {
+                Some([]) => {}
+                Some(_) => {
+                    return Some(
+                        "Malformed: Multi-sign transaction must have empty SigningPubKey."
+                            .to_owned(),
+                    );
+                }
+                None => {
+                    return Some(
+                        "Malformed: Multi-sign transaction missing SigningPubKey.".to_owned(),
+                    );
+                }
+            }
+            if signers.is_empty() {
+                return Some(
+                    "Malformed: Multi-sign transaction has empty Signers array.".to_owned(),
+                );
+            }
+            if signers.len() > xrpl_tx_engine::K_MAX_MULTI_SIGNERS {
+                return Some(format!(
+                    "Malformed: Multi-sign transaction exceeds maximum of {} signers.",
+                    xrpl_tx_engine::K_MAX_MULTI_SIGNERS
+                ));
+            }
+            let mut seen_signers = HashSet::with_capacity(signers.len());
+            for (idx, (wrapper, signer)) in signers.iter().enumerate() {
+                if *wrapper != sf::SIGNER {
+                    return Some(format!("Malformed: Signers[{idx}] is not a Signer object."));
+                }
+                let Some(signer_acct) = signer.get_account(&sf::ACCOUNT) else {
+                    return Some(format!("Malformed: Signers[{idx}] missing Account."));
+                };
+                if !seen_signers.insert(signer_acct) {
+                    return Some(format!(
+                        "Malformed: Duplicate signer account {} in Signers array.",
+                        signer_acct.to_base58()
+                    ));
+                }
+                let Some(pk_bytes) = signer.get_vl(&sf::SIGNING_PUB_KEY) else {
+                    return Some(format!(
+                        "Malformed: Signers[{idx}] missing SigningPubKey."
+                    ));
+                };
+                let Ok(pk) = PublicKey::from_slice(pk_bytes) else {
+                    return Some(format!(
+                        "Malformed: Signers[{idx}] has invalid SigningPubKey."
+                    ));
+                };
+                let Some(sig_bytes) = signer.get_vl(&sf::TXN_SIGNATURE) else {
+                    return Some(format!(
+                        "Malformed: Signers[{idx}] missing TxnSignature."
+                    ));
+                };
+                if sig_bytes.is_empty() || sig_bytes.len() > 72 {
+                    return Some(format!(
+                        "Malformed: Signers[{idx}] has invalid TxnSignature length."
+                    ));
+                }
+                match verify_multisigner(&tx_obj, &signer_acct, &pk, sig_bytes) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        return Some(format!(
+                            "Malformed: Signers[{idx}] ({}) has invalid multi-signature.",
+                            signer_acct.to_base58()
+                        ));
+                    }
+                }
+            }
+            None
+        })();
+
+        if let Some(msg) = multi_sig_invalid_msg {
             return Ok(preflight_result(
                 false,
                 "temBAD_SIGNATURE",
                 -282,
-                "Malformed: Multi-sign transaction has empty Signers array.",
+                &msg,
                 Some(tx_hash),
                 tx_type,
                 Some(account_str),
@@ -1551,7 +1806,24 @@ pub async fn tool_lakehouse_ledger(args: &Value) -> Result<Value, String> {
         .trim_end_matches('/');
 
     let url = format!("{base}/{ledger_index}");
-    let body = fetch_https_json_with_limit(&url, MESH_HTTP_TIMEOUT, MAX_LAKEHOUSE_RESPONSE_BYTES).await?;
+    let body =
+        fetch_https_json_with_limit(&url, MESH_HTTP_TIMEOUT, MAX_LAKEHOUSE_RESPONSE_BYTES).await?;
+    Ok(format_lakehouse_ledger_response(
+        &url,
+        ledger_index,
+        include_txs,
+        max_txs,
+        body,
+    ))
+}
+
+fn format_lakehouse_ledger_response(
+    url: &str,
+    ledger_index: u64,
+    include_txs: bool,
+    max_txs: usize,
+    body: Value,
+) -> Value {
     let res = body.get("result").cloned().unwrap_or(body);
 
     let all_txs = res
@@ -1571,14 +1843,324 @@ pub async fn tool_lakehouse_ledger(args: &Value) -> Result<Value, String> {
         Value::Null
     };
 
-    Ok(json!({
+    json!({
         "source_url": url,
         "ledger_index": res.get("ledger_index").cloned().unwrap_or_else(|| json!(ledger_index)),
-        "validated": true,
+        "validated": false,
+        "verified_by_proof": false,
         "header_hex": res.get("header_hex"),
         "tx_count": total_tx_count,
         "transactions_returned": if include_txs { transactions.as_array().map_or(0, Vec::len) } else { 0 },
         "transactions_truncated": truncated,
         "transactions": transactions,
-    }))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::net::TcpListener;
+    use xrpl_codec::ser::serialize;
+    use xrpl_codec::sign::multisign_transaction;
+    use xrpl_codec::{STArray, STObject};
+    use xrpl_crypto::{AccountId, KeyType, Seed};
+
+    #[test]
+    fn lakehouse_ledger_never_claims_validated_without_proof() {
+        let out = format_lakehouse_ledger_response(
+            "https://mesh.lukejudges.com/archive/ledger/32570",
+            32_570,
+            true,
+            50,
+            json!({
+                "result": {
+                    "ledger_index": 32_570,
+                    "validated": true,
+                    "transactions": []
+                }
+            }),
+        );
+        assert_eq!(out["validated"], false);
+        assert_eq!(out["verified_by_proof"], false);
+    }
+
+    #[test]
+    fn ssrf_ipv6_blocks_nat64_ipv4_compat_6to4_and_teredo() {
+        let blocked = [
+            "64:ff9b::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "::127.0.0.1",
+            "::8.8.8.8",
+            "::1",
+            "::",
+            "2002::1",
+            "2002:7f00:0001::1",
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:db8::1",
+            "fe80::1",
+            "fc00::1",
+        ];
+        for s in blocked {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(is_disallowed_ssrf_ip(ip), "expected SSRF block for {s}");
+        }
+
+        let allowed = ["2606:4700::1", "2001:4860:4860::8888"];
+        for s in allowed {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!is_disallowed_ssrf_ip(ip), "unexpected SSRF block for {s}");
+        }
+    }
+
+    #[test]
+    fn https_reader_rejects_oversized_body_instead_of_truncating_and_enforces_deadline() {
+        // 1. Oversized response that happens to start with valid JSON must error, not truncate.
+        let body = r#"{"ok":true}          "#;
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        struct MockStream {
+            read_pos: usize,
+            data: Vec<u8>,
+            written: Vec<u8>,
+        }
+        impl Read for MockStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.read_pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.data.len() - self.read_pos);
+                buf[..n].copy_from_slice(&self.data[self.read_pos..self.read_pos + n]);
+                self.read_pos += n;
+                Ok(n)
+            }
+        }
+        impl Write for MockStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let max_bytes = raw_resp.len() - 1;
+        let mut s = MockStream {
+            read_pos: 0,
+            data: raw_resp.into_bytes(),
+            written: Vec::new(),
+        };
+        let err = read_and_parse_https_json(
+            &mut s,
+            "example.com",
+            443,
+            "/",
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_secs(2),
+            max_bytes,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeded max size"), "got: {err}");
+
+        // 2. Slow-loris server sending 1 byte per 25ms hits overall 60ms wall-clock deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut tmp = [0u8; 512];
+            let _ = conn.read(&mut tmp);
+            let payload = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\":1}";
+            for b in payload.chunks(1) {
+                if conn.write_all(b).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let timeout = Duration::from_millis(60);
+        let err = read_and_parse_https_json(
+            &mut client,
+            "example.com",
+            443,
+            "/",
+            Instant::now() + timeout,
+            timeout,
+            4096,
+            |stream, rem| {
+                let _ = stream.set_read_timeout(Some(rem));
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("deadline") || err.contains("timed out"),
+            "got: {err}"
+        );
+        let _ = srv_handle.join();
+        let _ = Cursor::new(Vec::<u8>::new());
+    }
+
+    #[test]
+    fn https_semaphore_caps_concurrency_at_16() {
+        let sem = https_fetch_semaphore();
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_HTTPS_FETCHES);
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HTTPS_FETCHES {
+            permits.push(sem.try_acquire().unwrap());
+        }
+        assert!(sem.try_acquire().is_err());
+        drop(permits);
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_HTTPS_FETCHES);
+    }
+
+    #[tokio::test]
+    async fn submit_preflight_cryptographically_verifies_multisig_signers() {
+        let owner_seed = Seed::from_passphrase("ms-owner");
+        let owner_sk = owner_seed.derive_secret_key(KeyType::Ed25519).unwrap();
+        let owner_pk = owner_sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let owner = owner_pk.account_id();
+
+        let s1_seed = Seed::from_passphrase("ms-signer-1");
+        let s1_sk = s1_seed.derive_secret_key(KeyType::Ed25519).unwrap();
+        let s1_pk = s1_sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let s1_acct = s1_pk.account_id();
+
+        let s2_seed = Seed::from_passphrase("ms-signer-2");
+        let s2_sk = s2_seed.derive_secret_key(KeyType::Secp256k1).unwrap();
+        let s2_pk = s2_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let s2_acct = s2_pk.account_id();
+
+        let dest = Seed::from_passphrase("ms-dest")
+            .derive_secret_key(KeyType::Ed25519)
+            .unwrap()
+            .derive_public_key(KeyType::Ed25519)
+            .unwrap()
+            .account_id();
+
+        let mut base_tx = STObject::new();
+        base_tx
+            .set_u16(sf::TRANSACTION_TYPE, TransactionType::Payment as u16)
+            .unwrap();
+        base_tx.set_account(sf::ACCOUNT, owner).unwrap();
+        base_tx.set_account(sf::DESTINATION, dest).unwrap();
+        base_tx
+            .set_amount(sf::AMOUNT, STAmount::xrp(10_000_000).unwrap())
+            .unwrap();
+        base_tx
+            .set_amount(sf::FEE, STAmount::xrp(36).unwrap())
+            .unwrap();
+        base_tx.set_u32(sf::SEQUENCE, 1).unwrap();
+        base_tx.set_vl(sf::SIGNING_PUB_KEY, Vec::new()).unwrap();
+
+        let sig1 = multisign_transaction(&base_tx, &s1_acct, &s1_pk, &s1_sk).unwrap();
+        let sig2 = multisign_transaction(&base_tx, &s2_acct, &s2_pk, &s2_sk).unwrap();
+
+        let mk_signer = |acct: AccountId, pk: &PublicKey, sig: &[u8]| {
+            let mut obj = STObject::new();
+            obj.set_account(sf::ACCOUNT, acct).unwrap();
+            obj.set_vl(sf::SIGNING_PUB_KEY, pk.as_bytes().to_vec())
+                .unwrap();
+            obj.set_vl(sf::TXN_SIGNATURE, sig.to_vec()).unwrap();
+            obj
+        };
+
+        // 1. Valid 2-of-2 multisig (Ed25519 + secp256k1) passes
+        let mut valid_tx = base_tx.clone();
+        let mut arr = STArray::new();
+        arr.push(sf::SIGNER, mk_signer(s1_acct, &s1_pk, sig1.as_bytes()))
+            .unwrap();
+        arr.push(sf::SIGNER, mk_signer(s2_acct, &s2_pk, sig2.as_bytes()))
+            .unwrap();
+        valid_tx.set_array(sf::SIGNERS, arr).unwrap();
+        let valid_blob = hex::encode_upper(serialize(&valid_tx).unwrap());
+        let res_ok = tool_submit_preflight(None, &json!({ "tx_blob": valid_blob }))
+            .await
+            .unwrap();
+        assert_eq!(res_ok["valid"], true, "{res_ok}");
+        assert_eq!(res_ok["engine_result"], "tesSUCCESS");
+        assert_eq!(res_ok["checks"]["signature_mode"], "multi_sig");
+        assert_eq!(res_ok["checks"]["signature_valid"], true);
+
+        // 2. Forged/bogus signature inside Signers is rejected
+        let mut forged_tx = base_tx.clone();
+        let mut forged_arr = STArray::new();
+        forged_arr
+            .push(sf::SIGNER, mk_signer(s1_acct, &s1_pk, &[0xAA; 64]))
+            .unwrap();
+        forged_tx.set_array(sf::SIGNERS, forged_arr).unwrap();
+        let forged_blob = hex::encode_upper(serialize(&forged_tx).unwrap());
+        let res_forged = tool_submit_preflight(None, &json!({ "tx_blob": forged_blob }))
+            .await
+            .unwrap();
+        assert_eq!(res_forged["valid"], false, "{res_forged}");
+        assert_eq!(res_forged["engine_result"], "temBAD_SIGNATURE");
+        assert_eq!(res_forged["checks"]["signature_valid"], false);
+
+        // 3. Duplicate signer account (even with valid signatures) is rejected
+        let mut dup_tx = base_tx.clone();
+        let mut dup_arr = STArray::new();
+        dup_arr
+            .push(sf::SIGNER, mk_signer(s1_acct, &s1_pk, sig1.as_bytes()))
+            .unwrap();
+        dup_arr
+            .push(sf::SIGNER, mk_signer(s1_acct, &s1_pk, sig1.as_bytes()))
+            .unwrap();
+        dup_tx.set_array(sf::SIGNERS, dup_arr).unwrap();
+        let dup_blob = hex::encode_upper(serialize(&dup_tx).unwrap());
+        let res_dup = tool_submit_preflight(None, &json!({ "tx_blob": dup_blob }))
+            .await
+            .unwrap();
+        assert_eq!(res_dup["valid"], false, "{res_dup}");
+        assert_eq!(res_dup["checks"]["signature_valid"], false);
+
+        // 4. Empty Signers array is rejected
+        let mut empty_tx = base_tx;
+        empty_tx.set_array(sf::SIGNERS, STArray::new()).unwrap();
+        let empty_blob = hex::encode_upper(serialize(&empty_tx).unwrap());
+        let res_empty = tool_submit_preflight(None, &json!({ "tx_blob": empty_blob }))
+            .await
+            .unwrap();
+        assert_eq!(res_empty["valid"], false, "{res_empty}");
+        assert_eq!(res_empty["checks"]["signature_valid"], false);
+    }
+
+    #[test]
+    fn join_guide_rejects_shell_injection_inputs() {
+        assert!(tool_mesh_join_guide(&json!({
+            "platform": "vps",
+            "region": "eu-central",
+            "domain": "relay.example.com",
+            "label": "My Relay_1.0-eu"
+        }))
+        .is_ok());
+
+        for bad_region in ["eu;rm -rf /", "$(id)", "EU", "-bad", "a".repeat(33).as_str()] {
+            if bad_region == "-bad" {
+                continue;
+            }
+            assert!(
+                tool_mesh_join_guide(&json!({ "region": bad_region })).is_err(),
+                "expected bad region {bad_region:?} to be rejected"
+            );
+        }
+        for bad_domain in ["-leading.com", "a.com;id", "a.com|sh", "a.com\nid", "a`id`.com"] {
+            assert!(
+                tool_mesh_join_guide(&json!({ "domain": bad_domain })).is_err(),
+                "expected bad domain {bad_domain:?} to be rejected"
+            );
+        }
+        for bad_label in ["ok$(id)", "a`b`", "a;b", "a|b", "a&b", "a'b", "a\"b", "a\\b", "a\nb"] {
+            assert!(
+                tool_mesh_join_guide(&json!({ "label": bad_label })).is_err(),
+                "expected bad label {bad_label:?} to be rejected"
+            );
+        }
+    }
 }

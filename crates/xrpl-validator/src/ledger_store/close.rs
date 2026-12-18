@@ -2,31 +2,6 @@
 
 use super::*;
 
-/// Keep order-book scans and later direct XRP credits to the same account
-/// on the ordered path. Earlier credits change the destination AccountRoot,
-/// so speculating the whole group would repeatedly invalidate the suffix.
-/// This hint lives for one window only. Validation and commit order are unchanged.
-pub(super) fn prefer_sequential(tx: &STObject, recipients: &mut HashSet<AccountId>) -> bool {
-    match tx
-        .get_u16(&sf::TRANSACTION_TYPE)
-        .and_then(TransactionType::from_u16)
-    {
-        Some(TransactionType::OfferCreate) => true,
-        Some(TransactionType::Payment) => {
-            if tx.contains(&sf::PATHS) || tx.contains(&sf::SEND_MAX) {
-                return true;
-            }
-            matches!(
-                tx.get_amount(&sf::AMOUNT),
-                Some(xrpl_codec::STAmount::Xrp { .. })
-            ) && tx
-                .get_account(&sf::DESTINATION)
-                .is_some_and(|dst| !recipients.insert(dst))
-        }
-        _ => false,
-    }
-}
-
 /// Extracts Bonneville `RecordCache` keys to prefetch in parallel before Pass 1 execution.
 ///
 /// Covers singleton ledger metadata (`FeeSettings`, `Amendments`, short `LedgerHashes` skip list),
@@ -264,6 +239,19 @@ impl CloseLedgerJob {
                 })
             }
 
+            fn uses_orderbook_succ(tx_obj: &STObject) -> bool {
+                let Some(raw_type) = tx_obj.get_u16(&sf::TRANSACTION_TYPE) else {
+                    return false;
+                };
+                match TransactionType::from_u16(raw_type) {
+                    Some(TransactionType::OfferCreate) => true,
+                    Some(TransactionType::Payment) => {
+                        tx_obj.get(&sf::PATHS).is_some() || tx_obj.get(&sf::SEND_MAX).is_some()
+                    }
+                    _ => false,
+                }
+            }
+
             fn is_block_stm_barrier(tx_obj: &STObject) -> bool {
                 if xrpl_tx_engine::is_pseudo_tx(tx_obj) {
                     return true;
@@ -485,13 +473,16 @@ impl CloseLedgerJob {
                         let mut cursor = 0usize;
                         let mut waves_run = 0usize;
                         let mut last_write_cursor: HashMap<Hash256, usize> = HashMap::new();
-                        let mut recipients = HashSet::new();
+                        // Pre-mark orderbook-scanning txs (OfferCreate, path/SendMax Payment)
+                        // as ForceSequential so they execute once instead of running speculatively
+                        // in parallel, tripping `succ_tracker`, getting discarded, and re-running.
                         let mut spec_slots: Vec<SpecSlot> = remaining_slots[win_start..win_end]
                             .iter()
                             .map(|slot| {
-                                if slot.as_ref().is_some_and(|ptx| {
-                                    prefer_sequential(&ptx.tx_obj, &mut recipients)
-                                }) {
+                                if slot
+                                    .as_ref()
+                                    .is_some_and(|ptx| uses_orderbook_succ(&ptx.tx_obj))
+                                {
                                     SpecSlot::ForceSequential
                                 } else {
                                     SpecSlot::Pending

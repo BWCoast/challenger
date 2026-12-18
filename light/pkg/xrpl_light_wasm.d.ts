@@ -38,7 +38,7 @@ export class LightVerifier {
     verify_ledger_header_bytes(bytes: Uint8Array | number[]): string;
     /**
      * Decodes a compact `0x04` proposal payload, verifies its `PRP\0` signature locally in WASM,
-     * checks UNL membership, and updates live consensus round convergence state.
+     * checks UNL membership and `close_time` freshness, and updates live consensus round convergence state.
      */
     verify_proposal_bytes(bytes: Uint8Array | number[]): string;
     /**
@@ -55,10 +55,20 @@ export class LightVerifier {
      */
     verify_validation(raw_hex: string): string;
     /**
+     * Hex wrapper around [`Self::verify_validation_bytes_at`].
+     */
+    verify_validation_at(raw_hex: string, now_ripple_epoch: number): string;
+    /**
      * Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
-     * checks UNL membership, and updates quorum state.
+     * checks UNL membership and wall-clock `SigningTime` freshness, and updates quorum state.
      */
     verify_validation_bytes(bytes: Uint8Array | number[]): string;
+    /**
+     * Decodes a raw `STValidation` binary slice, verifies its `VAL\0` signature locally in WASM,
+     * enforces `±300s` `SigningTime` clock-skew bounds against `now_ripple_epoch`, checks UNL
+     * membership, and updates quorum state.
+     */
+    verify_validation_bytes_at(raw: Uint8Array | number[], now_ripple_epoch: number): string;
 }
 
 /**
@@ -108,7 +118,9 @@ export interface InitOutput {
     readonly lightverifier_verify_state_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly lightverifier_verify_tx_proof: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly lightverifier_verify_validation: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lightverifier_verify_validation_at: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly lightverifier_verify_validation_bytes: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly lightverifier_verify_validation_bytes_at: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly pay_build_and_sign_xrp_payment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly pay_generate_wallet: () => [number, number, number, number];
     readonly pay_sign_handle_claim: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];

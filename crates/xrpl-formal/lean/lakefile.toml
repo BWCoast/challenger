@@ -1,0 +1,6 @@
+name = "challenger-formal"
+version = "0.1.0"
+defaultTargets = ["ChallengerFormal"]
+
+[[lean_lib]]
+name = "ChallengerFormal"

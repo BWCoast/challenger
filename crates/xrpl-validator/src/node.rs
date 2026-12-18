@@ -183,6 +183,13 @@ impl ValidatorNode {
         }
         overlay_cfg.transport_mode = cfg.peer_transport;
         overlay_cfg.network_id = cfg.network_id;
+        overlay_cfg.max_peers = cfg.peers_max;
+        overlay_cfg.max_inbound_peers = if cfg.peer_private && cfg.ips_fixed.is_empty() {
+            Some(0)
+        } else {
+            cfg.peers_max_inbound
+        };
+        overlay_cfg.tx_relay_fanout = 0;
         if let Some(header) = &lcl_header {
             overlay_cfg.closed_ledger = Some(lcl_hash);
             overlay_cfg.previous_ledger = Some(Hash256(header.parent_hash));
@@ -260,6 +267,7 @@ impl ValidatorNode {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, telemetry_rx) = watch::channel(None);
+        let (proposed_tx_tx, _proposed_tx_rx) = tokio::sync::broadcast::channel::<Arc<String>>(2048);
         let (validated_tip_tx, validated_tip_rx) = watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
 
@@ -267,6 +275,7 @@ impl ValidatorNode {
             cmd_tx,
             shutdown_tx.clone(),
             telemetry_rx,
+            proposed_tx_tx.clone(),
             validated_tip_rx,
             Arc::clone(&rpc_metrics),
             local_peer_addr,
@@ -291,15 +300,26 @@ impl ValidatorNode {
         let (discovery_tx, discovery_rx) = mpsc::channel(128);
         let connector_task = if !cfg.standalone {
             let mut targets = cfg.ips_fixed.clone();
-            for addr in &cfg.ips {
-                if !targets.contains(addr) {
-                    targets.push(*addr);
+            if !cfg.peer_private {
+                for addr in &cfg.ips {
+                    if !targets.contains(addr) {
+                        targets.push(*addr);
+                    }
                 }
             }
+            let max_outbound = if cfg.peer_private {
+                cfg.ips_fixed.len()
+            } else {
+                cfg.peers_max_inbound
+                    .map(|inb| cfg.peers_max.saturating_sub(inb))
+                    .unwrap_or_else(|| (cfg.peers_max * 3 / 4).max(16))
+            };
             Some(tokio::spawn(run_peer_connector(
                 overlay.clone(),
                 targets,
                 local_peer_addr,
+                max_outbound,
+                !cfg.peer_private,
                 discovery_rx,
                 shutdown_rx.clone(),
             )))
@@ -402,6 +422,7 @@ impl ValidatorNode {
             cmd_rx,
             shutdown_rx,
             telemetry_tx,
+            proposed_tx_tx,
             validated_tip_tx,
             rpc_metrics,
             last_telemetry_publish: Instant::now()
@@ -491,6 +512,7 @@ pub(crate) struct NodeRuntime {
     cmd_rx: mpsc::Receiver<QueuedCommand>,
     shutdown_rx: watch::Receiver<bool>,
     telemetry_tx: watch::Sender<Option<Arc<CachedTelemetry>>>,
+    proposed_tx_tx: tokio::sync::broadcast::Sender<Arc<String>>,
     validated_tip_tx: watch::Sender<Arc<PublishedTip>>,
     rpc_metrics: Arc<RpcRuntimeMetrics>,
     last_telemetry_publish: Instant,
@@ -914,7 +936,11 @@ impl NodeRuntime {
         let keys = self.validator_list.keys(&self.static_unl, self.now_s());
         self.engine.set_validator_signers(&keys);
         if keys.is_empty() {
-            self.overlay.set_trusted_signers(None);
+            if self.cfg.standalone {
+                self.overlay.set_trusted_signers(None);
+            } else {
+                self.overlay.set_trusted_signers(Some(HashSet::new()));
+            }
         } else {
             let mut trusted = HashSet::with_capacity(keys.len() * 2);
             for (master, signing) in &keys {
@@ -1021,6 +1047,7 @@ impl NodeRuntime {
             }
         }
         if !self.cfg.standalone
+            && !self.cfg.peer_private
             && self.last_endpoints_gossip.elapsed()
                 >= Duration::from_secs(ENDPOINTS_GOSSIP_INTERVAL_S)
         {
@@ -1187,7 +1214,7 @@ impl NodeRuntime {
     }
 
     async fn build_endpoints_message(&self) -> Option<TMEndpoints> {
-        if self.cfg.standalone {
+        if self.cfg.standalone || self.cfg.peer_private {
             return None;
         }
         let listen_port = self.overlay.local_addr().port();
@@ -1216,7 +1243,7 @@ impl NodeRuntime {
     }
 
     async fn gossip_endpoints(&mut self) {
-        if self.cfg.standalone {
+        if self.cfg.standalone || self.cfg.peer_private {
             return;
         }
         let listen_port = self.overlay.local_addr().port();
@@ -1251,6 +1278,22 @@ impl NodeRuntime {
     async fn handle_overlay_event(&mut self, ev: OverlayEvent) {
         match ev {
             OverlayEvent::PeerConnected(info) => {
+                if self.cfg.peer_private && info.direction == PeerDirection::Inbound {
+                    let allowed = self
+                        .cfg
+                        .ips_fixed
+                        .iter()
+                        .any(|fixed| fixed.ip() == info.addr.ip());
+                    if !allowed {
+                        warn!(
+                            peer = %info.addr,
+                            peer_id = %info.id,
+                            "disconnecting unauthorized inbound peer (peer_private=true, IP not in [ips_fixed])"
+                        );
+                        let _ = self.overlay.disconnect(info.id).await;
+                        return;
+                    }
+                }
                 let peer_count = self.overlay.peer_count().await;
                 info!(
                     peer = %info.addr,
@@ -1369,7 +1412,9 @@ impl NodeRuntime {
         self.inc_rx(&rx_name, 1);
 
         match msg {
-            PeerMessage::Endpoints(message) if !self.cfg.standalone && message.version == 2 => {
+            PeerMessage::Endpoints(message)
+                if !self.cfg.standalone && !self.cfg.peer_private && message.version == 2 =>
+            {
                 let Some(peer) = self
                     .overlay
                     .peers()
@@ -1869,6 +1914,25 @@ impl NodeRuntime {
             }
         }
         self.seen_txs.insert(tx_id);
+        if self.proposed_tx_tx.receiver_count() > 0 {
+            if let Ok(mut tx_val) = xrpl_codec::stobject_to_json(&tx_obj) {
+                if let Some(obj) = tx_val.as_object_mut() {
+                    obj.insert(
+                        "hash".to_owned(),
+                        serde_json::Value::String(hex::encode_upper(tx_id.0)),
+                    );
+                }
+                let ev = serde_json::json!({
+                    "type": "transaction",
+                    "validated": false,
+                    "engine_result": "tesSUCCESS",
+                    "transaction": tx_val,
+                });
+                if let Ok(text) = serde_json::to_string(&ev) {
+                    let _ = self.proposed_tx_tx.send(Arc::new(text));
+                }
+            }
+        }
         self.deferred_txs
             .insert(tx_id, (tx_msg.raw_transaction.clone(), acct, seq_proxy));
         if is_open {
@@ -3134,10 +3198,13 @@ async fn run_peer_connector(
     overlay: OverlayHandle,
     targets: Vec<SocketAddr>,
     local_addr: SocketAddr,
+    max_outbound: usize,
+    allow_discovery: bool,
     mut discovered: mpsc::Receiver<SocketAddr>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut first = true;
+    let learned_cap = (max_outbound * 4).max(128);
     let mut learned = BTreeMap::<SocketAddr, (Instant, Instant)>::new();
     let mut target_keys: BTreeMap<SocketAddr, NodePublicKey> = BTreeMap::new();
     loop {
@@ -3155,29 +3222,32 @@ async fn run_peer_connector(
             }
             keep
         });
-        for _ in 0..32 {
-            let Ok(addr) = discovered.try_recv() else {
-                break;
-            };
-            if addr != local_addr && !targets.contains(&addr) {
-                if let Some((last_seen, _)) = learned.get_mut(&addr) {
-                    *last_seen = now;
-                } else if learned.len() < 128 {
-                    learned.insert(addr, (now, now));
+        if allow_discovery {
+            for _ in 0..64 {
+                let Ok(addr) = discovered.try_recv() else {
+                    break;
+                };
+                if addr != local_addr && !targets.contains(&addr) {
+                    if let Some((last_seen, _)) = learned.get_mut(&addr) {
+                        *last_seen = now;
+                    } else if learned.len() < learned_cap {
+                        learned.insert(addr, (now, now));
+                    }
                 }
             }
         }
         let mut candidates = Vec::new();
-        if peers
-            .iter()
-            .filter(|p| p.direction == PeerDirection::Outbound)
-            .count()
-            < 24
+        if allow_discovery
+            && peers
+                .iter()
+                .filter(|p| p.direction == PeerDirection::Outbound)
+                .count()
+                < max_outbound
         {
             for (&addr, (_, retry)) in learned
                 .iter_mut()
                 .filter(|(addr, (_, retry))| *retry <= now && !connected_addrs.contains(addr))
-                .take(12)
+                .take(24)
             {
                 *retry = now + Duration::from_secs(30);
                 candidates.push(addr);
@@ -3219,12 +3289,14 @@ async fn run_peer_connector(
                 }
             }
         }
-        let _delay = if first {
+        let delay = if first {
             first = false;
             Duration::from_millis(350)
         } else {
             Duration::from_millis(PEER_RECONNECT_INTERVAL_MS)
         };
+        // Keep `sleep(delay)` above `discovered.recv()` so a flood of remote `TMEndpoints`
+        // cannot bypass reconnect backoff and trigger continuous dialing (`VAR-B1`).
         tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
@@ -3232,6 +3304,7 @@ async fn run_peer_connector(
                     break;
                 }
             }
+            () = tokio::time::sleep(delay) => {}
             Some(addr) = discovered.recv() => {
                 let now = Instant::now();
                 if addr != local_addr && !targets.contains(&addr) {
@@ -3407,6 +3480,7 @@ mod tests {
         let (_cmd_tx, cmd_rx) = mpsc::channel(16);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, _telemetry_rx) = watch::channel(None);
+        let (proposed_tx_tx, _proposed_tx_rx) = tokio::sync::broadcast::channel::<Arc<String>>(64);
         let (validated_tip_tx, _validated_tip_rx) =
             watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
@@ -3451,6 +3525,7 @@ mod tests {
             cmd_rx,
             shutdown_rx,
             telemetry_tx,
+            proposed_tx_tx,
             validated_tip_tx,
             rpc_metrics,
             last_telemetry_publish: Instant::now()
@@ -4340,6 +4415,143 @@ mod tests {
         assert!(!rt.deferred_txs.contains_key(&id_future));
         assert!(rt.held_txs.contains_key(&id_future));
 
+        rt.overlay.shutdown().await;
+        let _ = std::fs::remove_dir_all(db_dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_validator_list_sets_empty_filter_when_non_standalone_and_keys_empty() {
+        let mut rt = build_test_runtime(false).await;
+        let db_dir = rt.cfg.resolved_node_db_path.clone();
+        rt.static_unl.clear();
+        rt.refresh_validator_list();
+
+        let (peer_pk, peer_sk) = Seed::from_passphrase("untrusted-peer-l2")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let mut peer_cfg = OverlayConfig::new(peer_pk, peer_sk.clone(), "127.0.0.1:0".parse().unwrap());
+        peer_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
+        let (peer_overlay, mut peer_rx) = OverlayManager::start(peer_cfg).await.unwrap();
+        peer_overlay.connect(rt.overlay.local_addr()).await.unwrap();
+
+        let rt_peer_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(OverlayEvent::PeerConnected(info)) = peer_rx.recv().await {
+                    break info.id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Send a signed proposal + signed validation from an untrusted key, followed by a
+        // StatusChange sentinel. With Some(HashSet::new()), the peer reader must drop both
+        // untrusted consensus frames before forwarding them to rt.overlay_rx.
+        let now_s = rt.now_s();
+        let prop = Proposal {
+            node_id: peer_pk.node_id(),
+            prev_ledger: Hash256([1u8; 32]),
+            position: Hash256([2u8; 32]),
+            propose_seq: 0,
+            close_time: now_s,
+            time_seen: now_s,
+        };
+        let signed_prop = PeerProposal::sign_new(prop, &peer_pk, &peer_sk).unwrap();
+        peer_overlay
+            .send_to(
+                rt_peer_id,
+                &PeerMessage::ProposeSet(TMProposeSet {
+                    propose_seq: 0,
+                    current_tx_hash: Hash256([2u8; 32]),
+                    node_pub_key: peer_pk.as_bytes().to_vec(),
+                    close_time: now_s,
+                    signature: signed_prop.signature,
+                    previous_ledger: Hash256([1u8; 32]),
+                    checked_signature: Some(true),
+                    added_transactions: Vec::new(),
+                    removed_transactions: Vec::new(),
+                    hops: Some(0),
+                    sig_preverified: false,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let val = SignedValidation::build_and_sign(
+            &xrpl_consensus::ValidationPayload {
+                ledger_hash: Hash256([3u8; 32]),
+                ledger_seq: 2,
+                signing_time: now_s,
+                is_full: true,
+                consensus_hash: None,
+                close_time: Some(now_s),
+                cookie: Some(1),
+                validated_hash: None,
+                load_fee: None,
+                server_version: None,
+                base_fee_drops: None,
+                reserve_base_drops: None,
+                reserve_increment_drops: None,
+                amendments: None,
+            },
+            &peer_pk,
+            &peer_sk,
+        )
+        .unwrap();
+        peer_overlay
+            .send_to(
+                rt_peer_id,
+                &PeerMessage::Validation(TMValidation {
+                    validation: val.to_bytes().to_vec(),
+                    checked_signature: Some(true),
+                    hops: Some(0),
+                    sig_preverified: false,
+                }),
+            )
+            .await
+            .unwrap();
+
+        peer_overlay
+            .send_to(
+                rt_peer_id,
+                &PeerMessage::StatusChange(TMStatusChange {
+                    new_status: Some(NodeStatus::NsMonitoring),
+                    new_event: None,
+                    ledger_seq: Some(1),
+                    ledger_hash: None,
+                    ledger_hash_previous: None,
+                    network_time: None,
+                    first_seq: None,
+                    last_seq: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut saw_consensus = false;
+        let saw_status = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = rt.overlay_rx.recv().await {
+                if let OverlayEvent::Message { message, .. } = ev {
+                    match message {
+                        PeerMessage::ProposeSet(_) | PeerMessage::Validation(_) => {
+                            saw_consensus = true;
+                        }
+                        PeerMessage::StatusChange(_) => return true,
+                        _ => {}
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(saw_status);
+        assert!(
+            !saw_consensus,
+            "non-standalone node with empty trusted_signers must drop untrusted proposals/validations at peer edge"
+        );
+
+        peer_overlay.shutdown().await;
         rt.overlay.shutdown().await;
         let _ = std::fs::remove_dir_all(db_dir);
     }

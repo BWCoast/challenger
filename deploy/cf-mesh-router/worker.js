@@ -44,6 +44,7 @@ let manifestInFlight = null;
 
 // [bias, normGeoDist, normRttEwma, normLag, errEwma, loadRatio]
 const banditWeights = [0.25, -1.40, -0.55, -0.80, -1.20, -0.20];
+const RELAY_STATS_MAX = 256;
 const relayStats = new Map();
 
 function clamp(v, lo, hi) {
@@ -130,6 +131,9 @@ function getOrInitStats(node, geoKm) {
       badReplies: 0,
       lastErrAt: 0,
     };
+    if (relayStats.size >= RELAY_STATS_MAX) {
+      relayStats.delete(relayStats.keys().next().value);
+    }
     relayStats.set(node.id, st);
   }
   return st;
@@ -148,8 +152,14 @@ function isEfficient(node, tipSeq, st, now) {
   if (!node || !node.healthy || typeof node.url !== "string" || !node.url.startsWith("https://")) {
     return false;
   }
-  if (tipSeq > 0 && Number(node.latest_ledger_seq || 0) > 0 && Number(node.latest_ledger_seq) < tipSeq - 6) {
-    return false;
+  const seq = Number(node.latest_ledger_seq || 0);
+  if (tipSeq > 0) {
+    if (!isTrustedCoreOrigin(node.url) && (!Number.isFinite(seq) || seq <= 0)) {
+      return false;
+    }
+    if (seq > 0 && seq < tipSeq - 6) {
+      return false;
+    }
   }
   if (Number(node.peers || 0) < 2) {
     return false;
@@ -171,7 +181,7 @@ function buildFeatures(node, geoKm, tipSeq, st) {
     ? Math.max(0, tipSeq - Number(node.latest_ledger_seq))
     : 0;
   const normLag = clamp(lag / 5.0, 0, 1.0);
-  const maxClients = node.kind === "community-relay" ? 500 : 50_000;
+  const maxClients = !isTrustedCoreOrigin(node.url) ? 500 : 50_000;
   const loadRatio = clamp(Number(node.clients || 0) / maxClients, 0, 1.0);
   return [1.0, normGeo, normRtt, normLag, st.errEwma, loadRatio];
 }
@@ -203,9 +213,13 @@ function updateBandit(nodeId, x, reward, rttMs, ok) {
     st.lastErrAt = Date.now();
   }
   const pred = dot(banditWeights, x);
-  const err = reward - pred;
+  const err = clamp(reward - pred, -2, 2);
   for (let i = 0; i < banditWeights.length; i++) {
-    banditWeights[i] = banditWeights[i] * (1 - L2_DECAY) + SGD_LR * err * x[i];
+    banditWeights[i] = clamp(
+      banditWeights[i] * (1 - L2_DECAY) + SGD_LR * err * x[i],
+      -3,
+      3
+    );
   }
 }
 
@@ -244,8 +258,9 @@ function rankCandidates(nodes, cf) {
   const [cLat, cLon] = clientCoords(cf);
   let tipSeq = 0;
   for (const n of nodes) {
+    if (!isTrustedCoreOrigin(n.url)) continue;
     const s = Number(n.latest_ledger_seq || 0);
-    if (s > tipSeq) tipSeq = s;
+    if (Number.isFinite(s) && s > tipSeq) tipSeq = s;
   }
 
   const eligible = [];
@@ -275,10 +290,25 @@ function rankCandidates(nodes, cf) {
   return eligible;
 }
 
+const TRUSTED_CORE_HOSTS = new Set([
+  "light.challenger.sh",
+  "light.lukejudges.com",
+  "eu-origin.light.lukejudges.com",
+  "us-east.light.lukejudges.com",
+  "us-west.light.lukejudges.com",
+  "apac.light.lukejudges.com",
+  "gcc.lukejudges.com",
+  "challenger.sh",
+  "challenger.lukejudges.com",
+]);
+
 function isTrustedCoreOrigin(baseUrl) {
   try {
-    const host = new URL(baseUrl).hostname.toLowerCase();
-    return host === "lukejudges.com" || host.endsWith(".lukejudges.com");
+    const u = new URL(baseUrl);
+    if (u.protocol !== "https:" || u.port !== "") {
+      return false;
+    }
+    return TRUSTED_CORE_HOSTS.has(u.hostname.toLowerCase());
   } catch {
     return false;
   }
@@ -292,6 +322,9 @@ const clientHashCache = new Map();
 const textEncoder = new TextEncoder();
 
 async function dailyClientHash(clientIp, env) {
+  const salt = env && env.EDGE_SECRET ? env.EDGE_SECRET : null;
+  if (!salt) return null;
+
   const day = new Date().toISOString().slice(0, 10);
   if (day !== clientHashDay) {
     clientHashDay = day;
@@ -300,7 +333,6 @@ async function dailyClientHash(clientIp, env) {
   const cached = clientHashCache.get(clientIp);
   if (cached) return cached;
 
-  const salt = (env && env.EDGE_SECRET) ? env.EDGE_SECRET : "challenger-mesh-anon";
   const digest = await crypto.subtle.digest(
     "SHA-256",
     textEncoder.encode(`${salt}:${day}:${clientIp}`)
@@ -340,7 +372,8 @@ async function buildForwardHeaders(request, env, baseUrl) {
     h.delete("X-Real-IP");
     h.delete("Forwarded");
     if (clientIp) {
-      h.set("X-Challenger-Client-Hash", await dailyClientHash(clientIp, env));
+      const clientHash = await dailyClientHash(clientIp, env);
+      if (clientHash) h.set("X-Challenger-Client-Hash", clientHash);
     }
   }
   return h;
@@ -354,19 +387,71 @@ function toHex(bytes) {
   return out.toUpperCase();
 }
 
+const MAX_DECOMPRESSED_LEDGER_BYTES = 16 * 1024 * 1024;
+
+async function readStreamWithLimit(stream, maxBytes) {
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel("decompressed size exceeds limit").catch(() => {});
+        throw new Error("decompressed_size_exceeded");
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 function decodeBinaryLedgerJS(buf) {
+  if (!(buf instanceof Uint8Array)) {
+    throw new Error("invalid_binary_ledger_buffer");
+  }
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   let pos = 0;
-  const seq = dv.getUint32(pos, true); pos += 4;
-  const hlen = dv.getUint32(pos, true); pos += 4;
-  const headerHex = toHex(buf.subarray(pos, pos + hlen)); pos += hlen;
-  const txCount = dv.getUint32(pos, true); pos += 4;
+  const takeU32 = () => {
+    if (pos + 4 > buf.byteLength) {
+      throw new Error("truncated_binary_ledger_u32");
+    }
+    const v = dv.getUint32(pos, true);
+    pos += 4;
+    return v;
+  };
+  const takeSlice = (len) => {
+    if (len > buf.byteLength - pos) {
+      throw new Error("truncated_binary_ledger_slice");
+    }
+    const s = buf.subarray(pos, pos + len);
+    pos += len;
+    return s;
+  };
+  const seq = takeU32();
+  const hlen = takeU32();
+  const headerHex = toHex(takeSlice(hlen));
+  const txCount = takeU32();
+  if (txCount > Math.floor((buf.byteLength - pos) / 8)) {
+    throw new Error("binary_ledger_tx_count_oob");
+  }
   const transactions = [];
   for (let i = 0; i < txCount; i++) {
-    const tlen = dv.getUint32(pos, true); pos += 4;
-    const txBlob = toHex(buf.subarray(pos, pos + tlen)); pos += tlen;
-    const mlen = dv.getUint32(pos, true); pos += 4;
-    const metaBlob = toHex(buf.subarray(pos, pos + mlen)); pos += mlen;
+    const tlen = takeU32();
+    const txBlob = toHex(takeSlice(tlen));
+    const mlen = takeU32();
+    const metaBlob = toHex(takeSlice(mlen));
     transactions.push({ tx_blob: txBlob, meta: metaBlob });
   }
   return { ledger_index: seq, header_hex: headerHex, tx_count: txCount, transactions };
@@ -435,17 +520,35 @@ async function handleR2ArchiveLedger(request, env, ctx, seq) {
   const slotOff = (seq - packBase) * 12;
   const offset = Number(fdv.getBigUint64(slotOff, true));
   const length = fdv.getUint32(slotOff + 8, true);
-  if (length === 0) {
-    return new Response(JSON.stringify({ error: "ledger_missing_in_pack", seq }), { status: 404 });
+  if (length === 0 || length > MAX_DECOMPRESSED_LEDGER_BYTES + 65_536) {
+    return new Response(JSON.stringify({ error: "ledger_missing_or_oversized_in_pack", seq }), {
+      status: length === 0 ? 404 : 413,
+      headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+    });
   }
 
   const segObj = await env.ARCHIVE.get(key, { range: { offset, length } });
   if (!segObj) {
     return new Response(JSON.stringify({ error: "r2_range_read_failed" }), { status: 502 });
   }
-  const ds = new DecompressionStream("gzip");
-  const plainBuf = new Uint8Array(await new Response(segObj.body.pipeThrough(ds)).arrayBuffer());
-  const parsed = decodeBinaryLedgerJS(plainBuf);
+  let parsed;
+  try {
+    const ds = new DecompressionStream("gzip");
+    const plainBuf = await readStreamWithLimit(
+      segObj.body.pipeThrough(ds),
+      MAX_DECOMPRESSED_LEDGER_BYTES
+    );
+    parsed = decodeBinaryLedgerJS(plainBuf);
+  } catch (err) {
+    const exceeded = err?.message === "decompressed_size_exceeded";
+    return new Response(
+      JSON.stringify({ error: exceeded ? "decompressed_ledger_too_large" : "corrupt_archive_ledger" }),
+      {
+        status: exceeded ? 413 : 502,
+        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+      }
+    );
+  }
 
   const resp = new Response(JSON.stringify({ status: "success", validated: true, result: parsed }), {
     headers: {
@@ -474,6 +577,33 @@ export default {
       });
     }
     const url = new URL(request.url);
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(url.pathname);
+    } catch {
+      return new Response("Bad Request", {
+        status: 400,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+    const normPath = new URL(
+      decodedPath.replace(/\/+/g, "/"),
+      "https://example.invalid"
+    ).pathname;
+    if (normPath === "/metrics" || normPath.startsWith("/metrics/")) {
+      return new Response("Forbidden", {
+        status: 403,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
 
     // Native Cloudflare R2 Lakehouse edge endpoints (zero origin hops!)
     if (url.pathname === "/archive/manifest" && env && env.ARCHIVE) {
@@ -625,25 +755,20 @@ export default {
     const isWs =
       request.method === "GET" &&
       (request.headers.get("Upgrade") || "").toLowerCase() === "websocket";
-    const targetPath = isWs && (url.pathname === "/" || url.pathname === "")
+    const targetPath = isWs && (normPath === "/" || normPath === "")
       ? "/rpc"
-      : isWs && url.pathname === "/light"
+      : isWs && normPath === "/light"
         ? "/ws"
-        : url.pathname;
+        : normPath;
 
     if (isWs) {
       if (targetPath !== "/rpc" && targetPath !== "/ws") {
         return new Response("Not Found", { status: 404 });
       }
-      // Route /rpc WebSockets only to full-parity relays (core relays + upgraded community relays
-      // advertising rpc_parity: true) so older standalone community relays never return unknownCmd.
+      // MESH-CRIT-01: Restrict /rpc strictly to trusted core origins; community relays
+      // may only serve /ws (and /light -> /ws) where clients verify UNL quorum + Merkle proofs.
       const wsCandidates = targetPath === "/rpc"
-        ? (() => {
-            const parity = ranked.filter(
-              (c) => c.node.kind !== "community-relay" || c.node.rpc_parity === true
-            );
-            return parity.length > 0 ? parity : ranked;
-          })()
+        ? ranked.filter((c) => isTrustedCoreOrigin(c.node.url))
         : ranked;
       for (const cand of wsCandidates) {
         const base = cand.node.url.replace(/\/$/, "");
@@ -652,6 +777,7 @@ export default {
           const resp = await fetch(`${base}${targetPath}${url.search}`, {
             method: "GET",
             headers: await buildForwardHeaders(request, env, base),
+            signal: AbortSignal.timeout(3500),
           });
           const rtt = Date.now() - t0;
           if (resp.status === 101 || resp.webSocket) {
@@ -674,7 +800,7 @@ export default {
 
     // Standard HTTP (/health, /ready, /unl, etc.) with bandit geo-failover.
     // Enforce WebSocket-only RPC on mesh.lukejudges.com so Worker invocations stay at 1 per WS connection (0 per RPC message).
-    const httpPath = url.pathname === "/" ? "/health" : url.pathname;
+    const httpPath = normPath === "/" ? "/health" : normPath;
     if (request.method === "POST" && (httpPath === "/rpc" || httpPath === "/rpc/")) {
       return new Response(
         JSON.stringify({
@@ -696,7 +822,14 @@ export default {
         },
       );
     }
-    const httpCandidates = ranked;
+    const isCoreOnlyHttp =
+      httpPath === "/rpc" ||
+      httpPath.startsWith("/rpc/") ||
+      httpPath === "/unl" ||
+      httpPath.startsWith("/unl/");
+    const httpCandidates = isCoreOnlyHttp
+      ? ranked.filter((c) => isTrustedCoreOrigin(c.node.url))
+      : ranked;
     let bodyText = null;
     let rpcCacheKey = null;
     let rpcCacheMode = null;
@@ -792,8 +925,10 @@ export default {
         });
         const rtt = Date.now() - t0;
         if (resp.ok || resp.status < 500) {
-          const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
-          updateBandit(cand.node.id, cand.x, reward, rtt, true);
+          if (resp.ok) {
+            const reward = clamp(1.0 - rtt / 1000, 0.05, 1.0);
+            updateBandit(cand.node.id, cand.x, reward, rtt, true);
+          }
           let out;
           if (rpcCacheKey && resp.ok) {
             const respText = await resp.text();

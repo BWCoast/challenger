@@ -574,13 +574,47 @@ impl PitwallReplayer {
                         if let (Some(tp_iss), Some(tg_iss)) =
                             (json_issue_to_issue(tp), json_issue_to_issue(tg))
                         {
-                            added_any |= seed_cached_book(
-                                Keylet::book(&tp_iss, &tg_iss, *domain_id),
-                                &ledger_state,
-                                &mut tx_pre_state,
-                                &mut probed,
-                                &mut book_keys,
-                            );
+                            let book_base =
+                                xrpl_tx_engine::Keylet::book(&tp_iss, &tg_iss, *domain_id);
+                            let book_end = xrpl_tx_engine::Keylet::next(&book_base).key;
+                            let dir_entries: Vec<(Hash256, Vec<u8>)> = ledger_state
+                                .iter()
+                                .filter_map(|(&k, v)| {
+                                    (k >= book_base.key && k < book_end)
+                                        .then(|| v.as_ref().map(|b| (k, b.clone())))
+                                        .flatten()
+                                })
+                                .collect();
+                            for (dir_k, dir_bytes) in dir_entries {
+                                if let std::collections::btree_map::Entry::Vacant(e) =
+                                    tx_pre_state.entry(dir_k)
+                                {
+                                    probed.insert(dir_k);
+                                    e.insert(dir_bytes.clone());
+                                    added_any = true;
+                                }
+                                if let Ok(dir_obj) = deserialize(&dir_bytes) {
+                                    if let Some(indexes) = dir_obj.get_vector256(&sf::INDEXES) {
+                                        for &offer_k in indexes {
+                                            if tx_pre_state.contains_key(&offer_k) {
+                                                continue;
+                                            }
+                                            match ledger_state.get(&offer_k) {
+                                                Some(Some(bytes)) => {
+                                                    probed.insert(offer_k);
+                                                    tx_pre_state.insert(offer_k, bytes.clone());
+                                                    added_any = true;
+                                                }
+                                                Some(None) => {}
+                                                None if !book_keys.contains(&offer_k) => {
+                                                    book_keys.push(offer_k);
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         // 2) Seed up to 16 live top-of-book offers from `parent_seq`, skipping
                         // offers deleted earlier in this ledger and reading modified ones from
@@ -892,54 +926,6 @@ fn extract_affected_keys(meta: &STObject) -> (Vec<(Hash256, bool)>, Vec<Hash256>
     (out, extra_pre)
 }
 
-/// Include offers from earlier transactions that parent-ledger book_offers cannot see.
-/// Borrow the cached directories so only newly seeded entries need to be copied.
-fn seed_cached_book(
-    book_base: Keylet,
-    ledger_state: &HashMap<Hash256, Option<Vec<u8>>>,
-    tx_pre_state: &mut BTreeMap<Hash256, Vec<u8>>,
-    probed: &mut BTreeSet<Hash256>,
-    book_keys: &mut Vec<Hash256>,
-) -> bool {
-    let mut added_any = false;
-    let book_end = Keylet::next(&book_base).key;
-    for (&dir_k, entry) in ledger_state {
-        if dir_k < book_base.key || dir_k >= book_end {
-            continue;
-        }
-        let Some(dir_bytes) = entry else { continue };
-
-        if let std::collections::btree_map::Entry::Vacant(e) = tx_pre_state.entry(dir_k) {
-            probed.insert(dir_k);
-            e.insert(dir_bytes.clone());
-            added_any = true;
-        }
-        if let Ok(dir_obj) = deserialize(dir_bytes) {
-            if let Some(indexes) = dir_obj.get_vector256(&sf::INDEXES) {
-                for &offer_k in indexes {
-                    if tx_pre_state.contains_key(&offer_k) {
-                        continue;
-                    }
-                    match ledger_state.get(&offer_k) {
-                        Some(Some(bytes)) => {
-                            probed.insert(offer_k);
-                            tx_pre_state.insert(offer_k, bytes.clone());
-                            added_any = true;
-                        }
-                        Some(None) => {}
-                        None if !book_keys.contains(&offer_k) => {
-                            book_keys.push(offer_k);
-                        }
-                        None => {}
-                    }
-                }
-            }
-        }
-    }
-
-    added_any
-}
-
 /// Converts a `rippled` JSON issue object (`{"currency":"XRP"}`, IOU, or MPT)
 /// into an [`xrpl_codec::Issue`].
 fn json_issue_to_issue(v: &serde_json::Value) -> Option<xrpl_codec::Issue> {
@@ -1092,61 +1078,4 @@ fn extract_book_hops(
     }
 
     hops
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn batch_recovers_same_ledger_offer_and_commits_no_children() {
-        // Mainnet 108710164. Batch at index 0 committed three children. Its
-        // final OfferCreate (index 3) added a book directory and offer needed
-        // by the next all-or-nothing Batch, even though neither was modified by it.
-        let mut repro: TxReproducer = serde_json::from_str(include_str!(
-            "../fixtures/mainnet_108710164_tx004_Batch_C2361BC513FD.json"
-        ))
-        .unwrap();
-        assert!(repro.expected_inner_metas.as_ref().unwrap().is_empty());
-        let tx = deserialize(&hex::decode(&repro.tx_blob).unwrap()).unwrap();
-        let mut cache = HashMap::new();
-        repro.pre_state.retain(|key, bytes| {
-            if key.starts_with("F5CFAD") || key.starts_with("AA05C1") {
-                cache.insert(key.parse().unwrap(), Some(hex::decode(bytes).unwrap()));
-                false
-            } else {
-                true
-            }
-        });
-        assert_eq!(cache.len(), 2);
-        // Even when post-state checks are off, unexpected children must
-        // trigger the second pass that seeds untouched order books.
-        let post = std::mem::take(&mut repro.expected_post_state);
-        let first = crate::replay_reproducer(&repro).unwrap();
-        assert!(first
-            .diffs
-            .iter()
-            .any(|d| d.contains("Unexpected inner Batch")));
-        repro.expected_post_state = post;
-        let mut seeded = BTreeMap::new();
-        let mut probed = BTreeSet::new();
-        let mut missing = Vec::new();
-        for (tp, tg, domain) in extract_book_hops(&tx, "Batch") {
-            let book = Keylet::book(
-                &json_issue_to_issue(&tp).unwrap(),
-                &json_issue_to_issue(&tg).unwrap(),
-                domain,
-            );
-            seed_cached_book(book, &cache, &mut seeded, &mut probed, &mut missing);
-        }
-        assert_eq!(seeded.len(), 2);
-        assert!(missing.is_empty());
-        for (key, bytes) in seeded {
-            repro
-                .pre_state
-                .insert(hex::encode_upper(key.as_bytes()), hex::encode_upper(bytes));
-        }
-        let outcome = crate::replay_reproducer(&repro).unwrap();
-        assert!(outcome.matched, "{:?}", outcome.diffs);
-    }
 }

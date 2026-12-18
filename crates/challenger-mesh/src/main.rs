@@ -22,7 +22,7 @@ use openssl::pkey::{Id, PKey};
 use openssl::sign::Verifier;
 use openssl::ssl::{SslConnector, SslMethod};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use tracing::{debug, info, warn};
 
 const SCHEMA_VERSION: &str = "challenger-network-v1";
@@ -33,6 +33,12 @@ const REGISTER_BODY_CAP_BYTES: usize = 8 * 1024;
 const MAX_TIMESTAMP_SKEW_SECS: u64 = 300;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_PROBES: usize = 16;
+const EVICT_UNHEALTHY_AFTER_SECS: u64 = 30 * 60;
+const EVICT_STALE_SEEN_SECS: u64 = 60 * 60;
+const REGISTER_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+const REGISTER_RATE_LIMIT_MAX_REQS: u32 = 20;
+const REGISTER_RATE_LIMIT_MAX_IPS: usize = 4096;
 const MAX_CAPABILITIES: usize = 16;
 const MAX_CAPABILITY_LEN: usize = 48;
 
@@ -173,6 +179,14 @@ struct MeshNode {
     clients: u64,
     latest_ledger_seq: u32,
     last_checked_at: u64,
+    #[serde(skip)]
+    is_seed: bool,
+    #[serde(skip)]
+    registered_at: u64,
+    #[serde(skip)]
+    last_healthy_at: u64,
+    #[serde(skip)]
+    unhealthy_since: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,13 +269,17 @@ impl MeshNode {
             clients: 0,
             latest_ledger_seq: 0,
             last_checked_at: 0,
+            is_seed: false,
+            registered_at: now_unix_secs(),
+            last_healthy_at: 0,
+            unhealthy_since: Some(now_unix_secs()),
         }
     }
 
     fn from_seed(seed: SeedNodeInput) -> Result<Self, String> {
-        validate_https_public_url(&seed.url)?;
+        validate_https_seed_url(&seed.url)?;
         if let Some(ref pricing) = seed.x402 {
-            validate_https_public_url(&pricing.facilitator_url)?;
+            validate_https_seed_url(&pricing.facilitator_url)?;
         }
         let mut node = Self::from_parts(
             seed.id,
@@ -273,15 +291,16 @@ impl MeshNode {
             seed.capabilities,
             seed.pub_key_hex.map(|k| k.to_ascii_lowercase()),
         );
+        node.is_seed = true;
         if let Some(ws) = seed.ws_url {
             node.ws_url = ws;
         }
         if let Some(ready) = seed.ready_url {
-            validate_https_public_url(&ready)?;
+            validate_https_seed_url(&ready)?;
             node.ready_url = ready;
         }
         if let Some(health) = seed.health_url {
-            validate_https_public_url(&health)?;
+            validate_https_seed_url(&health)?;
             node.health_url = health;
         }
         Ok(node)
@@ -289,7 +308,7 @@ impl MeshNode {
 }
 
 fn default_seed_nodes() -> Vec<MeshNode> {
-    vec![MeshNode::from_parts(
+    let mut primary = MeshNode::from_parts(
         "eu-hetzner-primary".to_string(),
         "https://light.lukejudges.com".to_string(),
         "relay".to_string(),
@@ -303,7 +322,9 @@ fn default_seed_nodes() -> Vec<MeshNode> {
             "submit".to_string(),
         ],
         None,
-    )]
+    );
+    primary.is_seed = true;
+    vec![primary]
 }
 
 fn load_seed_nodes(path: Option<&PathBuf>) -> Result<Vec<MeshNode>, String> {
@@ -325,6 +346,7 @@ struct AppState {
     network: Network,
     nodes: RwLock<HashMap<String, MeshNode>>,
     probe_cycles_total: AtomicU64,
+    register_rate_limits: Mutex<HashMap<IpAddr, (u64, u32)>>,
 }
 
 impl AppState {
@@ -337,6 +359,29 @@ impl AppState {
             network,
             nodes: RwLock::new(map),
             probe_cycles_total: AtomicU64::new(0),
+            register_rate_limits: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn check_register_rate_limit(&self, ip: IpAddr, now: u64) -> bool {
+        let mut limits = self.register_rate_limits.lock().await;
+        if limits.len() >= REGISTER_RATE_LIMIT_MAX_IPS {
+            limits.retain(|_, (window_start, _)| {
+                now.saturating_sub(*window_start) < REGISTER_RATE_LIMIT_WINDOW_SECS
+            });
+            if limits.len() >= REGISTER_RATE_LIMIT_MAX_IPS {
+                limits.clear();
+            }
+        }
+        let entry = limits.entry(ip).or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= REGISTER_RATE_LIMIT_WINDOW_SECS {
+            *entry = (now, 1);
+            true
+        } else if entry.1 >= REGISTER_RATE_LIMIT_MAX_REQS {
+            false
+        } else {
+            entry.1 += 1;
+            true
         }
     }
 }
@@ -555,6 +600,13 @@ fn is_disallowed_ssrf_ipv6(v6: Ipv6Addr) -> bool {
         || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
         || (seg[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
         || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
+        || (seg[0] == 0x0064
+            && seg[1] == 0xff9b
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0) // 64:ff9b::/96 NAT64 well-known prefix
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // 64:ff9b:1::/48 NAT64 local-use prefix
 }
 
 /// Checks whether a client IP is allowed to access private endpoints such as `/metrics`.
@@ -588,7 +640,21 @@ struct ParsedHttpsUrl {
     path_and_query: String,
 }
 
+fn is_reserved_core_domain(host_trimmed: &str) -> bool {
+    host_trimmed == "challenger.sh"
+        || host_trimmed.ends_with(".challenger.sh")
+        || host_trimmed == "lukejudges.com"
+        || host_trimmed.ends_with(".lukejudges.com")
+}
+
 fn parse_and_validate_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
+    parse_and_validate_https_url_inner(url, false)
+}
+
+fn parse_and_validate_https_url_inner(
+    url: &str,
+    allow_core_domains: bool,
+) -> Result<ParsedHttpsUrl, String> {
     if url.len() > 256 {
         return Err("url exceeds maximum length of 256 bytes".to_string());
     }
@@ -652,6 +718,10 @@ fn parse_and_validate_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
         (authority, 443u16)
     };
 
+    if port != 443 {
+        return Err("only port 443 is allowed".to_string());
+    }
+
     if host_raw.is_empty() {
         return Err("url host must not be empty".to_string());
     }
@@ -670,6 +740,10 @@ fn parse_and_validate_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
         || host_trimmed.ends_with(".localdomain")
     {
         return Err(format!("disallowed host '{host_trimmed}'"));
+    }
+
+    if !allow_core_domains && is_reserved_core_domain(host_trimmed) {
+        return Err(format!("disallowed core domain '{host_trimmed}'"));
     }
 
     if let Ok(ip) = host_trimmed.parse::<IpAddr>() {
@@ -706,11 +780,51 @@ fn validate_https_public_url(url: &str) -> Result<(), String> {
     parse_and_validate_https_url(url).map(|_| ())
 }
 
+fn validate_https_seed_url(url: &str) -> Result<(), String> {
+    parse_and_validate_https_url_inner(url, true).map(|_| ())
+}
+
+fn extract_register_client_ip(
+    conn_info: Option<&ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+) -> IpAddr {
+    let peer_ip = conn_info
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if is_private_or_loopback_ip(peer_ip) {
+        if let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip;
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip;
+        }
+    }
+    peer_ip
+}
+
 async fn register_handler(
     State(state): State<Arc<AppState>>,
+    conn_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    let now = now_unix_secs();
+    let client_ip = extract_register_client_ip(conn_info.as_ref().map(|e| &e.0), &headers);
+    if !state.check_register_rate_limit(client_ip, now).await {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "registration rate limit exceeded; try again later",
+        );
+    }
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -790,7 +904,6 @@ async fn register_handler(
     }
 
     // Timestamp freshness check (±300s).
-    let now = now_unix_secs();
     if now.abs_diff(req.timestamp) > MAX_TIMESTAMP_SKEW_SECS {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -811,6 +924,7 @@ async fn register_handler(
     if let Some(existing) = nodes.get_mut(&req.id) {
         match existing.pub_key_hex.as_deref() {
             Some(existing_pk) if existing_pk.eq_ignore_ascii_case(&normalized_pk) => {
+                let url_changed = req.url.trim_end_matches('/') != existing.url;
                 let mut updated_node = MeshNode::from_parts(
                     req.id.clone(),
                     req.url,
@@ -821,14 +935,30 @@ async fn register_handler(
                     req.capabilities,
                     Some(normalized_pk),
                 );
-                // Preserve last observed health telemetry across operator metadata refreshes.
-                updated_node.healthy = existing.healthy;
-                updated_node.peers = existing.peers;
-                updated_node.clients = existing.clients;
-                updated_node.latest_ledger_seq = existing.latest_ledger_seq;
-                updated_node.last_checked_at = existing.last_checked_at;
+                updated_node.is_seed = existing.is_seed;
+                updated_node.registered_at = now;
+                if url_changed {
+                    // MESH-CRIT-02: Always reset health telemetry when URL changes to
+                    // prevent health-preservation URL swaps before probing the new target.
+                    updated_node.healthy = false;
+                    updated_node.peers = 0;
+                    updated_node.clients = 0;
+                    updated_node.latest_ledger_seq = 0;
+                    updated_node.last_checked_at = 0;
+                    updated_node.last_healthy_at = 0;
+                    updated_node.unhealthy_since = Some(now);
+                } else {
+                    // Preserve last observed health telemetry across operator metadata refreshes.
+                    updated_node.healthy = existing.healthy;
+                    updated_node.peers = existing.peers;
+                    updated_node.clients = existing.clients;
+                    updated_node.latest_ledger_seq = existing.latest_ledger_seq;
+                    updated_node.last_checked_at = existing.last_checked_at;
+                    updated_node.last_healthy_at = existing.last_healthy_at;
+                    updated_node.unhealthy_since = existing.unhealthy_since;
+                }
                 *existing = updated_node;
-                info!(id = %req.id, "updated registered mesh node");
+                info!(id = %req.id, url_changed, "updated registered mesh node");
                 return (
                     StatusCode::OK,
                     Json(RegisterResponse {
@@ -850,13 +980,28 @@ async fn register_handler(
     }
 
     if nodes.len() >= MAX_REGISTERED_NODES {
+        // Evict stale or persistently unhealthy community nodes before rejecting.
+        nodes.retain(|_, n| {
+            if n.is_seed {
+                return true;
+            }
+            let unhealthy_too_long = !n.healthy
+                && now.saturating_sub(n.unhealthy_since.unwrap_or(n.registered_at))
+                    > EVICT_UNHEALTHY_AFTER_SECS;
+            let stale_unseen =
+                now.saturating_sub(n.registered_at.max(n.last_healthy_at)) > EVICT_STALE_SEEN_SECS;
+            !unhealthy_too_long && !stale_unseen
+        });
+    }
+
+    if nodes.len() >= MAX_REGISTERED_NODES {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
             format!("mesh directory capacity reached ({MAX_REGISTERED_NODES} nodes)"),
         );
     }
 
-    let new_node = MeshNode::from_parts(
+    let mut new_node = MeshNode::from_parts(
         req.id.clone(),
         req.url,
         req.kind,
@@ -866,6 +1011,8 @@ async fn register_handler(
         req.capabilities,
         Some(normalized_pk),
     );
+    new_node.registered_at = now;
+    new_node.unhealthy_since = Some(now);
     nodes.insert(req.id.clone(), new_node);
     info!(id = %req.id, total = nodes.len(), "registered new mesh node");
 
@@ -911,11 +1058,21 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
 async fn metrics_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
-    if !is_private_or_loopback_ip(addr.ip()) {
+    const PROXY_HEADERS: [&str; 5] = [
+        "cf-connecting-ip",
+        "x-forwarded-for",
+        "x-challenger-client-ip",
+        "true-client-ip",
+        "forwarded",
+    ];
+    if !is_private_or_loopback_ip(addr.ip())
+        || PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
+    {
         return json_error(
             StatusCode::FORBIDDEN,
-            "metrics endpoint is restricted to loopback and private networks",
+            "metrics endpoint is restricted to direct loopback and private network requests",
         );
     }
 
@@ -971,8 +1128,30 @@ struct ProbeOutcome {
     latest_ledger_seq: u32,
 }
 
-fn probe_https_health_blocking(health_url: &str) -> Result<ProbeOutcome, String> {
-    let parsed = parse_and_validate_https_url(health_url)?;
+fn parse_health_probe_body(body: &str) -> Result<ProbeOutcome, String> {
+    let payload = serde_json::from_str::<RemoteHealthPayload>(body.trim())
+        .map_err(|e| format!("invalid JSON health response: {e}"))?;
+    let ok = payload
+        .status
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("ok"))
+        .unwrap_or(false);
+    if !ok {
+        return Err("health response missing status \"ok\"".to_string());
+    }
+    Ok(ProbeOutcome {
+        healthy: true,
+        peers: payload.peers.unwrap_or(0),
+        clients: payload.clients.unwrap_or(0),
+        latest_ledger_seq: payload.latest_ledger_seq.unwrap_or(0),
+    })
+}
+
+fn probe_https_health_blocking(
+    health_url: &str,
+    allow_core_domains: bool,
+) -> Result<ProbeOutcome, String> {
+    let parsed = parse_and_validate_https_url_inner(health_url, allow_core_domains)?;
 
     // Resolve DNS and enforce SSRF check on every resolved IP before connecting.
     let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
@@ -1052,27 +1231,7 @@ fn probe_https_health_blocking(health_url: &str) -> Result<ProbeOutcome, String>
         body_raw.to_string()
     };
 
-    if let Ok(payload) = serde_json::from_str::<RemoteHealthPayload>(body.trim()) {
-        let ok = payload
-            .status
-            .as_deref()
-            .map(|s| s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("healthy"))
-            .unwrap_or(true);
-        Ok(ProbeOutcome {
-            healthy: ok,
-            peers: payload.peers.unwrap_or(0),
-            clients: payload.clients.unwrap_or(0),
-            latest_ledger_seq: payload.latest_ledger_seq.unwrap_or(0),
-        })
-    } else {
-        // HTTP 200 without JSON health metrics still counts as reachable/healthy.
-        Ok(ProbeOutcome {
-            healthy: true,
-            peers: 0,
-            clients: 0,
-            latest_ledger_seq: 0,
-        })
-    }
+    parse_health_probe_body(&body)
 }
 
 fn decode_chunked_body(input: &str) -> String {
@@ -1096,21 +1255,28 @@ fn decode_chunked_body(input: &str) -> String {
 }
 
 async fn run_probe_cycle(state: &Arc<AppState>) {
-    let targets: Vec<(String, String)> = {
+    let targets: Vec<(String, String, bool)> = {
         let guard = state.nodes.read().await;
         guard
             .values()
-            .map(|n| (n.id.clone(), n.health_url.clone()))
+            .map(|n| (n.id.clone(), n.health_url.clone(), n.is_seed))
             .collect()
     };
 
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
     let mut handles = Vec::with_capacity(targets.len());
-    for (id, health_url) in targets {
+    for (id, health_url, is_seed) in targets {
+        let sem = Arc::clone(&sem);
         handles.push(tokio::spawn(async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => return (id, Err(format!("probe semaphore closed: {e}"))),
+            };
             let url_for_task = health_url.clone();
-            let res =
-                tokio::task::spawn_blocking(move || probe_https_health_blocking(&url_for_task))
-                    .await;
+            let res = tokio::task::spawn_blocking(move || {
+                probe_https_health_blocking(&url_for_task, is_seed)
+            })
+            .await;
             let outcome = match res {
                 Ok(Ok(o)) => Ok(o),
                 Ok(Err(e)) => Err(e),
@@ -1139,6 +1305,12 @@ async fn run_probe_cycle(state: &Arc<AppState>) {
                         node.peers = o.peers;
                         node.clients = o.clients;
                         node.latest_ledger_seq = o.latest_ledger_seq;
+                        if o.healthy {
+                            node.last_healthy_at = checked_at;
+                            node.unhealthy_since = None;
+                        } else if node.unhealthy_since.is_none() {
+                            node.unhealthy_since = Some(checked_at);
+                        }
                         debug!(
                             id = %id,
                             healthy = o.healthy,
@@ -1150,6 +1322,9 @@ async fn run_probe_cycle(state: &Arc<AppState>) {
                     }
                     Err(e) => {
                         node.healthy = false;
+                        if node.unhealthy_since.is_none() {
+                            node.unhealthy_since = Some(checked_at);
+                        }
                         debug!(id = %id, error = %e, "probe failed");
                     }
                 }
@@ -1671,5 +1846,218 @@ mod tests {
         assert!(text.contains("challenger_mesh_nodes_healthy 0"));
         assert!(text.contains("challenger_mesh_nodes_x402 0"));
         assert!(text.contains("challenger_mesh_probe_cycles_total 0"));
+
+        // Loopback IP with any proxy header -> 403
+        for proxy_hdr in [
+            "cf-connecting-ip",
+            "x-forwarded-for",
+            "x-challenger-client-ip",
+            "true-client-ip",
+            "forwarded",
+        ] {
+            let mut req_proxied = Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .header(proxy_hdr, "198.51.100.9")
+                .body(Body::empty())
+                .unwrap();
+            req_proxied
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+            let resp_proxied = app.clone().oneshot(req_proxied).await.unwrap();
+            assert_eq!(
+                resp_proxied.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 when {proxy_hdr} is present"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn url_change_on_register_resets_health_telemetry() {
+        let state = test_state();
+        let app = build_router(Arc::clone(&state));
+        let (key, pk_hex) = generate_ed25519_keypair();
+        let ts = now_unix_secs();
+        let id = "swap-test-node";
+        let url1 = "https://good.example.com";
+
+        let sig1 = sign_registration(&key, id, url1, "eu-central", "free", ts);
+        let payload1 = json!({
+            "id": id,
+            "url": url1,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": ts,
+            "sig_hex": sig1
+        });
+        let (s1, _) = send_register(&app, &payload1).await;
+        assert_eq!(s1, StatusCode::OK);
+
+        // Simulate successful health probe.
+        {
+            let mut guard = state.nodes.write().await;
+            let n = guard.get_mut(id).unwrap();
+            n.healthy = true;
+            n.peers = 12;
+            n.latest_ledger_seq = 95_000_000;
+        }
+
+        // Same-URL metadata update preserves health telemetry.
+        let sig_same = sign_registration(&key, id, url1, "eu-west", "free", ts);
+        let payload_same = json!({
+            "id": id,
+            "url": url1,
+            "region": "eu-west",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": ts,
+            "sig_hex": sig_same
+        });
+        let (s_same, _) = send_register(&app, &payload_same).await;
+        assert_eq!(s_same, StatusCode::OK);
+        {
+            let guard = state.nodes.read().await;
+            let n = guard.get(id).unwrap();
+            assert!(n.healthy);
+            assert_eq!(n.peers, 12);
+            assert_eq!(n.latest_ledger_seq, 95_000_000);
+        }
+
+        // Changing URL MUST reset healthy, peers, and latest_ledger_seq.
+        let url2 = "https://swapped.example.com";
+        let sig2 = sign_registration(&key, id, url2, "eu-west", "free", ts);
+        let payload2 = json!({
+            "id": id,
+            "url": url2,
+            "region": "eu-west",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": ts,
+            "sig_hex": sig2
+        });
+        let (s2, _) = send_register(&app, &payload2).await;
+        assert_eq!(s2, StatusCode::OK);
+        {
+            let guard = state.nodes.read().await;
+            let n = guard.get(id).unwrap();
+            assert!(!n.healthy);
+            assert_eq!(n.peers, 0);
+            assert_eq!(n.latest_ledger_seq, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn port_core_domain_and_nat64_urls_are_rejected() {
+        let bad = [
+            "https://relay.example.com:8443",
+            "https://relay.example.com:80",
+            "https://challenger.sh",
+            "https://light.challenger.sh",
+            "https://lukejudges.com",
+            "https://mesh.lukejudges.com",
+            "https://[64:ff9b::127.0.0.1]",
+            "https://[64:ff9b::a00:1]",
+        ];
+        for url in bad {
+            assert!(
+                parse_and_validate_https_url(url).is_err(),
+                "expected error for {url}"
+            );
+        }
+        assert!(parse_and_validate_https_url("https://relay.example.com").is_ok());
+        assert!(parse_and_validate_https_url("https://relay.example.com:443").is_ok());
+    }
+
+    #[test]
+    fn health_probe_requires_valid_json_with_status_ok() {
+        assert!(parse_health_probe_body("<html>200 OK</html>").is_err());
+        assert!(parse_health_probe_body("{}").is_err());
+        assert!(parse_health_probe_body(r#"{"status":"degraded"}"#).is_err());
+        let ok = parse_health_probe_body(
+            r#"{"status":"ok","peers":8,"clients":3,"latest_ledger_seq":95000001}"#,
+        )
+        .expect("valid ok health json");
+        assert!(ok.healthy);
+        assert_eq!(ok.peers, 8);
+        assert_eq!(ok.clients, 3);
+        assert_eq!(ok.latest_ledger_seq, 95_000_001);
+    }
+
+    #[tokio::test]
+    async fn stale_unhealthy_nodes_are_evicted_at_capacity() {
+        let state = test_state();
+        let now = now_unix_secs();
+        {
+            let mut guard = state.nodes.write().await;
+            for i in 0..(MAX_REGISTERED_NODES - 1) {
+                let mut n = MeshNode::from_parts(
+                    format!("comm-{i}"),
+                    format!("https://comm-{i}.example.com"),
+                    "relay".to_string(),
+                    "eu-central".to_string(),
+                    "free".to_string(),
+                    None,
+                    vec![],
+                    Some("00".repeat(32)),
+                );
+                n.healthy = false;
+                n.registered_at = now.saturating_sub(EVICT_UNHEALTHY_AFTER_SECS + 60);
+                n.unhealthy_since = Some(now.saturating_sub(EVICT_UNHEALTHY_AFTER_SECS + 60));
+                guard.insert(n.id.clone(), n);
+            }
+            assert_eq!(guard.len(), MAX_REGISTERED_NODES);
+        }
+
+        let app = build_router(Arc::clone(&state));
+        let (key, pk_hex) = generate_ed25519_keypair();
+        let id = "fresh-community-node";
+        let url = "https://fresh.example.com";
+        let sig = sign_registration(&key, id, url, "us-east", "free", now);
+        let payload = json!({
+            "id": id,
+            "url": url,
+            "region": "us-east",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": now,
+            "sig_hex": sig
+        });
+        let (status, body) = send_register(&app, &payload).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(state.nodes.read().await.contains_key(id));
+    }
+
+    #[tokio::test]
+    async fn register_rate_limits_per_ip() {
+        let state = test_state();
+        let app = build_router(state);
+        let (key, pk_hex) = generate_ed25519_keypair();
+        let ts = now_unix_secs();
+        let id = "rate-limit-node";
+        let url = "https://rl.example.com";
+        let sig = sign_registration(&key, id, url, "eu-central", "free", ts);
+        let payload = json!({
+            "id": id,
+            "url": url,
+            "region": "eu-central",
+            "kind": "relay",
+            "tier": "free",
+            "pub_key_hex": pk_hex,
+            "timestamp": ts,
+            "sig_hex": sig
+        });
+
+        for _ in 0..REGISTER_RATE_LIMIT_MAX_REQS {
+            let (status, _) = send_register(&app, &payload).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, _) = send_register(&app, &payload).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 }

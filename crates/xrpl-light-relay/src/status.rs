@@ -125,6 +125,18 @@ fn read_process_rss_and_fds() -> (Option<u64>, Option<usize>) {
     (rss, fds)
 }
 
+pub(super) fn is_metrics_access_allowed(headers: &HeaderMap, peer_ip: IpAddr) -> bool {
+    // Require an internal/private/Tailscale/loopback peer IP with NO public forwarding headers.
+    // Never accept X-Challenger-Edge-Key / X-Challenger-Edge for `/metrics` when forwarded
+    // from the public internet (e.g. via Cloudflare Worker).
+    let forwarded_public = headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-challenger-client-ip")
+        || headers.contains_key("true-client-ip")
+        || headers.contains_key("forwarded");
+    !forwarded_public && is_internal_metrics_ip(peer_ip)
+}
+
 pub(super) async fn metrics_handler(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -132,19 +144,7 @@ pub(super) async fn metrics_handler(
 ) -> Response {
     use std::fmt::Write as _;
 
-    // Allow internal/private/Tailscale/loopback scrapers, or authenticated edge secret.
-    // Always enforce the internal-IP / forwarded-header check even when `edge_secret` is unset
-    // so `/metrics` never fails open to the public internet.
-    let edge_ok = state.config.edge_secret.as_deref().is_some_and(|secret| {
-        headers
-            .get("x-challenger-edge-key")
-            .or_else(|| headers.get("x-challenger-edge"))
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|got| ct_eq(got.trim().as_bytes(), secret.as_bytes()))
-    });
-    let forwarded_public =
-        headers.contains_key("cf-connecting-ip") || headers.contains_key("x-forwarded-for");
-    if !edge_ok && (forwarded_public || !is_internal_metrics_ip(addr.ip())) {
+    if !is_metrics_access_allowed(&headers, addr.ip()) {
         return (StatusCode::FORBIDDEN, "metrics access denied").into_response();
     }
 

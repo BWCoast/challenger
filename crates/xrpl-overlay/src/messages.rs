@@ -12,7 +12,8 @@ use xrpl_codec::{
     proposal_signing_digest, verify_validation_signature, write_vl, STObject,
 };
 use xrpl_crypto::{
-    sha512_half, sha512_half_prefixed, Hash256, HashPrefix, KeyType, NodePrivateKey, NodePublicKey,
+    keys::normalize_ecdsa_der, sha512_half, sha512_half_prefixed, Hash256, HashPrefix, KeyType,
+    NodePrivateKey, NodePublicKey, PublicKey,
 };
 use xrpl_shamap::{DecodedNode, LedgerHeader, SHAMap, SHAMapNodeID};
 
@@ -364,16 +365,31 @@ impl TMProposeSet {
     /// Computes `rippled`'s proposal suppression ID for relay deduplication.
     ///
     /// Matches `RCLCxPeerPos::calcSuppression`:
-    /// `sha512_half(currentTxHash || previousLedger || proposeSeq_BE || closeTime_BE || VL(nodePubKey) || VL(signature))`.
+    /// `sha512_half(currentTxHash || previousLedger || proposeSeq_BE || closeTime_BE || VL(nodePubKey) || VL(canonical_signature))`,
+    /// normalizing secp256k1 signatures to canonical low-S DER so high-S malleable twins
+    /// map to the same suppression ID.
     #[must_use]
     pub fn suppression_id(&self) -> Hash256 {
-        let mut buf = Vec::with_capacity(80 + self.node_pub_key.len() + self.signature.len());
+        let normalized_sig;
+        let sig_bytes = if PublicKey::public_key_type(&self.node_pub_key)
+            == Some(KeyType::Secp256k1)
+        {
+            if let Some(norm) = normalize_ecdsa_der(&self.signature) {
+                normalized_sig = norm;
+                normalized_sig.as_slice()
+            } else {
+                &self.signature
+            }
+        } else {
+            &self.signature
+        };
+        let mut buf = Vec::with_capacity(80 + self.node_pub_key.len() + sig_bytes.len());
         buf.extend_from_slice(self.current_tx_hash.as_bytes());
         buf.extend_from_slice(self.previous_ledger.as_bytes());
         buf.extend_from_slice(&self.propose_seq.to_be_bytes());
         buf.extend_from_slice(&self.close_time.to_be_bytes());
         let _ = write_vl(&self.node_pub_key, &mut buf);
-        let _ = write_vl(&self.signature, &mut buf);
+        let _ = write_vl(sig_bytes, &mut buf);
         Hash256(sha512_half(&buf))
     }
 
@@ -2539,5 +2555,111 @@ mod repeated_cap_tests {
             });
         }
         assert!(TMValidatorListCollection::decode_proto(&w_blobs.into_bytes()).is_err());
+    }
+
+    #[test]
+    fn propose_set_suppression_id_normalizes_high_s_malleable_twin() {
+        use xrpl_crypto::{ecdsa_canonicality, EcdsaCanonicality, Seed};
+
+        const SECP256K1_N: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C,
+            0xD0, 0x36, 0x41, 0x41,
+        ];
+
+        fn encode_der_int(val: &[u8; 32]) -> Vec<u8> {
+            let trimmed = match val.iter().position(|&b| b != 0) {
+                Some(idx) => &val[idx..],
+                None => &[0u8][..],
+            };
+            let mut out = Vec::with_capacity(2 + 1 + trimmed.len());
+            out.push(0x02);
+            if (trimmed[0] & 0x80) != 0 {
+                out.push((trimmed.len() + 1) as u8);
+                out.push(0x00);
+            } else {
+                out.push(trimmed.len() as u8);
+            }
+            out.extend_from_slice(trimmed);
+            out
+        }
+
+        let seed = Seed::from_passphrase("m2-suppression-twin");
+        let (_, sk) = seed.derive_node_keypair(KeyType::Secp256k1).unwrap();
+        let mut prop = TMProposeSet {
+            propose_seq: 1,
+            current_tx_hash: Hash256([0x11; 32]),
+            node_pub_key: Vec::new(),
+            close_time: 750_000_000,
+            signature: Vec::new(),
+            previous_ledger: Hash256([0x22; 32]),
+            checked_signature: None,
+            added_transactions: Vec::new(),
+            removed_transactions: Vec::new(),
+            hops: None,
+            sig_preverified: false,
+        };
+        prop.sign(&sk, KeyType::Secp256k1).unwrap();
+        assert_eq!(
+            ecdsa_canonicality(&prop.signature),
+            Some(EcdsaCanonicality::FullyCanonical)
+        );
+
+        // Parse r and s from low-S DER and construct high-S twin (s' = n - s).
+        let sig = &prop.signature;
+        let r_len = usize::from(sig[3]);
+        let r_slice = &sig[4..4 + r_len];
+        let s_offset = 4 + r_len;
+        let s_len = usize::from(sig[s_offset + 1]);
+        let s_slice = &sig[s_offset + 2..s_offset + 2 + s_len];
+
+        let mut s_be = [0u8; 32];
+        let s_trimmed = if s_slice.len() == 33 {
+            &s_slice[1..]
+        } else {
+            s_slice
+        };
+        s_be[32 - s_trimmed.len()..].copy_from_slice(s_trimmed);
+
+        let mut high_s = [0u8; 32];
+        let mut borrow = 0u16;
+        for i in (0..32).rev() {
+            let lhs = u16::from(SECP256K1_N[i]);
+            let rhs = u16::from(s_be[i]) + borrow;
+            if lhs >= rhs {
+                high_s[i] = (lhs - rhs) as u8;
+                borrow = 0;
+            } else {
+                high_s[i] = (lhs + 256 - rhs) as u8;
+                borrow = 1;
+            }
+        }
+        assert_eq!(borrow, 0);
+
+        let mut r_be = [0u8; 32];
+        let r_trimmed = if r_slice.len() == 33 {
+            &r_slice[1..]
+        } else {
+            r_slice
+        };
+        r_be[32 - r_trimmed.len()..].copy_from_slice(r_trimmed);
+
+        let r_der = encode_der_int(&r_be);
+        let s_der = encode_der_int(&high_s);
+        let mut high_s_sig = Vec::with_capacity(2 + r_der.len() + s_der.len());
+        high_s_sig.push(0x30);
+        high_s_sig.push((r_der.len() + s_der.len()) as u8);
+        high_s_sig.extend_from_slice(&r_der);
+        high_s_sig.extend_from_slice(&s_der);
+
+        assert_eq!(
+            ecdsa_canonicality(&high_s_sig),
+            Some(EcdsaCanonicality::Canonical)
+        );
+        let mut twin = prop.clone();
+        twin.signature = high_s_sig;
+        assert!(twin.verify_signature().unwrap());
+        assert_ne!(twin.signature, prop.signature);
+        assert_eq!(twin.suppression_id(), prop.suppression_id());
     }
 }

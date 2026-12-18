@@ -1409,3 +1409,37 @@ fn vault_deposit_succeeds_when_wide_total_mantissa_exceeds_i64_max() {
     );
     assert_eq!(run(&mut view, dep2, &depositor), TER::TesSuccess);
 }
+
+#[test]
+fn vault_clawback_clamps_excess_amount_to_holder_shares() {
+    let (mut view, owner, issuer, key) = funded_usd_vault();
+    let vault_before = view.read(&key).unwrap().unwrap();
+    assert_eq!(vault_outstanding(&view, &vault_before), 801);
+
+    // Request clawback of 500 USD, far exceeding holder's 801 shares (80.1 USD).
+    // Must clamp shares to held (801) and succeed cleanly.
+    let mut clawback = vault_amount_tx(
+        TransactionType::VaultClawback,
+        &issuer,
+        1,
+        key.key,
+        usd_amount(issuer.id, 500, 0),
+    );
+    clawback.set_account(sf::HOLDER, owner.id).unwrap();
+    assert_eq!(run(&mut view, clawback, &issuer), TER::TesSuccess);
+
+    let vault_after = view.read(&key).unwrap().unwrap();
+    assert_eq!(vault_outstanding(&view, &vault_after), 0);
+    assert_eq!(
+        vault_after
+            .get_number(&sf::ASSETS_TOTAL)
+            .map_or(0, |n| n.mantissa),
+        0
+    );
+    assert_eq!(
+        vault_after
+            .get_number(&sf::ASSETS_AVAILABLE)
+            .map_or(0, |n| n.mantissa),
+        0
+    );
+}

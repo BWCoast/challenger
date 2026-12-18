@@ -91,13 +91,14 @@ const MAX_PER_IP_INFLIGHT_PROOFS: usize = 32;
 
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_CONN_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 const WS_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-const WS_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
-const WS_MAX_FRAME_BYTES: usize = 1024 * 1024;
+const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const WS_MAX_FRAME_BYTES: usize = 64 * 1024;
 const WS_WRITE_BUFFER_BYTES: usize = 8 * 1024;
-const WS_MAX_WRITE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const WS_MAX_WRITE_BUFFER_BYTES: usize = 512 * 1024;
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 const STATIC_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; manifest-src 'self'; connect-src 'self' https: wss: https://challenger.lukejudges.com https://livenet.xrpl.org https://testnet.xrpl.org; img-src 'self' data: blob: https://light.lukejudges.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'";
@@ -166,7 +167,7 @@ impl Network {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CliConfig {
     listen: SocketAddr,
     network: Network,
@@ -190,6 +191,44 @@ struct CliConfig {
     tester_keys: Vec<String>,
     rpc_fallbacks: Vec<String>,
     has_own_rpc_hub: bool,
+}
+
+impl std::fmt::Debug for CliConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliConfig")
+            .field("listen", &self.listen)
+            .field("network", &self.network)
+            .field("peers", &self.peers)
+            .field("unl_url", &self.unl_url)
+            .field("publisher_key", &self.publisher_key)
+            .field("static_dir", &self.static_dir)
+            .field("max_clients", &self.max_clients)
+            .field("max_clients_per_ip", &self.max_clients_per_ip)
+            .field("max_connects_per_min", &self.max_connects_per_min)
+            .field("max_proofs_per_min", &self.max_proofs_per_min)
+            .field("max_global_proofs_per_min", &self.max_global_proofs_per_min)
+            .field("max_inflight_proofs", &self.max_inflight_proofs)
+            .field("max_peers", &self.max_peers)
+            .field("max_bandwidth_mbps", &self.max_bandwidth_mbps)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("trust_cf_headers", &self.trust_cf_headers)
+            .field(
+                "edge_secret",
+                &self.edge_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allowlist_ips", &self.allowlist_ips)
+            .field(
+                "loadtest_key",
+                &self.loadtest_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "tester_keys",
+                &format!("<{} redacted>", self.tester_keys.len()),
+            )
+            .field("rpc_fallbacks", &self.rpc_fallbacks)
+            .field("has_own_rpc_hub", &self.has_own_rpc_hub)
+            .finish()
+    }
 }
 
 fn parse_args() -> Result<CliConfig, String> {
@@ -1154,6 +1193,7 @@ struct AppState {
     cached_unl: RwLock<Option<String>>,
     edge_verifier: RwLock<LightVerifier>,
     verified_fee_cache: std::sync::Mutex<Option<(u32, VerifiedFeeSettings)>>,
+    live_fee_cache: RwLock<Option<(Instant, serde_json::Value)>>,
     recent_headers: RwLock<VecDeque<CachedHeader>>,
     recent_validations: RwLock<VecDeque<CachedValidation>>,
     latest_ledger_seq: AtomicU64,
@@ -1183,7 +1223,8 @@ struct AppState {
     hub_rpc_sem: Arc<Semaphore>,
     heavy_hub_sem: Arc<Semaphore>,
     hub_read_cache: RwLock<HashMap<String, (u32, Instant, RpcBackend, Arc<String>)>>,
-    hub_read_inflight: std::sync::Mutex<HashMap<String, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>>>,
+    hub_read_inflight: std::sync::Mutex<HashMap<String, (u64, Vec<oneshot::Sender<(RpcBackend, Arc<String>)>>)>>,
+    hub_inflight_gen: AtomicU64,
     cheap_rpc_cache: std::sync::RwLock<Option<(u32, Instant, CheapRpcSnapshot)>>,
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     rpc_http: reqwest::Client,
@@ -1222,6 +1263,31 @@ fn tester_synthetic_ip(key_idx: usize) -> IpAddr {
     let third = 1u8.saturating_add((idx / 254) as u8);
     let fourth = 1u8.saturating_add((idx % 254) as u8);
     IpAddr::V4(std::net::Ipv4Addr::new(198, 18, third, fourth))
+}
+
+fn insert_ban_bounded(
+    bans: &mut HashMap<IpAddr, Instant>,
+    ip: IpAddr,
+    now: Instant,
+    duration: Duration,
+) {
+    let new_until = now + duration;
+    if bans.len() >= MAX_RATE_LIMIT_IPS && !bans.contains_key(&ip) {
+        bans.retain(|_, &mut until| until > now);
+        while bans.len() >= MAX_RATE_LIMIT_IPS {
+            let Some(earliest_ip) = bans
+                .iter()
+                .min_by_key(|(_, &until)| until)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            bans.remove(&earliest_ip);
+        }
+    }
+    bans.entry(ip)
+        .and_modify(|until| *until = (*until).max(new_until))
+        .or_insert(new_until);
 }
 
 impl AppState {
@@ -1278,12 +1344,8 @@ impl AppState {
     fn next_unpredictable_cookie(&self) -> u32 {
         let mut rnd_bytes = [0u8; 4];
         if let Err(err) = openssl::rand::rand_bytes(&mut rnd_bytes) {
-            tracing::warn!(%err, "openssl rand_bytes failed for proof cookie; falling back to clock entropy");
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(0);
-            rnd_bytes = nanos.to_ne_bytes();
+            tracing::warn!(%err, "openssl rand_bytes failed for proof cookie; falling back to OsRng");
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rnd_bytes);
         }
         let rnd = u32::from_ne_bytes(rnd_bytes);
         let seq = self.next_cookie.fetch_add(1, Ordering::Relaxed) as u32;
@@ -1447,14 +1509,7 @@ impl AppState {
     async fn ban_ip(&self, raw_ip: IpAddr, duration: Duration) {
         let ip = normalize_client_ip(raw_ip);
         let mut guard = self.banned_ips.lock().await;
-        let now = Instant::now();
-        if guard.len() >= MAX_RATE_LIMIT_IPS {
-            guard.retain(|_, &mut until| until > now);
-            if guard.len() >= MAX_RATE_LIMIT_IPS && !guard.contains_key(&ip) {
-                return;
-            }
-        }
-        guard.insert(ip, now + duration);
+        insert_ban_bounded(&mut guard, ip, Instant::now(), duration);
     }
 
     async fn get_neg_cached_proof(&self, key: &ProofKey) -> Option<String> {
@@ -1477,6 +1532,13 @@ impl AppState {
             }
         }
         guard.insert(key, (Instant::now(), err));
+    }
+
+    async fn is_tx_recently_relayed(&self, hash: Hash256) -> bool {
+        let guard = self.recent_tx_hashes.lock().await;
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        guard.get(&hash).is_some_and(|ts| now.duration_since(*ts) < ttl)
     }
 
     async fn record_tx_if_new(&self, hash: Hash256) -> bool {
@@ -1816,6 +1878,7 @@ async fn main() {
         cached_unl: RwLock::new(None),
         edge_verifier: RwLock::new(edge_verifier),
         verified_fee_cache: std::sync::Mutex::new(None),
+        live_fee_cache: RwLock::new(None),
         recent_headers: RwLock::new(VecDeque::with_capacity(RECENT_HEADERS_CAPACITY)),
         recent_validations: RwLock::new(VecDeque::with_capacity(RECENT_VALIDATIONS_CAPACITY)),
         latest_ledger_seq: AtomicU64::new(0),
@@ -1851,17 +1914,20 @@ async fn main() {
         heavy_hub_sem: Arc::new(Semaphore::new(24)),
         hub_read_cache: RwLock::new(HashMap::new()),
         hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
+        hub_inflight_gen: AtomicU64::new(1),
         cheap_rpc_cache: std::sync::RwLock::new(None),
         inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
         rpc_http: reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(224)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest rpc client"),
         lakehouse: lakehouse::LakehouseReader::from_env(
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .pool_max_idle_per_host(32)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest lakehouse client"),
         ),
@@ -1894,7 +1960,7 @@ async fn main() {
                         for _ in 0..15 {
                             let tip = st.latest_ledger_seq.load(Ordering::Relaxed) as u32;
                             if tip > 32_000 {
-                                let fw = lh.prewarm_recent_footers(tip, 200).await;
+                                let fw = lh.prewarm_recent_footers(tip, 300).await;
                                 if fw > 0 {
                                     info!(packs = fw, "pre-warmed recent CHALPACK v3 footers in RAM");
                                     footers_warmed = true;
@@ -1997,12 +2063,17 @@ async fn main() {
         .route("/metrics", get(metrics_handler))
         .route("/unl", get(unl_handler))
         .fallback(get(static_handler))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(Arc::clone(&state));
 
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .expect("failed to bind HTTP/WS listener");
     info!(addr = %config.listen, "relay listening");
+
+    let tcp_conn_sem = Arc::new(Semaphore::new(
+        config.max_clients.saturating_mul(2).max(256),
+    ));
 
     loop {
         let (tcp_stream, remote_addr) = match listener.accept().await {
@@ -2013,9 +2084,15 @@ async fn main() {
                 continue;
             }
         };
+        let Ok(permit) = Arc::clone(&tcp_conn_sem).try_acquire_owned() else {
+            state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+            drop(tcp_stream);
+            continue;
+        };
         let _ = tcp_stream.set_nodelay(true);
         let app_clone = app.clone();
         tokio::spawn(async move {
+            let _tcp_permit = permit;
             let io = TokioIo::new(tcp_stream);
             let upgrade_started = Arc::new(Notify::new());
             let upgrade_signal = Arc::clone(&upgrade_started);
@@ -2042,11 +2119,15 @@ async fn main() {
                 upgrade_started.notified().await;
                 tokio::time::sleep(HTTP_UPGRADE_TIMEOUT).await;
             };
+            let conn_deadline = tokio::time::sleep(HTTP_CONN_TIMEOUT);
 
             tokio::select! {
                 _ = conn => {}
                 _ = upgrade_deadline => {
                     debug!(%remote_addr, "HTTP/WS upgrade handshake timed out after 10s");
+                }
+                _ = conn_deadline => {
+                    debug!(%remote_addr, "HTTP/1.1 connection timed out after 30s");
                 }
             }
         });
@@ -2321,21 +2402,73 @@ fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn ct_eq_hmac_key() -> &'static [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut k = [0u8; 32];
+        if openssl::rand::rand_bytes(&mut k).is_err() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            k[..16].copy_from_slice(&nanos.to_le_bytes());
+            let pid = std::process::id().to_le_bytes();
+            for chunk in k[16..].chunks_exact_mut(4) {
+                chunk.copy_from_slice(&pid);
+            }
+        }
+        k
+    })
+}
+
+/// Constant-time byte-slice equality using HMAC-SHA256 with a per-boot random key
+/// so neither content nor length leaks via timing.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    let key = ct_eq_hmac_key();
+    let mut mac_a = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac_a.update(a);
+    let tag_a = mac_a.finalize();
+
+    let mut mac_b = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac_b.update(b);
+    let tag_b = mac_b.finalize();
+
+    // `digest::CtOutput::eq` performs constant-time comparison via `subtle::ConstantTimeEq`.
+    tag_a == tag_b
+}
+
+/// Returns true if `ip` falls in RFC 2544 benchmark space (`198.18.0.0/15`), which this relay
+/// reserves exclusively for internal synthetic buckets (`LOADTEST_SYNTHETIC_IP` and
+/// `tester_synthetic_ip`). Forwarding headers MUST NEVER be allowed to supply these addresses.
+fn is_synthetic_rfc2544_ip(ip: IpAddr) -> bool {
+    match normalize_client_ip(ip) {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        IpAddr::V6(_) => false,
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+}
+
+fn parse_forwarded_client_ip(headers: &HeaderMap, header_name: &str) -> Option<IpAddr> {
+    let ip = headers
+        .get(header_name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())?;
+    if is_synthetic_rfc2544_ip(ip) {
+        return None;
     }
-    diff == 0
+    Some(normalize_client_ip(ip))
 }
 
 /// Extracts the normalized client IP, trusting `X-Challenger-Client-IP` / `X-Challenger-Client-Hash`
 /// (or `CF-Connecting-IP`) when the request carries a valid shared `X-Challenger-Edge-Key` from our
-/// Cloudflare Worker. When `edge_secret` is configured on a core relay and the request does NOT carry
-/// a valid `X-Challenger-Edge-Key`, spoofable `X-Challenger-Client-Hash` is strictly ignored.
+/// Cloudflare Worker. `X-Challenger-Client-Hash` is ONLY honored when authenticated via `edge_secret`.
+/// RFC 2544 synthetic benchmark IPs (`198.18.0.0/15`) are always rejected from forwarding headers.
 fn extract_client_ip_with_edge(
     headers: &HeaderMap,
     peer_ip: IpAddr,
@@ -2346,12 +2479,8 @@ fn extract_client_ip_with_edge(
         if let Some(provided) = headers.get("x-challenger-edge-key").and_then(|v| v.to_str().ok()) {
             if ct_eq(provided.trim().as_bytes(), secret.as_bytes()) {
                 for hdr in ["x-challenger-client-ip", "cf-connecting-ip"] {
-                    if let Some(ip) = headers
-                        .get(hdr)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<IpAddr>().ok())
-                    {
-                        return (normalize_client_ip(ip), true);
+                    if let Some(ip) = parse_forwarded_client_ip(headers, hdr) {
+                        return (ip, true);
                     }
                 }
                 if let Some(bucket) = parse_client_hash_bucket(headers) {
@@ -2363,12 +2492,8 @@ fn extract_client_ip_with_edge(
         // Core relay with edge_secret configured, but request did not authenticate via Edge Worker:
         // never trust unauthenticated X-Challenger-Client-Hash (prevents direct-to-origin spoofing).
         if trust_cf_headers && is_trusted_proxy_ip(peer_ip) {
-            if let Some(ip) = headers
-                .get("cf-connecting-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            {
-                return (normalize_client_ip(ip), false);
+            if let Some(ip) = parse_forwarded_client_ip(headers, "cf-connecting-ip") {
+                return (ip, false);
             }
         }
         return (normalize_client_ip(peer_ip), false);
@@ -2377,8 +2502,8 @@ fn extract_client_ip_with_edge(
 }
 
 /// Parses an anonymous 16-hex-char `X-Challenger-Client-Hash` from the Edge Worker into a
-/// synthetic RFC 3849 documentation IPv6 bucket (`2001:db8:c4a1:0::/64 + 64-bit hash`) so
-/// community relays can rate-limit per user fairly without ever seeing a real client IP.
+/// synthetic RFC 3849 documentation IPv6 bucket (`2001:db8:c4a1:0::/64 + 64-bit hash`).
+/// Only honored when authenticated via `CHALLENGER_EDGE_SECRET`.
 fn parse_client_hash_bucket(headers: &HeaderMap) -> Option<IpAddr> {
     let raw = headers.get("x-challenger-client-hash")?.to_str().ok()?.trim();
     if raw.len() != 16 {
@@ -2397,22 +2522,15 @@ fn parse_client_hash_bucket(headers: &HeaderMap) -> Option<IpAddr> {
     )))
 }
 
-/// Extracts the normalized client IP, reading `X-Challenger-Client-Hash` (privacy-preserving
-/// daily-salted bucket from the Edge Worker on community relays) or `CF-Connecting-IP` ONLY when
-/// `--trust-cf-headers` is enabled AND the peer socket is loopback, RFC1918/Docker bridge, or
-/// Tailscale CGNAT/ULA. On core relays with `CHALLENGER_EDGE_SECRET`, `extract_client_ip_with_edge`
-/// strictly requires `X-Challenger-Edge-Key` before trusting `X-Challenger-Client-Hash`.
+/// Extracts the normalized client IP, reading `CF-Connecting-IP` ONLY when `--trust-cf-headers`
+/// is enabled AND the peer socket is loopback, RFC1918/Docker bridge, or Tailscale CGNAT/ULA.
+/// Unauthenticated `X-Challenger-Client-Hash` is never trusted here; it requires `edge_secret`
+/// authentication via `extract_client_ip_with_edge`. RFC 2544 (`198.18.0.0/15`) forwarding IPs
+/// are rejected and fall back to `peer_ip`.
 fn extract_client_ip(headers: &HeaderMap, peer_ip: IpAddr, trust_cf_headers: bool) -> IpAddr {
     if trust_cf_headers && is_trusted_proxy_ip(peer_ip) {
-        if let Some(bucket) = parse_client_hash_bucket(headers) {
-            return bucket;
-        }
-        if let Some(ip) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return normalize_client_ip(ip);
+        if let Some(ip) = parse_forwarded_client_ip(headers, "cf-connecting-ip") {
+            return ip;
         }
     }
     normalize_client_ip(peer_ip)
@@ -2647,7 +2765,7 @@ async fn handle_ws_client(
                                         "fee_ref": fees.fee_ref,
                                         "reserve_base": fees.reserve_base,
                                         "reserve_inc": fees.reserve_inc,
-                                        "validated_ledgers": format!("{}", hdr.ledger_seq),
+                                        "validated_ledgers": rpc::format_complete_ledgers(&state, hdr.ledger_seq),
                                     });
                                     if !ws_send_timeout(&state, &mut ws_tx, Message::Text(ev.to_string())).await {
                                         break;
@@ -2832,6 +2950,18 @@ async fn handle_ws_client(
                             Err(e) => {
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
                                     if val.get("command").and_then(|c| c.as_str()).is_some() {
+                                        if !state.check_rpc_rate_limit(ip).await {
+                                            let err_j = serde_json::json!({
+                                                "id": val.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                                                "status": "error",
+                                                "error": "slowDown",
+                                                "error_message": "RPC rate limit exceeded"
+                                            }).to_string();
+                                            if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
+                                                break;
+                                            }
+                                            continue;
+                                        }
                                         rpc_mode = true;
                                         let cmd = val.get("command").and_then(|c| c.as_str()).unwrap_or("");
                                         if cmd == "subscribe" {
@@ -2887,18 +3017,6 @@ async fn handle_ws_client(
                                                 accounts = rpc_sub_accounts.len(),
                                                 "updated WS RPC unsubscribe state"
                                             );
-                                        }
-                                        if !state.check_rpc_rate_limit(ip).await {
-                                            let err_j = serde_json::json!({
-                                                "id": val.get("id").cloned().unwrap_or(serde_json::Value::Null),
-                                                "status": "error",
-                                                "error": "slowDown",
-                                                "error_message": "RPC rate limit exceeded"
-                                            }).to_string();
-                                            if !ws_send_timeout(&state, &mut ws_tx, Message::Text(err_j)).await {
-                                                break;
-                                            }
-                                            continue;
                                         }
                                         if let Some((raw_reply, backend)) =
                                             try_sync_ws_cheap_cache(&state, cmd, &val)
@@ -2996,9 +3114,17 @@ async fn handle_ws_client(
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {
+                        bad_frames += 1;
+                        if bad_frames >= MAX_BAD_FRAMES {
+                            state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                            state.ban_ip(ip, Duration::from_secs(300)).await;
+                            warn!(%ip, "banned client for 5m due to repeated unexpected binary frames");
+                            break;
+                        }
+                    }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,
-                    _ => {}
                 }
             }
         }
@@ -3245,7 +3371,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_client_ip_prefers_valid_client_hash_behind_trusted_proxy() {
+    fn extract_client_ip_honors_client_hash_only_when_edge_authenticated() {
         let proxy: IpAddr = "172.18.0.3".parse().unwrap();
         let public_peer: IpAddr = "198.51.100.7".parse().unwrap();
 
@@ -3253,24 +3379,39 @@ mod tests {
         h1.insert("x-challenger-client-hash", "0123456789abcdef".parse().unwrap());
         h1.insert("cf-connecting-ip", "203.0.113.9".parse().unwrap());
 
-        let mut h2 = HeaderMap::new();
-        h2.insert("x-challenger-client-hash", "fedcba9876543210".parse().unwrap());
-        h2.insert("cf-connecting-ip", "203.0.113.9".parse().unwrap());
-
-        let b1 = extract_client_ip(&h1, proxy, true);
-        let b2 = extract_client_ip(&h2, proxy, true);
-        assert_eq!(b1, "2001:db8:c4a1:0:123:4567:89ab:cdef".parse::<IpAddr>().unwrap());
-        assert_ne!(b1, b2);
-        // Synthetic client-hash buckets MUST survive normalize_client_ip without collapsing to /48.
-        assert_eq!(normalize_client_ip(b1), b1);
-        assert_eq!(normalize_client_ip(b2), b2);
-        assert_ne!(normalize_client_ip(b1), normalize_client_ip(b2));
+        // Without edge_secret (community relay), X-Challenger-Client-Hash MUST be ignored
+        // and fall through to CF-Connecting-IP (when behind trusted proxy) or peer_ip.
+        assert_eq!(
+            extract_client_ip(&h1, proxy, true),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+        let (no_secret_ip, no_secret_edge) = extract_client_ip_with_edge(&h1, proxy, true, None);
+        assert!(!no_secret_edge);
+        assert_eq!(no_secret_ip, "203.0.113.9".parse::<IpAddr>().unwrap());
 
         // On core relays with edge_secret configured, unauthenticated X-Challenger-Client-Hash
         // MUST be ignored (falls back to CF-Connecting-IP, not the spoofed hash).
         let (unauth_ip, edge_ok) = extract_client_ip_with_edge(&h1, proxy, true, Some("s3cr3t"));
         assert!(!edge_ok);
         assert_eq!(unauth_ip, "203.0.113.9".parse::<IpAddr>().unwrap());
+
+        // With valid X-Challenger-Edge-Key and no IP headers, X-Challenger-Client-Hash IS honored.
+        let mut h_auth_1 = HeaderMap::new();
+        h_auth_1.insert("x-challenger-edge-key", "s3cr3t".parse().unwrap());
+        h_auth_1.insert("x-challenger-client-hash", "0123456789abcdef".parse().unwrap());
+        let mut h_auth_2 = HeaderMap::new();
+        h_auth_2.insert("x-challenger-edge-key", "s3cr3t".parse().unwrap());
+        h_auth_2.insert("x-challenger-client-hash", "fedcba9876543210".parse().unwrap());
+
+        let (b1, ok1) = extract_client_ip_with_edge(&h_auth_1, public_peer, false, Some("s3cr3t"));
+        let (b2, ok2) = extract_client_ip_with_edge(&h_auth_2, public_peer, false, Some("s3cr3t"));
+        assert!(ok1 && ok2);
+        assert_eq!(b1, "2001:db8:c4a1:0:123:4567:89ab:cdef".parse::<IpAddr>().unwrap());
+        assert_ne!(b1, b2);
+        // Synthetic client-hash buckets MUST survive normalize_client_ip without collapsing to /48.
+        assert_eq!(normalize_client_ip(b1), b1);
+        assert_eq!(normalize_client_ip(b2), b2);
+        assert_ne!(normalize_client_ip(b1), normalize_client_ip(b2));
 
         // Ignored when trust_cf_headers=false or peer is untrusted public IP.
         assert_eq!(extract_client_ip(&h1, proxy, false), proxy);
@@ -3284,6 +3425,88 @@ mod tests {
             extract_client_ip(&bad, proxy, true),
             "203.0.113.9".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn spoofed_rfc2544_cf_connecting_ip_does_not_grant_allowlist_or_tester() {
+        let proxy: IpAddr = "172.18.0.3".parse().unwrap();
+
+        // Spoofing LOADTEST_SYNTHETIC_IP (198.18.0.254) via CF-Connecting-IP without X-Challenger-Loadtest
+        // must NOT yield 198.18.0.254 (falls back to peer_ip).
+        let mut spoof_loadtest = HeaderMap::new();
+        spoof_loadtest.insert("cf-connecting-ip", "198.18.0.254".parse().unwrap());
+        let (ip_lt, _) = extract_client_ip_with_edge(&spoof_loadtest, proxy, true, None);
+        assert_eq!(ip_lt, proxy);
+        assert_ne!(ip_lt, LOADTEST_SYNTHETIC_IP);
+
+        // IPv4-mapped IPv6 form (::ffff:198.18.0.254) must also be rejected.
+        let mut spoof_v6 = HeaderMap::new();
+        spoof_v6.insert("cf-connecting-ip", "::ffff:198.18.0.254".parse().unwrap());
+        let (ip_v6, _) = extract_client_ip_with_edge(&spoof_v6, proxy, true, None);
+        assert_eq!(ip_v6, proxy);
+        assert_ne!(ip_v6, LOADTEST_SYNTHETIC_IP);
+
+        // Spoofing tester synthetic IP (198.18.1.1) via X-Challenger-Client-IP even with edge_secret
+        // must also be rejected.
+        let mut spoof_tester = HeaderMap::new();
+        spoof_tester.insert("x-challenger-edge-key", "s3cr3t".parse().unwrap());
+        spoof_tester.insert("x-challenger-client-ip", "198.18.1.1".parse().unwrap());
+        let (ip_t, edge_ok) =
+            extract_client_ip_with_edge(&spoof_tester, proxy, true, Some("s3cr3t"));
+        assert!(edge_ok);
+        assert_eq!(ip_t, proxy);
+        assert_ne!(ip_t, tester_synthetic_ip(0));
+    }
+
+    #[test]
+    fn metrics_access_denies_forwarded_public_even_with_edge_key() {
+        let internal: IpAddr = "127.0.0.1".parse().unwrap();
+        let tailscale: IpAddr = "100.64.1.2".parse().unwrap();
+        let external: IpAddr = "198.51.100.7".parse().unwrap();
+
+        // Direct internal / Tailscale without forwarding headers: allowed.
+        assert!(status::is_metrics_access_allowed(&HeaderMap::new(), internal));
+        assert!(status::is_metrics_access_allowed(&HeaderMap::new(), tailscale));
+
+        // Direct external IP: denied even with edge key.
+        let mut with_edge = HeaderMap::new();
+        with_edge.insert("x-challenger-edge-key", "super-secret".parse().unwrap());
+        assert!(!status::is_metrics_access_allowed(&with_edge, external));
+
+        // Forwarded public request via internal proxy with edge key: MUST be denied.
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert("x-challenger-edge-key", "super-secret".parse().unwrap());
+        forwarded.insert("cf-connecting-ip", "203.0.113.5".parse().unwrap());
+        assert!(!status::is_metrics_access_allowed(&forwarded, internal));
+
+        let mut xff = HeaderMap::new();
+        xff.insert("x-challenger-edge", "super-secret".parse().unwrap());
+        xff.insert("x-forwarded-for", "203.0.113.5".parse().unwrap());
+        assert!(!status::is_metrics_access_allowed(&xff, internal));
+    }
+
+    #[test]
+    fn ct_eq_and_cli_config_debug_redaction() {
+        assert!(ct_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!ct_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!ct_eq(b"short", b"much-longer-secret"));
+        assert!(ct_eq(b"", b""));
+        assert!(!ct_eq(b"", b"a"));
+
+        let mut cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        cfg.edge_secret = Some("EDGE_SUPER_SECRET_XYZ".to_owned());
+        cfg.loadtest_key = Some("LOADTEST_SUPER_SECRET_XYZ".to_owned());
+        cfg.tester_keys = vec![
+            "TESTER_KEY_ALPHA_123".to_owned(),
+            "TESTER_KEY_BETA_456".to_owned(),
+        ];
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("EDGE_SUPER_SECRET_XYZ"));
+        assert!(!dbg.contains("LOADTEST_SUPER_SECRET_XYZ"));
+        assert!(!dbg.contains("TESTER_KEY_ALPHA_123"));
+        assert!(!dbg.contains("TESTER_KEY_BETA_456"));
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("<2 redacted>"));
     }
 
     #[test]
@@ -3381,6 +3604,7 @@ mod tests {
             cached_unl: RwLock::new(None),
             edge_verifier: RwLock::new(edge_verifier),
         verified_fee_cache: std::sync::Mutex::new(None),
+        live_fee_cache: RwLock::new(None),
             recent_headers: RwLock::new(VecDeque::new()),
             recent_validations: RwLock::new(VecDeque::new()),
             latest_ledger_seq: AtomicU64::new(0),
@@ -3411,6 +3635,7 @@ mod tests {
             heavy_hub_sem: Arc::new(Semaphore::new(8)),
             hub_read_cache: RwLock::new(HashMap::new()),
             hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
+            hub_inflight_gen: AtomicU64::new(1),
             cheap_rpc_cache: std::sync::RwLock::new(None),
             inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
             rpc_http: reqwest::Client::builder()
@@ -3567,5 +3792,291 @@ mod tests {
         assert!(is_swr_eligible_cmd("account_lines"));
         assert!(!is_swr_eligible_cmd("submit"));
         assert!(!is_swr_eligible_cmd("ripple_path_find"));
+    }
+
+    #[test]
+    fn ban_ip_evicts_earliest_expiring_when_at_capacity() {
+        let mut bans: HashMap<IpAddr, Instant> = HashMap::new();
+        let t0 = Instant::now();
+        let earliest_ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000));
+        insert_ban_bounded(&mut bans, earliest_ip, t0, Duration::from_secs(10));
+        for i in 1..MAX_RATE_LIMIT_IPS as u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            insert_ban_bounded(&mut bans, ip, t0, Duration::from_secs(300));
+        }
+        assert_eq!(bans.len(), MAX_RATE_LIMIT_IPS);
+
+        let new_ip: IpAddr = "203.0.113.77".parse().unwrap();
+        insert_ban_bounded(&mut bans, new_ip, t0, Duration::from_secs(300));
+        assert_eq!(bans.len(), MAX_RATE_LIMIT_IPS);
+        assert!(bans.contains_key(&new_ip));
+        assert!(!bans.contains_key(&earliest_ip));
+    }
+
+    #[tokio::test]
+    async fn proxy_rpc_fails_closed_without_quorum_and_enforces_hub_sem() {
+        let cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let overlay_cfg = OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
+        let (overlay, _rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let (broadcast_tx, _) = broadcast::channel::<BroadcastItem>(16);
+        let edge_verifier = LightVerifier::new(&cfg.publisher_key).unwrap();
+
+        let state = Arc::new(AppState {
+            config: cfg.clone(),
+            overlay,
+            broadcast_tx,
+            pending_proofs: std::sync::Mutex::new(HashMap::new()),
+            cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
+            peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
+            next_cookie: AtomicU64::new(1),
+            cookie_secret: 0x1234_5678,
+            proof_cache: RwLock::new(HashMap::new()),
+            proof_neg_cache: RwLock::new(HashMap::new()),
+            hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
+            recent_tx_hashes: Mutex::new(HashMap::new()),
+            banned_ips: Mutex::new(HashMap::new()),
+            proof_rr: AtomicUsize::new(0),
+            discovered_peers: Mutex::new(VecDeque::new()),
+            cached_unl: RwLock::new(None),
+            edge_verifier: RwLock::new(edge_verifier),
+            verified_fee_cache: std::sync::Mutex::new(None),
+        live_fee_cache: RwLock::new(None),
+            recent_headers: RwLock::new(VecDeque::new()),
+            recent_validations: RwLock::new(VecDeque::new()),
+            latest_ledger_seq: AtomicU64::new(0),
+            active_clients: AtomicUsize::new(0),
+            compact_clients: AtomicUsize::new(0),
+            mesh_clients: AtomicUsize::new(0),
+            mesh_connections_total: AtomicU64::new(0),
+            rpc_telemetry: RpcTelemetry::new(),
+            active_per_ip: std::sync::Mutex::new(HashMap::new()),
+            validations_relayed: AtomicU64::new(0),
+            proposals_relayed: AtomicU64::new(0),
+            non_unl_filtered: AtomicU64::new(0),
+            proofs_served: AtomicU64::new(0),
+            bytes_served_total: AtomicU64::new(0),
+            bandwidth_bucket: std::sync::Mutex::new((0.0, Instant::now())),
+            proof_cache_hits: AtomicU64::new(0),
+            proof_coalesced: AtomicU64::new(0),
+            rejected_connections: AtomicU64::new(0),
+            reject_counters: RejectCounters::default(),
+            rate_limited_requests: AtomicU64::new(0),
+            rate_limits: Mutex::new(RateLimitMap::new()),
+            rpc_rate_limits: Mutex::new(RateLimitMap::new()),
+            submit_rate_limits: Mutex::new(RateLimitMap::new()),
+            connect_rate_limits: Mutex::new(RateLimitMap::new()),
+            global_proof_window: Mutex::new(VecDeque::new()),
+            inflight_upstream: Arc::new(Semaphore::new(cfg.max_inflight_proofs.max(1))),
+            hub_rpc_sem: Arc::new(Semaphore::new(1)),
+            heavy_hub_sem: Arc::new(Semaphore::new(8)),
+            hub_read_cache: RwLock::new(HashMap::new()),
+            hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
+            hub_inflight_gen: AtomicU64::new(1),
+            cheap_rpc_cache: std::sync::RwLock::new(None),
+            inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
+            rpc_http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .unwrap(),
+            lakehouse: None,
+            started_at: Instant::now(),
+        });
+
+        // [H-7] Without any quorum-validated ledger header, proxy_rippled_rpc fails closed with noNetwork.
+        let (no_net_res, _) = proxy_rippled_rpc(
+            &state,
+            "tx",
+            &serde_json::json!({"command": "tx", "transaction": "aa".repeat(32)}),
+            &serde_json::json!(1),
+        )
+        .await;
+        assert_eq!(no_net_res["error"], "noNetwork");
+
+        // Record a quorum header so proxy_rippled_rpc proceeds past the quorum check.
+        state
+            .record_quorum_header(Hash256([0x11; 32]), 50_000, Arc::new(vec![0u8; 119]))
+            .await;
+
+        // [M-9] Saturate hub_rpc_sem and verify both proxy_rippled_rpc and http_rpc_handler fail fast with slowDown.
+        let permit = state.hub_rpc_sem.try_acquire().unwrap();
+        let (busy_res, _) = proxy_rippled_rpc(
+            &state,
+            "tx",
+            &serde_json::json!({"command": "tx", "transaction": "aa".repeat(32)}),
+            &serde_json::json!(2),
+        )
+        .await;
+        assert_eq!(busy_res["error"], "slowDown");
+
+        let addr: SocketAddr = "203.0.113.55:44321".parse().unwrap();
+        let resp = http_rpc_handler(
+            HeaderMap::new(),
+            ConnectInfo(addr),
+            State(Arc::clone(&state)),
+            axum::body::Bytes::from_static(br#"{"method":"ping"}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body_json["result"]["error"], "slowDown");
+        drop(permit);
+
+        // Once the semaphore permit is released, http_rpc_handler serves requests normally.
+        let ok_resp = http_rpc_handler(
+            HeaderMap::new(),
+            ConnectInfo(addr),
+            State(Arc::clone(&state)),
+            axum::body::Bytes::from_static(br#"{"method":"ping"}"#),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn submit_tx_hardening_rejects_invalid_and_skips_dedup_on_zero_peers() {
+        let cfg = parse_args_from(std::iter::empty::<&str>()).unwrap();
+        let node_sk = NodePrivateKey::from_secret_key(SecretKey::random());
+        let node_pk = node_sk.derive_public_key(KeyType::Secp256k1).unwrap();
+        let overlay_cfg = OverlayConfig::new(node_pk, node_sk, "127.0.0.1:0".parse().unwrap());
+        let (overlay, _rx) = OverlayManager::start(overlay_cfg).await.unwrap();
+        let (broadcast_tx, _) = broadcast::channel::<BroadcastItem>(16);
+        let edge_verifier = LightVerifier::new(&cfg.publisher_key).unwrap();
+
+        let state = Arc::new(AppState {
+            config: cfg.clone(),
+            overlay,
+            broadcast_tx,
+            pending_proofs: std::sync::Mutex::new(HashMap::new()),
+            cookie_to_proof: std::sync::Mutex::new(HashMap::new()),
+            peer_model: std::sync::Mutex::new(PeerDecisionModel::new()),
+            next_cookie: AtomicU64::new(1),
+            cookie_secret: 0x1234_5678,
+            proof_cache: RwLock::new(HashMap::new()),
+            proof_neg_cache: RwLock::new(HashMap::new()),
+            hot_state_keys: std::sync::Mutex::new(HashMap::new()),
+            hot_hub_rpcs: std::sync::Mutex::new(HashMap::new()),
+            recent_tx_hashes: Mutex::new(HashMap::new()),
+            banned_ips: Mutex::new(HashMap::new()),
+            proof_rr: AtomicUsize::new(0),
+            discovered_peers: Mutex::new(VecDeque::new()),
+            cached_unl: RwLock::new(None),
+            edge_verifier: RwLock::new(edge_verifier),
+            verified_fee_cache: std::sync::Mutex::new(None),
+            live_fee_cache: RwLock::new(None),
+            recent_headers: RwLock::new(VecDeque::new()),
+            recent_validations: RwLock::new(VecDeque::new()),
+            latest_ledger_seq: AtomicU64::new(0),
+            active_clients: AtomicUsize::new(0),
+            compact_clients: AtomicUsize::new(0),
+            mesh_clients: AtomicUsize::new(0),
+            mesh_connections_total: AtomicU64::new(0),
+            rpc_telemetry: RpcTelemetry::new(),
+            active_per_ip: std::sync::Mutex::new(HashMap::new()),
+            validations_relayed: AtomicU64::new(0),
+            proposals_relayed: AtomicU64::new(0),
+            non_unl_filtered: AtomicU64::new(0),
+            proofs_served: AtomicU64::new(0),
+            bytes_served_total: AtomicU64::new(0),
+            bandwidth_bucket: std::sync::Mutex::new((0.0, Instant::now())),
+            proof_cache_hits: AtomicU64::new(0),
+            proof_coalesced: AtomicU64::new(0),
+            rejected_connections: AtomicU64::new(0),
+            reject_counters: RejectCounters::default(),
+            rate_limited_requests: AtomicU64::new(0),
+            rate_limits: Mutex::new(RateLimitMap::new()),
+            rpc_rate_limits: Mutex::new(RateLimitMap::new()),
+            submit_rate_limits: Mutex::new(RateLimitMap::new()),
+            connect_rate_limits: Mutex::new(RateLimitMap::new()),
+            global_proof_window: Mutex::new(VecDeque::new()),
+            inflight_upstream: Arc::new(Semaphore::new(cfg.max_inflight_proofs.max(1))),
+            hub_rpc_sem: Arc::new(Semaphore::new(16)),
+            heavy_hub_sem: Arc::new(Semaphore::new(8)),
+            hub_read_cache: RwLock::new(HashMap::new()),
+            hub_read_inflight: std::sync::Mutex::new(HashMap::new()),
+            hub_inflight_gen: AtomicU64::new(1),
+            cheap_rpc_cache: std::sync::RwLock::new(None),
+            inflight_per_ip: std::sync::Mutex::new(HashMap::new()),
+            rpc_http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .unwrap(),
+            lakehouse: None,
+            started_at: Instant::now(),
+        });
+
+        // 1. Oversized tx_blob (>7 KiB) rejected
+        let oversized = "aa".repeat(7 * 1024 + 1);
+        match handle_submit_tx(&state, "1".into(), oversized).await {
+            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("size limit"), "{e}"),
+            other => panic!("expected size limit error, got {other:?}"),
+        }
+
+        // Helper to build an AccountSet tx
+        let sk = SecretKey::random();
+        let pk = sk.derive_public_key(KeyType::Ed25519).unwrap();
+        let acct = xrpl_crypto::AccountId::from_public_key(pk.as_bytes());
+
+        let make_base = |fee_drops: u64| {
+            let mut obj = xrpl_codec::STObject::new();
+            obj.set_u16(sf::TRANSACTION_TYPE, xrpl_codec::TransactionType::AccountSet as u16)
+                .unwrap();
+            obj.set_account(sf::ACCOUNT, acct).unwrap();
+            obj.set_amount(sf::FEE, xrpl_codec::STAmount::xrp(fee_drops).unwrap())
+                .unwrap();
+            obj.set_u32(sf::SEQUENCE, 1).unwrap();
+            obj
+        };
+
+        // 2. Zero fee rejected
+        let mut tx_zero_fee = make_base(0);
+        xrpl_codec::sign::sign_transaction(&mut tx_zero_fee, &pk, &sk).unwrap();
+        let blob_zero_fee = hex::encode(xrpl_codec::serialize(&tx_zero_fee).unwrap());
+        match handle_submit_tx(&state, "2".into(), blob_zero_fee).await {
+            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("positive XRP drops"), "{e}"),
+            other => panic!("expected positive fee error, got {other:?}"),
+        }
+
+        // 3. Empty Signers array rejected
+        let mut tx_empty_signers = make_base(12);
+        tx_empty_signers.set_vl(sf::SIGNING_PUB_KEY, Vec::new()).unwrap();
+        tx_empty_signers
+            .insert(sf::SIGNERS, xrpl_codec::STValue::Array(xrpl_codec::STArray(Vec::new())))
+            .unwrap();
+        let blob_empty_signers = hex::encode(xrpl_codec::serialize(&tx_empty_signers).unwrap());
+        match handle_submit_tx(&state, "3".into(), blob_empty_signers).await {
+            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("empty Signers"), "{e}"),
+            other => panic!("expected empty Signers error, got {other:?}"),
+        }
+
+        // 4. Forged signature rejected
+        let mut tx_forged = make_base(12);
+        xrpl_codec::sign::sign_transaction(&mut tx_forged, &pk, &sk).unwrap();
+        let mut bad_sig = tx_forged.get_vl(&sf::TXN_SIGNATURE).unwrap().to_vec();
+        bad_sig[0] ^= 0xFF;
+        tx_forged.set_vl(sf::TXN_SIGNATURE, bad_sig).unwrap();
+        let blob_forged = hex::encode(xrpl_codec::serialize(&tx_forged).unwrap());
+        match handle_submit_tx(&state, "4".into(), blob_forged).await {
+            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("invalid transaction signature"), "{e}"),
+            other => panic!("expected invalid signature error, got {other:?}"),
+        }
+
+        // 5. Valid signed tx with 0 peers returns no-peers error and does NOT poison recent_tx_hashes
+        let mut tx_valid = make_base(12);
+        xrpl_codec::sign::sign_transaction(&mut tx_valid, &pk, &sk).unwrap();
+        let blob_valid = hex::encode(xrpl_codec::serialize(&tx_valid).unwrap());
+        match handle_submit_tx(&state, "5".into(), blob_valid.clone()).await {
+            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("no connected XRPL peers"), "{e}"),
+            other => panic!("expected no-peers error, got {other:?}"),
+        }
+        assert!(state.recent_tx_hashes.lock().await.is_empty());
+        // Retrying should still hit no-peers rather than duplicate
+        match handle_submit_tx(&state, "6".into(), blob_valid).await {
+            ServerMsg::SubmitRes { error: Some(e), .. } => assert!(e.contains("no connected XRPL peers"), "{e}"),
+            other => panic!("expected no-peers error on retry, got {other:?}"),
+        }
     }
 }

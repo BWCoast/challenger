@@ -19,6 +19,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use rayon::prelude::*;
 
@@ -31,6 +32,10 @@ use crate::util::{le_u32, le_u64, Dec, Enc};
 
 pub(crate) const CHECKPOINT_FILE: &str = "checkpoint.bin";
 pub(crate) const CHECKPOINT_TMP: &str = "checkpoint.tmp";
+
+pub(crate) fn state_checkpoint_tmp_name(compaction_gen: u64) -> String {
+    format!("checkpoint.state.{compaction_gen}.tmp")
+}
 const MAGIC: &[u8; 8] = b"XFSCKPT1";
 const END: &[u8; 8] = b"XFSCKEND";
 const FORMAT: u32 = 1;
@@ -519,12 +524,22 @@ pub(crate) fn write_tmp_from_snapshot(
     arena: &ArenaSnapshot,
     durable: bool,
 ) -> Result<u64, FlatStateError> {
-    let tmp = dir.join(CHECKPOINT_TMP);
+    write_tmp_from_snapshot_to(&dir.join(CHECKPOINT_TMP), meta, arena, durable)
+}
+
+/// Writes and optionally `sync_data()`s `tmp` from a CoW [`ArenaSnapshot`]
+/// and pre-encoded checkpoint metadata. Safe to run completely off-lock.
+pub(crate) fn write_tmp_from_snapshot_to(
+    tmp: &Path,
+    meta: &[u8],
+    arena: &ArenaSnapshot,
+    durable: bool,
+) -> Result<u64, FlatStateError> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&tmp)?;
+        .open(tmp)?;
     let mut w = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
     let slabs = [
         &arena.leaves,
@@ -619,6 +634,11 @@ impl FlatState {
         if self.versions.is_empty() {
             return Ok(());
         }
+        if self.compaction_commit_in_flight.load(Ordering::Acquire) {
+            return Err(FlatStateError::invalid(
+                "cannot write checkpoint while a background compaction commit is in flight",
+            ));
+        }
         let durable = self.durable();
         if durable {
             // The checkpoint must never describe data that is not on disk yet.
@@ -628,8 +648,18 @@ impl FlatState {
         self.arena.materialize_free_lists();
         let meta = encode_meta(self, exclude_segs);
         let snap = self.arena.snapshot();
-        let total = write_tmp_from_snapshot(&dir, &meta, &snap, durable)?;
-        std::fs::rename(dir.join(CHECKPOINT_TMP), dir.join(CHECKPOINT_FILE))?;
+        let tmp_path = dir.join(state_checkpoint_tmp_name(self.compaction_gen));
+        let total = match write_tmp_from_snapshot_to(&tmp_path, &meta, &snap, durable) {
+            Ok(total) => total,
+            Err(err) => {
+                let _ = crate::util::remove_if_exists(&tmp_path);
+                return Err(err);
+            }
+        };
+        if let Err(err) = std::fs::rename(&tmp_path, dir.join(CHECKPOINT_FILE)) {
+            let _ = crate::util::remove_if_exists(&tmp_path);
+            return Err(err.into());
+        }
         if durable {
             sync_dir(&dir)?;
         }

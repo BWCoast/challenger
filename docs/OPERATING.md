@@ -469,5 +469,5 @@ challenger --conf xrpld.cfg --load --net --telemetry --telemetry-name "my-node"
 challenger --conf xrpld.cfg --load --net --telemetry-url https://your-collector/api/fleet/beacon
 ```
 
-- **Live timing sheet:** `https://challenger.sh/fleet` (JSON: `/api/fleet/summary`)
+- **Live timing sheet:** `https://challenger.lukejudges.com/fleet` (JSON: `/api/fleet/summary`)
 - **Zero PII / Zero Consensus Impact:** Reads the lock-free `CachedTelemetry` watch channel every 60s with a 3s timeout and drops silently on network error. Sends only whitelisted perf metrics (`version`, `git_sha`, `features`, `os/arch`, `cpu_cores`, `network_id`, `server_state`, `peers`, `validated_seq`, `validated_tip_lag`, `durable_lag`, `complete_ledgers_gaps`, `rss_mb`, `disk_mb`, `close_ms`, `apply_ms`, `persist_ms`, `max_stall_ms`, `top_stall_handler`, `wrong_ledger_total`, `overlay_dropped`, RPC counters) keyed by an ephemeral random per-boot `session_id`. Never transmits keys, peer IPs, account addresses, or RPC queries, and the collector stores zero IP addresses.

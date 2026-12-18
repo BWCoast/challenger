@@ -610,6 +610,17 @@ pub fn trust_create(
     view: &mut dyn ApplyView,
     params: &TrustCreateParams,
 ) -> Result<TER, TxEngineError> {
+    trust_create_sponsored(view, params, None)
+}
+
+/// Sponsored variant of [`trust_create`]. When `sponsor` is `Some`, records
+/// `LOW_SPONSOR` / `HIGH_SPONSOR` on the reserve-paying side and updates owner
+/// counts via [`crate::tx::sponsor::adjust_owner_count_sponsored`].
+pub(crate) fn trust_create_sponsored(
+    view: &mut dyn ApplyView,
+    params: &TrustCreateParams,
+    sponsor: Option<&AccountId>,
+) -> Result<TER, TxEngineError> {
     if params.src == params.dst {
         return Ok(TER::TecInternal);
     }
@@ -740,9 +751,19 @@ pub fn trust_create(
         other => other,
     };
     sle.set_amount(sf::BALANCE, stored_bal)?;
+    if let Some(sp) = sponsor {
+        sle.set_account(
+            if b_set_high {
+                sf::HIGH_SPONSOR
+            } else {
+                sf::LOW_SPONSOR
+            },
+            *sp,
+        )?;
+    }
 
     view.insert(keylet.key, sle)?;
-    let _ = adjust_owner_count(view, &set_acct, 1)?;
+    crate::tx::sponsor::adjust_owner_count_sponsored(view, &set_acct, sponsor, 1)?;
 
     if !params.balance.is_zero() {
         let zero = STAmount::zero_for_issue(params.balance.issue());

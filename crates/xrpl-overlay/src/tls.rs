@@ -40,7 +40,7 @@ use crate::handshake::make_shared_value_from_tls_finished;
 ///
 /// TLS 1.3 cipher suites are not governed by this list; OpenSSL's defaults apply, as
 /// they do in `rippled`.
-pub const RIPPLED_DEFAULT_CIPHER_LIST: &str = "TLSv1.2:!CBC:!DSS:!PSK:!eNULL:!aNULL";
+pub const RIPPLED_DEFAULT_CIPHER_LIST: &str = "TLSv1.2:!kRSA:!CBC:!DSS:!PSK:!eNULL:!aNULL";
 
 /// RSA modulus size of the ephemeral self-signed certificate (`gDefaultRsaKeyBits`).
 pub const EPHEMERAL_RSA_KEY_BITS: u32 = 2048;
@@ -326,11 +326,11 @@ impl TlsSession {
 /// Both ends of one TLS session compute the same value, and a party that terminates
 /// two separate TLS sessions (a proxy) cannot make them agree.
 pub fn tls_finished_session_cookie(ssl: &SslRef) -> Result<Hash256, OverlayError> {
-    let mut local = [0u8; FINISHED_BUF_LEN];
-    let mut peer = [0u8; FINISHED_BUF_LEN];
+    let mut local = xrpl_crypto::keys::Zeroizing::new([0u8; FINISHED_BUF_LEN]);
+    let mut peer = xrpl_crypto::keys::Zeroizing::new([0u8; FINISHED_BUF_LEN]);
     // Both calls return the full message length even when the buffer is shorter.
-    let local_len = ssl.finished(&mut local).min(FINISHED_BUF_LEN);
-    let peer_len = ssl.peer_finished(&mut peer).min(FINISHED_BUF_LEN);
+    let local_len = ssl.finished(&mut *local).min(FINISHED_BUF_LEN);
+    let peer_len = ssl.peer_finished(&mut *peer).min(FINISHED_BUF_LEN);
     make_shared_value_from_tls_finished(&local[..local_len], &peer[..peer_len])
         .map_err(|e| OverlayError::Tls(format!("session cookie derivation failed: {e}")))
 }
@@ -484,14 +484,19 @@ mod tests {
         ] {
             assert_eq!(tls12_client_with_cipher(aead).await.as_deref(), Ok(aead));
         }
-        // `!CBC` in rippled's list: a client that only offers CBC suites finds no overlap.
-        for cbc in [
+        // `!CBC` and `!kRSA` in our cipher list: CBC and non-PFS RSA key-exchange suites fail.
+        for disallowed in [
             "ECDHE-RSA-AES256-SHA384",
             "ECDHE-RSA-AES128-SHA",
             "AES256-SHA256",
+            "AES256-GCM-SHA384",
+            "AES128-GCM-SHA256",
         ] {
-            let res = tls12_client_with_cipher(cbc).await;
-            assert!(res.is_err(), "CBC suite {cbc} must be refused, got {res:?}");
+            let res = tls12_client_with_cipher(disallowed).await;
+            assert!(
+                res.is_err(),
+                "disallowed suite {disallowed} must be refused, got {res:?}"
+            );
         }
     }
 

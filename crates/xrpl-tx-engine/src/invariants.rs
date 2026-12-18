@@ -1903,10 +1903,35 @@ pub struct ValidAMM {
     lpt_after: Option<STAmount>,
     amm_deleted: bool,
     lpt_before_delete: Option<STAmount>,
+    deleted_amm_sle: Option<STObject>,
+    deleted_pool_nonzero: bool,
     amm_pool_changed: bool,
 }
 
 impl ValidAMM {
+    fn deleted_amm_is_empty(&self, view: &dyn ReadView) -> bool {
+        if self.deleted_pool_nonzero {
+            return false;
+        }
+        if let Some(amm_sle) = self.deleted_amm_sle.as_ref() {
+            if let (Some(amm_acct), Some(asset1), Some(asset2)) = (
+                amm_sle.get_account(&sf::ACCOUNT),
+                amm_sle.get_issue(&sf::ASSET),
+                amm_sle.get_issue(&sf::ASSET2),
+            ) {
+                let Ok(h1) = amm_pool_holds(view, &amm_acct, &asset1) else {
+                    return false;
+                };
+                let Ok(h2) = amm_pool_holds(view, &amm_acct, &asset2) else {
+                    return false;
+                };
+                if !h1.is_zero() || !h2.is_zero() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
     fn check_pool_invariant(&self, tx: &STObject, view: &dyn ReadView, zero_allowed: bool) -> bool {
         let (Some(amm_acct), Some(lpt_after)) = (self.amm_account, self.lpt_after) else {
             return false;
@@ -1979,20 +2004,37 @@ impl InvariantCheck for ValidAMM {
         after: Option<&STObject>,
     ) {
         if is_delete {
+            let final_sle = after.or(before);
             if let Some(b) = before {
                 match sle_type(b) {
                     Some(LedgerEntryType::Amm) => {
                         self.amm_deleted = true;
                         self.lpt_before_delete = b.get_amount(&sf::LP_TOKEN_BALANCE);
+                        self.deleted_amm_sle = Some(b.clone());
                     }
                     Some(LedgerEntryType::RippleState) if b.is_flag(LSF_AMM_NODE) => {
                         self.amm_pool_changed = true;
+                        if let Some(s) = final_sle {
+                            if !s.get_amount(&sf::BALANCE).is_none_or(|bal| bal.is_zero()) {
+                                self.deleted_pool_nonzero = true;
+                            }
+                        }
                     }
                     Some(LedgerEntryType::AccountRoot) if b.contains(&sf::AMMID) => {
                         self.amm_pool_changed = true;
+                        if let Some(s) = final_sle {
+                            if !s.get_amount(&sf::BALANCE).is_none_or(|bal| bal.is_zero()) {
+                                self.deleted_pool_nonzero = true;
+                            }
+                        }
                     }
                     Some(LedgerEntryType::MPToken) if b.is_flag(LSF_MPT_AMM) => {
                         self.amm_pool_changed = true;
+                        if let Some(s) = final_sle {
+                            if s.get_u64(&sf::MPT_AMOUNT).unwrap_or(0) != 0 {
+                                self.deleted_pool_nonzero = true;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2089,8 +2131,14 @@ impl InvariantCheck for ValidAMM {
                 }
             }
             Some(TransactionType::AMMWithdraw) | Some(TransactionType::AMMClawback) => {
-                if enforce_del && self.amm_deleted {
-                    return true;
+                if self.amm_deleted {
+                    if !self.deleted_amm_is_empty(view) && (enforce || enforce_del) {
+                        error!("Invariant failed: AMM deleted with non-zero pool balance");
+                        return false;
+                    }
+                    if enforce_del {
+                        return true;
+                    }
                 }
                 if self.amm_account.is_some()
                     && !self.check_pool_invariant(tx, view, true)
@@ -2125,7 +2173,9 @@ impl InvariantCheck for ValidAMM {
                 }
                 if enforce_del {
                     if result.is_tes_success() {
-                        if !self.amm_deleted || !self.lpt_before_delete.is_some_and(|b| b.is_zero())
+                        if !self.amm_deleted
+                            || !self.lpt_before_delete.is_some_and(|b| b.is_zero())
+                            || !self.deleted_amm_is_empty(view)
                         {
                             error!("Invariant failed: AMMDelete did not cleanly delete empty AMM");
                             return false;
@@ -3230,23 +3280,33 @@ impl InvariantCheck for ValidVault {
                             else {
                                 return false;
                             };
-                            if d_avail.is_zero() != d_total.is_zero()
-                                || (!d_avail.is_zero()
-                                    && d_avail.is_negative() != d_total.is_negative())
-                            {
-                                error!(
-                                    "Invariant failed: Vault AssetsTotal and AssetsAvailable moved inconsistently"
-                                );
-                                return false;
-                            }
-                            if !self
-                                .movements
-                                .matches_delta(&pseudo, &asset, total_b, total_a)
-                            {
-                                error!(
-                                    "Invariant failed: legacy IOU Vault AssetsTotal delta outside rounding tolerance of pseudo-account movement"
-                                );
-                                return false;
+                            // Legacy IOU vaults can have AssetsTotal >> AssetsAvailable (e.g. 1e20
+                            // deployed), so a small deposit/withdrawal changes AssetsAvailable while
+                            // AssetsTotal rounds back to total_b in 16-digit IOU arithmetic.
+                            let absorbed_by_total_precision = d_total.is_zero()
+                                && !d_avail.is_zero()
+                                && Number::new(1, -13)
+                                    .and_then(|f| total_b.abs().mul_round(f, RoundingMode::Upward))
+                                    .is_ok_and(|tol| d_avail.abs() <= tol);
+                            if !absorbed_by_total_precision {
+                                if d_avail.is_zero() != d_total.is_zero()
+                                    || (!d_avail.is_zero()
+                                        && d_avail.is_negative() != d_total.is_negative())
+                                {
+                                    error!(
+                                        "Invariant failed: Vault AssetsTotal and AssetsAvailable moved inconsistently"
+                                    );
+                                    return false;
+                                }
+                                if !self
+                                    .movements
+                                    .matches_delta(&pseudo, &asset, total_b, total_a)
+                                {
+                                    error!(
+                                        "Invariant failed: legacy IOU Vault AssetsTotal delta outside rounding tolerance of pseudo-account movement"
+                                    );
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -3466,6 +3526,24 @@ impl InvariantCheck for ValidLoan {
                 .as_ref()
                 .map_or(Number::ZERO, |b| sle_number(b, &sf::PRINCIPAL_OUTSTANDING));
 
+            let broker_is_integral = |broker: &STObject| -> bool {
+                broker
+                    .get_h256(&sf::VAULT_ID)
+                    .and_then(|vid| {
+                        self.vaults
+                            .get(&vid)
+                            .and_then(|(_, b, a)| a.as_ref().or(b.as_ref()))
+                            .and_then(|v| v.get_issue(&sf::ASSET))
+                            .or_else(|| {
+                                view.read(&Keylet::new(vid, LedgerEntryType::Vault))
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|v| v.get_issue(&sf::ASSET))
+                            })
+                    })
+                    .is_none_or(|asset| matches!(asset, Issue::Xrp | Issue::Mpt { .. }))
+            };
+
             if before.is_none() {
                 if p_a.is_zero() {
                     error!("Invariant failed: newly created Loan has zero PrincipalOutstanding");
@@ -3476,7 +3554,15 @@ impl InvariantCheck for ValidLoan {
                     error!("Invariant failed: new Loan did not update its LoanBroker");
                     return false;
                 };
-                if sle_number(broker_a, &sf::DEBT_TOTAL) <= sle_number(broker_b, &sf::DEBT_TOTAL) {
+                let is_integral = broker_is_integral(broker_a);
+                let debt_b = sle_number(broker_b, &sf::DEBT_TOTAL);
+                let debt_a = sle_number(broker_a, &sf::DEBT_TOTAL);
+                let debt_bad = if is_integral {
+                    debt_a <= debt_b
+                } else {
+                    debt_a < debt_b
+                };
+                if debt_bad {
                     error!("Invariant failed: new Loan did not increase LoanBroker DebtTotal");
                     return false;
                 }
@@ -3486,9 +3572,14 @@ impl InvariantCheck for ValidLoan {
                         error!("Invariant failed: new Loan did not update its Vault");
                         return false;
                     };
-                    if sle_number(vault_a, &sf::ASSETS_AVAILABLE)
-                        >= sle_number(vault_b, &sf::ASSETS_AVAILABLE)
-                    {
+                    let avail_b = sle_number(vault_b, &sf::ASSETS_AVAILABLE);
+                    let avail_a = sle_number(vault_a, &sf::ASSETS_AVAILABLE);
+                    let avail_bad = if is_integral {
+                        avail_a >= avail_b
+                    } else {
+                        avail_a > avail_b
+                    };
+                    if avail_bad {
                         error!("Invariant failed: new Loan did not decrease Vault AssetsAvailable");
                         return false;
                     }
@@ -3501,11 +3592,17 @@ impl InvariantCheck for ValidLoan {
                     );
                     return false;
                 };
+                let is_integral = broker_is_integral(broker_a);
                 let debt_b = sle_number(broker_b, &sf::DEBT_TOTAL);
                 let debt_a = sle_number(broker_a, &sf::DEBT_TOTAL);
-                if (p_a < p_b && debt_a >= debt_b) || (p_a > p_b && debt_a <= debt_b) {
+                let debt_bad = if is_integral {
+                    (p_a < p_b && debt_a >= debt_b) || (p_a > p_b && debt_a <= debt_b)
+                } else {
+                    (p_a < p_b && debt_a > debt_b) || (p_a > p_b && debt_a < debt_b)
+                };
+                if debt_bad {
                     error!(
-                        "Invariant failed: LoanBroker DebtTotal did not move strictly with Loan PrincipalOutstanding"
+                        "Invariant failed: LoanBroker DebtTotal did not move monotonically with Loan PrincipalOutstanding"
                     );
                     return false;
                 }
@@ -3521,7 +3618,7 @@ impl InvariantCheck for ValidLoan {
                             != sle_number(vault_b, &sf::ASSETS_TOTAL)
                         || sle_number(vault_a, &sf::ASSETS_DEPLOYED)
                             != sle_number(vault_b, &sf::ASSETS_DEPLOYED);
-                    if !vault_changed {
+                    if is_integral && !vault_changed {
                         error!(
                             "Invariant failed: Loan principal change left Vault accounting unchanged"
                         );

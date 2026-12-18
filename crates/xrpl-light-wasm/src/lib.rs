@@ -82,8 +82,14 @@ impl LightVerifier {
     }
 
     /// Decodes a compact `0x04` proposal payload, verifies its `PRP\0` signature locally in WASM,
-    /// checks UNL membership, and updates live consensus round convergence state.
+    /// checks UNL membership and `close_time` freshness, and updates live consensus round convergence state.
     pub fn verify_proposal_bytes(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
+        #[cfg(target_arch = "wasm32")]
+        let res = self
+            .inner
+            .verify_proposal_bytes_at(bytes, Some(current_ripple_epoch()))
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        #[cfg(not(target_arch = "wasm32"))]
         let res = self
             .inner
             .verify_proposal_bytes(bytes)

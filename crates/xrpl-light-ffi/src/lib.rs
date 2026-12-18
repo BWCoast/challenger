@@ -10,6 +10,37 @@ use xrpl_light_core::{account_to_keylet_hex, fee_settings_keylet_hex, LightVerif
 
 uniffi::setup_scaffolding!();
 
+const MAX_UNL_JSON: usize = 2 * 1024 * 1024;
+const MAX_HASH_HEX: usize = 128;
+const MAX_PROOF_NODES: usize = 64;
+const MAX_PROOF_TOTAL_BYTES: usize = 256 * 1024;
+
+fn check_max_len(label: &str, len: usize, max: usize) -> Result<(), FfiLightError> {
+    if len > max {
+        Err(FfiLightError::Encoding {
+            msg: format!("{label} exceeds maximum length of {max} bytes ({len} bytes)"),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn check_proof_nodes(path_nodes: &[Vec<u8>]) -> Result<(), FfiLightError> {
+    if path_nodes.len() > MAX_PROOF_NODES {
+        return Err(FfiLightError::Encoding {
+            msg: format!(
+                "proof path exceeds maximum node count of {MAX_PROOF_NODES} ({} nodes)",
+                path_nodes.len()
+            ),
+        });
+    }
+    let total_bytes: usize = path_nodes
+        .iter()
+        .map(Vec::len)
+        .fold(0usize, usize::saturating_add);
+    check_max_len("proof path", total_bytes, MAX_PROOF_TOTAL_BYTES)
+}
+
 /// Error returned across the UniFFI boundary to Swift/Kotlin callers.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiLightError {
@@ -140,7 +171,9 @@ impl ChallengerLightVerifier {
 }
 
 fn decode_hash32(hex_str: &str, label: &str) -> Result<[u8; 32], FfiLightError> {
-    let bytes = hex::decode(hex_str.trim()).map_err(|e| FfiLightError::Encoding {
+    let trimmed = hex_str.trim();
+    check_max_len(&format!("{label} hex"), trimmed.len(), MAX_HASH_HEX)?;
+    let bytes = hex::decode(trimmed).map_err(|e| FfiLightError::Encoding {
         msg: format!("invalid {label} hex: {e}"),
     })?;
     bytes.try_into().map_err(|_| FfiLightError::Encoding {
@@ -168,6 +201,11 @@ impl ChallengerLightVerifier {
     /// Creates a new verifier pinned to `publisher_key_hex` (33-byte hex public key).
     #[uniffi::constructor]
     pub fn new(publisher_key_hex: String) -> Result<Self, FfiLightError> {
+        check_max_len(
+            "publisher_key_hex",
+            publisher_key_hex.trim().len(),
+            MAX_HASH_HEX,
+        )?;
         let v = LightVerifier::new(&publisher_key_hex)?;
         Ok(Self {
             inner: RwLock::new(v),
@@ -180,6 +218,7 @@ impl ChallengerLightVerifier {
         unl_json: String,
         now_ripple_epoch: u32,
     ) -> Result<FfiUnlSummary, FfiLightError> {
+        check_max_len("unl_json", unl_json.len(), MAX_UNL_JSON)?;
         let mut guard = self.write_inner()?;
         let s = guard.ingest_unl(&unl_json, now_ripple_epoch)?;
         Ok(FfiUnlSummary {
@@ -248,6 +287,7 @@ impl ChallengerLightVerifier {
         path_nodes: Vec<Vec<u8>>,
     ) -> Result<FfiAccountProof, FfiLightError> {
         let lh = decode_hash32(&ledger_hash_hex, "ledger_hash")?;
+        check_proof_nodes(&path_nodes)?;
         let guard = self.read_inner()?;
         let p = guard.verify_account_proof_bytes(
             &lh,
@@ -283,6 +323,7 @@ impl ChallengerLightVerifier {
     ) -> Result<FfiStateProof, FfiLightError> {
         let lh = decode_hash32(&ledger_hash_hex, "ledger_hash")?;
         let key = decode_hash32(&keylet_hex, "keylet")?;
+        check_proof_nodes(&path_nodes)?;
         let guard = self.read_inner()?;
         let p = guard.verify_state_proof_bytes(
             &lh,
@@ -310,6 +351,7 @@ impl ChallengerLightVerifier {
     ) -> Result<FfiTxProof, FfiLightError> {
         let lh = decode_hash32(&ledger_hash_hex, "ledger_hash")?;
         let tx_hash = decode_hash32(&tx_hash_hex, "tx_hash")?;
+        check_proof_nodes(&path_nodes)?;
         let guard = self.read_inner()?;
         let p = guard.verify_tx_proof_bytes(
             &lh,
@@ -428,6 +470,34 @@ mod tests {
         ));
         assert!(matches!(
             v.verify_tx_proof("zz".repeat(32), None, "bb".repeat(32), vec![]),
+            Err(FfiLightError::Encoding { .. })
+        ));
+
+        // Oversized inputs are rejected before decoding/parsing.
+        assert!(matches!(
+            v.ingest_unl("x".repeat(MAX_UNL_JSON + 1), 800_000_000),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_state_proof("a".repeat(MAX_HASH_HEX + 1), None, "bb".repeat(32), vec![]),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_account_proof(
+                "aa".repeat(32),
+                None,
+                "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh".to_owned(),
+                vec![vec![0u8; 4]; MAX_PROOF_NODES + 1],
+            ),
+            Err(FfiLightError::Encoding { .. })
+        ));
+        assert!(matches!(
+            v.verify_tx_proof(
+                "aa".repeat(32),
+                None,
+                "bb".repeat(32),
+                vec![vec![0u8; MAX_PROOF_TOTAL_BYTES + 1]],
+            ),
             Err(FfiLightError::Encoding { .. })
         ));
     }

@@ -1799,7 +1799,11 @@ impl FlatState {
         };
         // KIND_BASE is already durable and published; a follow-up checkpoint failure
         // must not wipe the committed base ledger.
-        self.checkpoint()?;
+        if !self.compaction_commit_in_flight.load(Ordering::Acquire) {
+            self.checkpoint()?;
+        } else {
+            self.since_checkpoint = self.cfg.checkpoint_every;
+        }
         Ok(root_hash)
     }
 
@@ -2016,6 +2020,12 @@ impl FlatState {
             guard.arena = Arc::new(self.arena.snapshot());
         }
         remove_if_exists(&self.cfg.dir.join(CHECKPOINT_FILE))?;
+        let _ = remove_if_exists(
+            &self
+                .cfg
+                .dir
+                .join(crate::checkpoint::state_checkpoint_tmp_name(self.compaction_gen)),
+        );
         for id in self.log.ids() {
             self.log.remove_segment(id)?;
         }
@@ -2819,5 +2829,76 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn checkpoint_guarded_during_inflight_compaction_and_reseed_isolated() {
+        let dir = std::env::temp_dir().join(format!(
+            "bonneville-h9-inflight-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = SyncMode::Never;
+        cfg.retention = 4;
+        cfg.checkpoint_every = 1;
+        let mut st = FlatState::create(cfg.clone()).unwrap();
+
+        for seq in 1..=6u32 {
+            let k = [seq as u8; 32];
+            st.apply_ledger(seq, &[], &[(k, Some(vec![seq as u8; 128]))])
+                .unwrap();
+        }
+        assert!(dir.join(CHECKPOINT_FILE).exists());
+        assert!(!dir.join(crate::checkpoint::CHECKPOINT_TMP).exists());
+
+        let job = st
+            .begin_compaction(crate::CompactOptions {
+                force_all: true,
+                min_dead_ratio: 0.0,
+                ..crate::CompactOptions::default()
+            })
+            .unwrap()
+            .expect("compaction job");
+        let output = job.execute().unwrap();
+        let pending = st.prepare_compaction_commit(output).unwrap();
+
+        // Direct checkpoint writes are rejected while off-lock compaction commit is in flight.
+        assert!(st.checkpoint().is_err());
+        assert!(st.checkpoint_with(None, false, None).is_err());
+
+        // Concurrent off-lock checkpoint write + reseed_bulk_load must never clobber temp files.
+        let writer = std::thread::spawn(move || {
+            pending.write_checkpoint_tmp().unwrap();
+            pending
+        });
+
+        let reseed_key = [0xAAu8; 32];
+        let reseed_val = vec![0x77u8; 96];
+        let r_reseed = st
+            .reseed_bulk_load(100, &[], std::iter::once((reseed_key, reseed_val.clone())))
+            .unwrap();
+        assert_eq!(st.latest_seq(), 100);
+        assert_eq!(st.root_hash(), r_reseed);
+
+        let pending = writer.join().unwrap();
+        assert!(st.finalize_compaction_commit(pending).is_err());
+
+        // Once compaction commit is no longer in flight, checkpoint writes via the
+        // operation-scoped state temp file (`checkpoint.state.<gen>.tmp`).
+        st.checkpoint().unwrap();
+        assert!(dir.join(CHECKPOINT_FILE).exists());
+        assert!(!dir
+            .join(crate::checkpoint::state_checkpoint_tmp_name(st.compaction_generation()))
+            .exists());
+        drop(st);
+
+        let reopened = FlatState::open(cfg).unwrap();
+        assert_eq!(reopened.latest_seq(), 100);
+        assert_eq!(reopened.root_hash(), r_reseed);
+        assert_eq!(reopened.get(&reseed_key).unwrap(), Some(reseed_val));
+        reopened.verify_all().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

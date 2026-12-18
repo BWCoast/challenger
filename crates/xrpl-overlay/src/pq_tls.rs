@@ -31,20 +31,30 @@ impl ServerCertVerifier for AnonymousPeerCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -76,11 +86,14 @@ pub fn build_pq_server_acceptor() -> Result<TlsAcceptor, OverlayError> {
     let cert = rcgen::generate_simple_self_signed(vec!["challenger.xrpl.local".to_owned()])
         .map_err(|e| OverlayError::Tls(format!("rcgen self-signed cert failed: {e}")))?;
     let cert_der = cert.cert.der().clone();
-    let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der())
+    let raw_key_der = xrpl_crypto::keys::Zeroizing::new(cert.key_pair.serialize_der());
+    let key_der = PrivateKeyDer::try_from(raw_key_der.as_slice())
+        .map(|k| k.clone_key())
         .map_err(|e| OverlayError::Tls(format!("private key DER failed: {e}")))?;
+    drop(raw_key_der);
 
     let cfg = ServerConfig::builder_with_provider(pq_crypto_provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| OverlayError::Tls(format!("rustls versions failed: {e}")))?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
@@ -102,7 +115,7 @@ fn build_client_connector_with_provider(
     provider: Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<TlsConnector, OverlayError> {
     let cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| OverlayError::Tls(format!("rustls client versions failed: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnonymousPeerCertVerifier))
@@ -172,6 +185,7 @@ pub async fn accept_pq_tls_bound(
 }
 
 /// Performs an outbound hybrid PQ TLS handshake and returns the stream + negotiated KX group.
+#[cfg(test)]
 pub async fn connect_pq_tls(
     connector: &TlsConnector,
     stream: TcpStream,
@@ -181,10 +195,38 @@ pub async fn connect_pq_tls(
 }
 
 /// Accepts an inbound hybrid PQ TLS handshake and returns the stream + negotiated KX group.
+#[cfg(test)]
 pub async fn accept_pq_tls(
     acceptor: &TlsAcceptor,
     stream: TcpStream,
 ) -> Result<(tokio_rustls::server::TlsStream<TcpStream>, Option<NamedGroup>), OverlayError> {
     let (tls, kx, _cookie) = accept_pq_tls_bound(acceptor, stream).await?;
     Ok((tls, kx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_verifier_rejects_forged_certificate_verify_signatures() {
+        use rustls::internal::msgs::codec::Codec as _;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["challenger.xrpl.local".to_owned()])
+            .expect("self-signed cert");
+        let cert_der = cert.cert.der();
+        let verifier = AnonymousPeerCertVerifier;
+        // 0x0403 = ECDSA_NISTP256_SHA256, 8-byte forged DER signature
+        let forged = DigitallySignedStruct::read_bytes(&[
+            0x04, 0x03, 0x00, 0x08, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01,
+        ])
+        .expect("decode DigitallySignedStruct");
+
+        assert!(verifier
+            .verify_tls13_signature(b"TLS 1.3, server CertificateVerify", cert_der, &forged)
+            .is_err());
+        assert!(verifier
+            .verify_tls12_signature(b"TLS 1.2 handshake message", cert_der, &forged)
+            .is_err());
+    }
 }

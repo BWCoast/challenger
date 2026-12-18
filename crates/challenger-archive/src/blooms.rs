@@ -7,7 +7,7 @@
 
 use crate::r2::ObjectStore;
 use sha2::{Digest, Sha256};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{info, warn};
@@ -139,22 +139,31 @@ pub async fn run_build_blooms(
 }
 
 fn extract_accounts_from_roar(comp: &[u8]) -> Result<Vec<[u8; 20]>, String> {
-    let raw = zstd::decode_all(Cursor::new(comp)).map_err(|e| e.to_string())?;
+    const MAX_ROAR_DECOMPRESSED: u64 = 32 * 1024 * 1024;
+    let mut dec = zstd::stream::Decoder::new(Cursor::new(comp)).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    dec.by_ref()
+        .take(MAX_ROAR_DECOMPRESSED + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MAX_ROAR_DECOMPRESSED {
+        return Err("CHALROAR exceeds 32 MiB decompressed limit".into());
+    }
     if raw.len() < 12 || &raw[0..8] != b"CHALROAR" {
         return Err("invalid CHALROAR".into());
     }
     let count = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(raw.len().saturating_sub(12) / 24));
     let mut pos = 12usize;
     for _ in 0..count {
-        if pos + 24 > raw.len() {
+        if raw.len().saturating_sub(pos) < 24 {
             break;
         }
         let mut acct = [0u8; 20];
         acct.copy_from_slice(&raw[pos..pos + 20]);
         let blen = u32::from_le_bytes(raw[pos + 20..pos + 24].try_into().unwrap()) as usize;
         pos += 24;
-        if pos + blen > raw.len() {
+        if raw.len().saturating_sub(pos) < blen {
             break;
         }
         out.push(acct);

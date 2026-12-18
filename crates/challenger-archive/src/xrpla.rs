@@ -178,14 +178,20 @@ fn parse_xrpp_directory(data: &[u8], expected_sha256: &str, file_size: u64) -> R
     let first = le_u32(data, 8)?;
     let last = le_u32(data, 12)?;
     let n = le_u32(data, 16)? as usize;
-    let dir_size = 92 + 56 * n + 48;
+    let table_bytes = 56usize
+        .checked_mul(n)
+        .ok_or("XRPP directory size overflow")?;
+    let dir_size = 92usize
+        .checked_add(table_bytes)
+        .and_then(|v| v.checked_add(48))
+        .ok_or("XRPP directory size overflow")?;
     if data.len() < dir_size {
         return Err("truncated XRPP directory".into());
     }
     if hex::encode(sha256(&data[..dir_size])) != expected_sha256 {
         return Err("XRPP directory sha256 mismatch".into());
     }
-    let mut segments = Vec::with_capacity(n);
+    let mut segments = Vec::with_capacity(n.min(4096));
     let mut expected_seq = first;
     let mut offset = dir_size as u64;
     for i in 0..n {
@@ -199,8 +205,12 @@ fn parse_xrpp_directory(data: &[u8], expected_sha256: &str, file_size: u64) -> R
         if s_first != expected_seq || s_count == 0 || s_off != offset {
             return Err("invalid XRPP segment table".into());
         }
-        expected_seq += s_count;
-        offset += s_len;
+        expected_seq = expected_seq
+            .checked_add(s_count)
+            .ok_or("XRPP segment sequence overflow")?;
+        offset = offset
+            .checked_add(s_len)
+            .ok_or("XRPP segment offset overflow")?;
         segments.push(XrppSegment {
             first: s_first,
             count: s_count,
@@ -209,10 +219,17 @@ fn parse_xrpp_directory(data: &[u8], expected_sha256: &str, file_size: u64) -> R
             digest,
         });
     }
-    let idx_at = 92 + 56 * n;
+    let idx_at = 92usize
+        .checked_add(table_bytes)
+        .ok_or("XRPP index offset overflow")?;
     let idx_off = le_u64(data, idx_at)?;
     let idx_len = le_u64(data, idx_at + 8)?;
-    if expected_seq != last + 1 || idx_off != offset || offset + idx_len + 32 != file_size {
+    let expected_end_seq = last.checked_add(1).ok_or("XRPP last sequence overflow")?;
+    let expected_file_size = offset
+        .checked_add(idx_len)
+        .and_then(|v| v.checked_add(32))
+        .ok_or("XRPP file size overflow")?;
+    if expected_seq != expected_end_seq || idx_off != offset || expected_file_size != file_size {
         return Err("XRPP directory size mismatch".into());
     }
     Ok(XrppDirectory { first, last, segments })
@@ -405,12 +422,15 @@ fn decode_transaction_columns(data: &[u8]) -> Result<Vec<u8>, String> {
             if sid == 0 {
                 tx.extend_from_slice(layout.bytes()?);
             } else {
-                for &(lit, cid) in &shapes[sid - 1] {
+                let shape = shapes.get(sid - 1).ok_or("shape id oob")?;
+                for &(lit, cid) in shape {
                     tx.extend_from_slice(lit);
                     if cid > 0 {
-                        let p = positions[cid - 1];
-                        positions[cid - 1] += 1;
-                        tx.extend_from_slice(columns[cid - 1].get(p).ok_or("col pos oob")?);
+                        let pos_slot = positions.get_mut(cid - 1).ok_or("col id oob")?;
+                        let p = *pos_slot;
+                        *pos_slot += 1;
+                        let col = columns.get(cid - 1).ok_or("col id oob")?;
+                        tx.extend_from_slice(col.get(p).ok_or("col pos oob")?);
                     }
                 }
             }
@@ -635,7 +655,11 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
         let sz = dr.var(65536)?;
         let mut sh = Vec::with_capacity(sz.min(4096));
         for _ in 0..sz {
-            sh.push(dr.var(headers.len())?);
+            let hid = dr.var(headers.len())?;
+            if hid >= headers.len() {
+                return Err("shape header index oob".into());
+            }
+            sh.push(hid);
         }
         shapes.push(sh);
     }
@@ -826,16 +850,17 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
             out: &mut Vec<u8>,
         ) -> Result<(), String> {
             let sh_idx = r.var(self.shapes.len())?;
-            let shape = self.shapes[sh_idx].clone();
+            let shape = self.shapes.get(sh_idx).ok_or("shape index oob")?.clone();
             let mask = r.take((shape.len() + 7) / 8)?;
             let hlen = self.headers.len();
             let entry = cache.entry(key).or_insert_with(|| vec![usize::MAX; hlen]);
             let mut aids = Vec::with_capacity(shape.len());
             for (j, &hid) in shape.iter().enumerate() {
+                let slot = entry.get_mut(hid).ok_or("shape header index oob")?;
                 if (mask[j / 8] & (1 << (j % 8))) != 0 {
-                    entry[hid] = r.var(self.atom_offs.len())?;
+                    *slot = r.var(self.atom_offs.len())?;
                 }
-                let aid = entry[hid];
+                let aid = *slot;
                 if aid == usize::MAX {
                     return Err("missing page anchor".into());
                 }
@@ -862,7 +887,7 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
             }
             let hid = r.var(self.headers.len())?;
             let end = r.bytes()?;
-            out.extend_from_slice(&self.headers[hid]);
+            out.extend_from_slice(self.headers.get(hid).ok_or("node header index oob")?);
             if tag == 2 {
                 let key = r.var(self.hash_modes.len())?;
                 let reset = r.byte()?;
@@ -886,13 +911,14 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
             cache: &mut HashMap<usize, Vec<usize>>,
         ) -> Result<(), String> {
             let sh_idx = r.var(self.shapes.len())?;
-            let shape = &self.shapes[sh_idx];
+            let shape = self.shapes.get(sh_idx).ok_or("shape index oob")?;
             let mask = r.take((shape.len() + 7) / 8)?;
             let hlen = self.headers.len();
             let entry = cache.entry(key).or_insert_with(|| vec![usize::MAX; hlen]);
             for (j, &hid) in shape.iter().enumerate() {
                 if (mask[j / 8] & (1 << (j % 8))) != 0 {
-                    entry[hid] = r.var(self.atom_offs.len())?;
+                    let slot = entry.get_mut(hid).ok_or("shape header index oob")?;
+                    *slot = r.var(self.atom_offs.len())?;
                 }
             }
             Ok(())
@@ -916,7 +942,7 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
     };
 
     // 3. Decode each history page into BinaryLedger (header + (tx_blob, meta_blob)).
-    let mut out_ledgers = Vec::with_capacity(count as usize);
+    let mut out_ledgers = Vec::with_capacity((count as usize).min(4096));
     for i in 0..n {
         let hist_raw = decompress_section(2 + 2 * i)?;
         let mut hr = Reader::new(&hist_raw);
@@ -949,7 +975,8 @@ pub fn decode_xrph_segment(data: &[u8], expected_digest: &[u8; 32]) -> Result<Ve
                 if m.len() != len {
                     return Err(format!("metadata size mismatch: {} vs {len}", m.len()));
                 }
-                metas[at] = m;
+                let slot = metas.get_mut(at).ok_or("metadata index oob")?;
+                *slot = m;
             }
             // Skip object patches while keeping the page view cache in sync!
             let pc = hr.var(1_000_000)?;

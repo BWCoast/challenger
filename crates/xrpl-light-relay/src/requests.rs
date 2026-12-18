@@ -7,7 +7,7 @@ pub(super) async fn handle_submit_tx(
     id: String,
     tx_blob_hex: String,
 ) -> ServerMsg {
-    const MAX_TX_BLOB_BYTES: usize = 64 * 1024;
+    const MAX_TX_BLOB_BYTES: usize = 7 * 1024;
     let make_err = |msg: String| ServerMsg::SubmitRes {
         id: id.clone(),
         tx_hash: None,
@@ -31,24 +31,46 @@ pub(super) async fn handle_submit_tx(
         Ok(o) => o,
         Err(e) => return make_err(format!("invalid canonical XRPL transaction: {e}")),
     };
-    if tx_obj.get_vl(&sf::TXN_SIGNATURE).is_none() && tx_obj.get_array(&sf::SIGNERS).is_none() {
-        return make_err("unsigned transaction rejected (sign locally in your wallet)".to_owned());
+    if tx_obj.get_account(&sf::ACCOUNT).is_none() {
+        return make_err("transaction missing required Account field".to_owned());
     }
-    if tx_obj.get_account(&sf::ACCOUNT).is_none() || tx_obj.get_amount(&sf::FEE).is_none() {
-        return make_err("transaction missing required Account or Fee field".to_owned());
+    match tx_obj.get_amount(&sf::FEE) {
+        Some(xrpl_codec::STAmount::Xrp {
+            drops,
+            negative: false,
+        }) if drops > 0 => {}
+        Some(_) => {
+            return make_err("transaction Fee must be a positive XRP drops amount".to_owned());
+        }
+        None => {
+            return make_err("transaction missing required Fee field".to_owned());
+        }
     }
     if let Some(sig) = tx_obj.get_vl(&sf::TXN_SIGNATURE) {
         if sig.is_empty() || sig.len() > 72 {
             return make_err("invalid TxnSignature length".to_owned());
         }
-        if let Some(pk) = tx_obj.get_vl(&sf::SIGNING_PUB_KEY) {
-            if !pk.is_empty() && pk.len() != 33 {
-                return make_err("invalid SigningPubKey length (expected 33 bytes)".to_owned());
+        let Some(pk) = tx_obj.get_vl(&sf::SIGNING_PUB_KEY) else {
+            return make_err("missing SigningPubKey for single-signed transaction".to_owned());
+        };
+        if pk.len() != 33 {
+            return make_err("invalid SigningPubKey length (expected 33 bytes)".to_owned());
+        }
+        match xrpl_codec::sign::verify_transaction_signature(&tx_obj) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                return make_err("invalid transaction signature".to_owned());
             }
         }
+    } else if let Some(signers) = tx_obj.get_array(&sf::SIGNERS) {
+        if signers.is_empty() {
+            return make_err("multi-sign transaction has empty Signers array".to_owned());
+        }
+    } else {
+        return make_err("unsigned transaction rejected (sign locally in your wallet)".to_owned());
     }
     let tx_id = tm_tx.transaction_id();
-    if !state.record_tx_if_new(tx_id).await {
+    if state.is_tx_recently_relayed(tx_id).await {
         return make_err("duplicate transaction already relayed recently".to_owned());
     }
     let tx_hash = hex::encode(tx_id.as_bytes()).to_uppercase();
@@ -56,6 +78,7 @@ pub(super) async fn handle_submit_tx(
     if peers_sent == 0 {
         return make_err("no connected XRPL peers available to broadcast".to_owned());
     }
+    let _ = state.record_tx_if_new(tx_id).await;
     info!(tx_hash = %tx_hash, peers_sent, "relayed signed tx_blob to XRPL P2P hubs");
     ServerMsg::SubmitRes {
         id,
@@ -186,8 +209,52 @@ pub(super) async fn handle_proof_request(
         }
     }
 
-    // 2. Coalesce concurrent identical requests so only the first caller hits a hub.
+    // 2. Coalesce onto an already-in-flight leader if one exists; otherwise acquire
+    //    per-IP and global inflight permits BEFORE registering as singleflight leader
+    //    so a saturated attacker cannot become leader and cancel victims' coalesced requests.
     let (tx, mut rx) = oneshot::channel();
+    let mut tx_opt = Some(tx);
+    let coalesced = {
+        let mut pending = state
+            .pending_proofs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = pending.get_mut(&proof_key) {
+            if !entry.1.is_empty() {
+                if let Some(t) = tx_opt.take() {
+                    entry.1.push(t);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+
+    if coalesced {
+        state.proof_coalesced.fetch_add(1, Ordering::Relaxed);
+        return match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
+            Ok(Ok(resp)) => {
+                state.proofs_served.fetch_add(1, Ordering::Relaxed);
+                format_proof_res(id, ledger_hash_hex, key_hex, map_type_str, resp)
+            }
+            Ok(Err(_)) => make_err("proof request cancelled".to_owned()),
+            Err(_) => make_err("timed out waiting for peer proof response".to_owned()),
+        };
+    }
+
+    // 3. Acquire per-IP inflight and global inflight permits before registering as leader.
+    let Some(_per_ip_permit) = state.try_acquire_per_ip_inflight(client_ip) else {
+        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+        return make_err("too many concurrent upstream proof requests from this IP".to_owned());
+    };
+    let Ok(_global_permit) = Arc::clone(&state.inflight_upstream).try_acquire_owned() else {
+        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+        return make_err("relay busy; try again shortly".to_owned());
+    };
+
     let (is_first, generation) = {
         let mut pending = state
             .pending_proofs
@@ -199,11 +266,15 @@ pub(super) async fn handle_proof_request(
         });
         let first = entry.1.is_empty();
         let gen_id = entry.0;
-        entry.1.push(tx);
+        if let Some(t) = tx_opt.take() {
+            entry.1.push(t);
+        }
         (first, gen_id)
     };
 
     if !is_first {
+        drop(_global_permit);
+        drop(_per_ip_permit);
         state.proof_coalesced.fetch_add(1, Ordering::Relaxed);
         return match tokio::time::timeout(PROOF_TIMEOUT, rx).await {
             Ok(Ok(resp)) => {
@@ -223,16 +294,6 @@ pub(super) async fn handle_proof_request(
         active: true,
     };
 
-    // 3. Only the upstream-sending request acquires per-IP inflight, global inflight, and
-    //    charges the global proof budget. Drop guard releases pending_proofs if any limit is hit.
-    let Some(_per_ip_permit) = state.try_acquire_per_ip_inflight(client_ip) else {
-        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-        return make_err("too many concurrent upstream proof requests from this IP".to_owned());
-    };
-    let Ok(_global_permit) = Arc::clone(&state.inflight_upstream).try_acquire_owned() else {
-        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
-        return make_err("relay busy; try again shortly".to_owned());
-    };
     if !state.is_ip_allowlisted(client_ip) && !state.try_charge_global_proof_budget().await {
         return make_err("rate limit exceeded".to_owned());
     }
@@ -415,7 +476,10 @@ pub(super) async fn handle_proof_request(
         }
         Err(err) => {
             drop(inflight_guard);
-            state.put_neg_cached_proof(proof_key, err.clone()).await;
+            if err != "proof request cancelled" && !err.starts_with("failed to send proof request")
+            {
+                state.put_neg_cached_proof(proof_key, err.clone()).await;
+            }
             make_err(err)
         }
     }

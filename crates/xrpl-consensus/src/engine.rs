@@ -795,7 +795,7 @@ impl ConsensusEngine {
     ) -> Result<Vec<ConsensusAction>, ConsensusError> {
         // 1. Cheap O(1) UNL / signer trust check BEFORE expensive signature verification
         //    so untrusted proposal floods cannot burn CPU on ECDSA/Ed25519 verification.
-        if let Some(signers) = &self.validator_signers {
+        let canonical_peer_id = if let Some(signers) = &self.validator_signers {
             let master =
                 signers
                     .get(&peer_pos.public_key)
@@ -807,16 +807,20 @@ impl ConsensusEngine {
                     "proposal node_id does not match signing public key".to_owned(),
                 ));
             }
-            peer_pos.proposal.node_id = master.node_id();
-        } else if peer_pos.public_key.node_id() != peer_pos.proposal.node_id {
-            return Err(ConsensusError::InvalidProposal(
-                "proposal node_id does not match signing public key".to_owned(),
-            ));
-        }
-        let peer_id = peer_pos.proposal.node_id;
+            master.node_id()
+        } else {
+            if peer_pos.public_key.node_id() != peer_pos.proposal.node_id {
+                return Err(ConsensusError::InvalidProposal(
+                    "proposal node_id does not match signing public key".to_owned(),
+                ));
+            }
+            peer_pos.proposal.node_id
+        };
 
-        if self.config.require_trusted_proposals && !self.validation_tracker.is_trusted(&peer_id) {
-            return Err(ConsensusError::UntrustedValidator(peer_id));
+        if self.config.require_trusted_proposals
+            && !self.validation_tracker.is_trusted(&canonical_peer_id)
+        {
+            return Err(ConsensusError::UntrustedValidator(canonical_peer_id));
         }
 
         // 2. Reject wildly skewed proposal close_times before verifying or relaying.
@@ -830,9 +834,14 @@ impl ConsensusEngine {
         }
 
         // 3. Cryptographic signature verification (only reached for trusted validators).
+        //    Must run BEFORE rewriting `proposal.node_id` to the master key's node_id
+        //    so ephemeral manifest-signed proposals pass `public_key.node_id() == proposal.node_id`.
         if !sig_preverified {
             peer_pos.verify()?;
         }
+
+        peer_pos.proposal.node_id = canonical_peer_id;
+        let peer_id = canonical_peer_id;
 
         let recent = self.recent_peer_positions.entry(peer_id).or_default();
         if recent.len() >= MAX_RECENT_PROPOSALS_PER_PEER {
@@ -961,6 +970,22 @@ impl ConsensusEngine {
         now_s: u32,
         val: SignedValidation,
     ) -> Result<Vec<ConsensusAction>, ConsensusError> {
+        // Cheap O(1) UNL / signer trust check BEFORE expensive signature verification
+        // so untrusted validation floods cannot burn CPU on ECDSA/Ed25519 verification.
+        let canonical_node_id = if let Some(signers) = &self.validator_signers {
+            let Some(master) = signers.get(&val.signer_pub_key) else {
+                return Ok(Vec::new());
+            };
+            master.node_id()
+        } else {
+            val.node_id
+        };
+        if self.validation_tracker.unl_size() > 0
+            && !self.validation_tracker.is_trusted(&canonical_node_id)
+        {
+            return Ok(Vec::new());
+        }
+
         if !val.verify()? {
             return Err(ConsensusError::InvalidValidation(
                 "VAL\\0 signature verification failed".to_owned(),
@@ -986,10 +1011,14 @@ impl ConsensusEngine {
             val.seen_time = now_s;
         }
 
+        let is_trusted = self.validation_tracker.is_trusted(&val.node_id);
+        if !is_trusted {
+            return Vec::new();
+        }
+
         let mut actions = Vec::new();
         let ledger_hash = val.ledger_hash;
         let ledger_seq = val.ledger_seq;
-        let is_trusted = self.validation_tracker.is_trusted(&val.node_id);
 
         let status = self.validation_tracker.add(now_s, val.clone());
         if status != ValStatus::Current {
@@ -997,17 +1026,15 @@ impl ConsensusEngine {
             return actions;
         }
 
-        if is_trusted {
-            actions.push(ConsensusAction::RelayValidation(val));
-            if !self.validation_tracker.has_ledger(&ledger_hash) {
-                actions.push(ConsensusAction::AcquireLedger {
-                    ledger_hash,
-                    ledger_seq: Some(ledger_seq),
-                });
-            }
+        actions.push(ConsensusAction::RelayValidation(val));
+        if !self.validation_tracker.has_ledger(&ledger_hash) {
+            actions.push(ConsensusAction::AcquireLedger {
+                ledger_hash,
+                ledger_seq: Some(ledger_seq),
+            });
         }
 
-        self.maybe_emit_ledger_validated(ledger_hash, ledger_seq, &mut actions);
+        self.maybe_emit_ledger_validated(ledger_hash, &mut actions);
         actions
     }
 
@@ -1106,7 +1133,7 @@ impl ConsensusEngine {
                     signed_val.seen_time = now_s;
                     let _ = self.validation_tracker.add(now_s, signed_val.clone());
                     actions.push(ConsensusAction::BroadcastValidation(signed_val));
-                    self.maybe_emit_ledger_validated(ledger_hash, ledger_seq, &mut actions);
+                    self.maybe_emit_ledger_validated(ledger_hash, &mut actions);
                 }
             }
         }
@@ -1128,7 +1155,7 @@ impl ConsensusEngine {
 
         self.validation_tracker
             .register_ledger_header(header.clone());
-        self.maybe_emit_ledger_validated(hash, seq, &mut actions);
+        self.maybe_emit_ledger_validated(hash, &mut actions);
 
         if self.mode == ConsensusMode::WrongLedger {
             if hash == self.prev_ledger_id {
@@ -1274,13 +1301,13 @@ impl ConsensusEngine {
     fn maybe_emit_ledger_validated(
         &mut self,
         ledger_hash: Hash256,
-        ledger_seq: u32,
         actions: &mut Vec<ConsensusAction>,
     ) {
-        if self.validation_tracker.is_quorum_met(&ledger_hash)
-            && self.validation_tracker.has_ledger(&ledger_hash)
-            && ledger_seq > self.validated_seq
-        {
+        let Some(header) = self.validation_tracker.get_ledger(&ledger_hash) else {
+            return;
+        };
+        let ledger_seq = header.ledger_seq;
+        if self.validation_tracker.is_quorum_met(&ledger_hash) && ledger_seq > self.validated_seq {
             self.validated_seq = ledger_seq;
             self.validated_hash = Some(ledger_hash);
             actions.push(ConsensusAction::LedgerValidated {
@@ -3198,5 +3225,213 @@ mod tests {
         assert!(!engine.validation_tracker_mut().can_validate_seq(1_005, 100));
         assert!(engine.validation_tracker_mut().can_validate_seq(1_005, 101));
         assert!(!engine.validation_tracker_mut().would_allow_validate_seq(1_005, 101));
+    }
+
+    #[test]
+    fn spoofed_validation_max_seq_cannot_poison_validated_seq() {
+        let keys: Vec<_> = (0..5)
+            .map(|i| make_key(&format!("crit01-val-{i}")))
+            .collect();
+        let unl: Vec<_> = keys.iter().map(|(pk, _)| *pk).collect();
+        let l1 = make_genesis();
+        let l2 = LedgerHeader {
+            ledger_seq: 2,
+            parent_hash: l1.hash,
+            account_hash: [0x22; 32],
+            hash: [0x22; 32],
+            ..LedgerHeader::default()
+        };
+        let l2_hash = l2.hash256();
+
+        let cfg = ConsensusConfig {
+            trusted_unl: unl,
+            ..ConsensusConfig::default()
+        };
+        let mut engine = ConsensusEngine::new(cfg, l1, 100, 0);
+        let _ = engine.on_ledger_acquired(101, 1_000, l2);
+
+        // Quorum (4/5) validates l2 at its true ledger_seq = 2.
+        let mut validated_emitted = false;
+        for (idx, (pk, sk)) in keys.iter().take(4).enumerate() {
+            let v = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_seq: 2,
+                    ledger_hash: l2_hash,
+                    signing_time: 102,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: Some(102),
+                    cookie: Some(idx as u64 + 1),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: None,
+                },
+                pk,
+                sk,
+            )
+            .unwrap();
+            let acts = engine.peer_validation(102, v).unwrap();
+            if acts.iter().any(|a| {
+                matches!(
+                    a,
+                    ConsensusAction::LedgerValidated {
+                        ledger_hash,
+                        ledger_seq: 2,
+                    } if *ledger_hash == l2_hash
+                )
+            }) {
+                validated_emitted = true;
+            }
+        }
+        assert!(validated_emitted);
+        assert_eq!(engine.validated_seq, 2);
+
+        // 1) Untrusted peer sends a valid STValidation with ledger_seq = u32::MAX for l2_hash.
+        let (untrusted_pk, untrusted_sk) = make_key("crit01-untrusted");
+        let spoofed_untrusted = SignedValidation::build_and_sign(
+            &ValidationPayload {
+                ledger_seq: u32::MAX,
+                ledger_hash: l2_hash,
+                signing_time: 103,
+                is_full: true,
+                consensus_hash: None,
+                close_time: Some(103),
+                cookie: Some(99),
+                validated_hash: None,
+                load_fee: None,
+                server_version: None,
+                base_fee_drops: None,
+                reserve_base_drops: None,
+                reserve_increment_drops: None,
+                amendments: None,
+            },
+            &untrusted_pk,
+            &untrusted_sk,
+        )
+        .unwrap();
+        let acts = engine.peer_validation(103, spoofed_untrusted).unwrap();
+        assert!(!acts
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::LedgerValidated { .. })));
+        assert_eq!(engine.validated_seq, 2);
+
+        // 2) Even a Byzantine 5th trusted validator sending ledger_seq = u32::MAX for l2_hash
+        //    must NOT poison validated_seq or emit a forged LedgerValidated.
+        let (byz_pk, byz_sk) = &keys[4];
+        let spoofed_trusted = SignedValidation::build_and_sign(
+            &ValidationPayload {
+                ledger_seq: u32::MAX,
+                ledger_hash: l2_hash,
+                signing_time: 104,
+                is_full: true,
+                consensus_hash: None,
+                close_time: Some(104),
+                cookie: Some(100),
+                validated_hash: None,
+                load_fee: None,
+                server_version: None,
+                base_fee_drops: None,
+                reserve_base_drops: None,
+                reserve_increment_drops: None,
+                amendments: None,
+            },
+            byz_pk,
+            byz_sk,
+        )
+        .unwrap();
+        let acts = engine.peer_validation(104, spoofed_trusted).unwrap();
+        assert!(!acts
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::LedgerValidated { .. })));
+        assert_eq!(engine.validated_seq, 2);
+    }
+
+    #[test]
+    fn ephemeral_manifest_signed_proposal_passes_full_verification() {
+        let (master_pk, _master_sk) = make_key("high01-master");
+        let (eph_pk, eph_sk) = make_key("high01-ephemeral");
+        assert_ne!(master_pk.node_id(), eph_pk.node_id());
+
+        let lcl = make_genesis();
+        let lcl_hash = lcl.hash256();
+        let mut engine = ConsensusEngine::new(ConsensusConfig::default(), lcl, 100, 0);
+
+        let mut masters = std::collections::HashMap::new();
+        masters.insert(master_pk, eph_pk);
+        engine.set_validator_signers(&masters);
+
+        let prop = Proposal::new_initial(
+            eph_pk.node_id(),
+            lcl_hash,
+            Hash256([0x44; 32]),
+            110,
+            102,
+        );
+        let signed = PeerProposal::sign_new(prop, &eph_pk, &eph_sk).unwrap();
+
+        let actions = engine
+            .peer_proposal_with_preverified(102, signed, false)
+            .expect("ephemeral manifest-signed proposal must pass verification");
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, ConsensusAction::RelayProposal(p) if p.proposal.node_id == master_pk.node_id())));
+        assert!(engine.peer_proposals().contains_key(&master_pk.node_id()));
+        assert!(!engine.peer_proposals().contains_key(&eph_pk.node_id()));
+    }
+
+    #[test]
+    fn untrusted_validation_flood_does_not_grow_tracker_maps() {
+        let (trusted_pk, _trusted_sk) = make_key("high02-trusted");
+        let lcl = make_genesis();
+        let cfg = ConsensusConfig {
+            trusted_unl: vec![trusted_pk],
+            ..ConsensusConfig::default()
+        };
+        let mut engine = ConsensusEngine::new(cfg, lcl, 100, 0);
+
+        for i in 0..32u32 {
+            let (upk, usk) = make_key(&format!("high02-attacker-{i}"));
+            let mut val = SignedValidation::build_and_sign(
+                &ValidationPayload {
+                    ledger_seq: 10 + i,
+                    ledger_hash: Hash256([(i + 1) as u8; 32]),
+                    signing_time: 102,
+                    is_full: true,
+                    consensus_hash: None,
+                    close_time: Some(102),
+                    cookie: Some(i as u64 + 1),
+                    validated_hash: None,
+                    load_fee: None,
+                    server_version: None,
+                    base_fee_drops: None,
+                    reserve_base_drops: None,
+                    reserve_increment_drops: None,
+                    amendments: None,
+                },
+                &upk,
+                &usk,
+            )
+            .unwrap();
+
+            // Direct peer_validation_verified must drop untrusted before inserting.
+            let acts = engine.peer_validation_verified(102, val.clone());
+            assert!(acts.is_empty());
+
+            // peer_validation must also reject untrusted BEFORE signature verification
+            // (garbage signature still returns Ok(empty) rather than InvalidValidation).
+            val.raw_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF];
+            let acts = engine.peer_validation(102, val).unwrap();
+            assert!(acts.is_empty());
+        }
+
+        let tracker = engine.validation_tracker();
+        assert!(tracker.current_validations().is_empty());
+        assert_eq!(tracker.by_ledger_len(), 0);
+        assert_eq!(tracker.by_seq_len(), 0);
+        assert_eq!(tracker.seq_enforcers_len(), 0);
     }
 }

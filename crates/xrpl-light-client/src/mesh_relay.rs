@@ -72,6 +72,15 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum wall-clock time allowed for a single mesh RPC command.
 const WS_CMD_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Per-connection sliding window for mesh WebSocket command rate limiting.
+const WS_CMD_RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Maximum commands accepted per WebSocket connection within [`WS_CMD_RATE_WINDOW`].
+const WS_CMD_RATE_MAX: usize = 120;
+
+/// Maximum malformed WebSocket frames (oversized, invalid JSON, binary) before closing.
+const WS_MAX_BAD_FRAMES: usize = 10;
+
 /// CLI configuration for `--join-mesh` relay serving.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshConfig {
@@ -314,7 +323,7 @@ fn is_proof_method(method: &str) -> bool {
 }
 
 fn is_mesh_local_only_method(method: &str) -> bool {
-    method == "tx_set"
+    matches!(method, "tx_set" | "verify_witness")
 }
 
 fn mesh_local_only_error(method: &str) -> Value {
@@ -945,20 +954,71 @@ async fn mesh_ready_handler(State(relay): State<MeshRelayState>) -> Response {
     )
 }
 
+fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// Returns true if `ip` lies in the RFC 2544 benchmark testing range (`198.18.0.0/15`).
+fn is_rfc2544_benchmark_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn is_valid_forwarded_client_ip(ip: IpAddr) -> bool {
+    let canon = ip.to_canonical();
+    !canon.is_unspecified() && !is_rfc2544_benchmark_ip(canon)
+}
+
+/// Returns the header string only when `name` appears exactly once (`count == 1`).
+fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut vals = headers.get_all(name).iter();
+    let first = vals.next()?;
+    if vals.next().is_some() {
+        return None;
+    }
+    first.to_str().ok()
+}
+
 fn extract_client_ip(headers: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next().map(str::trim) {
-            if let Ok(ip) = first.parse::<IpAddr>() {
-                return Some(ip);
+    let peer_ip = peer.map(|ConnectInfo(addr)| addr.ip().to_canonical())?;
+    if !is_trusted_proxy_ip(peer_ip) {
+        return Some(peer_ip);
+    }
+    if let Some(cf_ip) = single_header_str(headers, "cf-connecting-ip") {
+        if let Ok(ip) = cf_ip.trim().parse::<IpAddr>() {
+            let canon = ip.to_canonical();
+            if is_valid_forwarded_client_ip(canon) {
+                return Some(canon);
             }
         }
     }
-    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        if let Ok(ip) = xri.trim().parse::<IpAddr>() {
-            return Some(ip);
+    if let Some(xff) = single_header_str(headers, "x-forwarded-for") {
+        for part in xff.rsplit(',').map(str::trim) {
+            if let Ok(ip) = part.parse::<IpAddr>() {
+                let canon = ip.to_canonical();
+                if !is_trusted_proxy_ip(canon) && is_valid_forwarded_client_ip(canon) {
+                    return Some(canon);
+                }
+            }
         }
     }
-    peer.map(|ConnectInfo(addr)| addr.ip())
+    if let Some(xri) = single_header_str(headers, "x-real-ip") {
+        if let Ok(ip) = xri.trim().parse::<IpAddr>() {
+            let canon = ip.to_canonical();
+            if is_valid_forwarded_client_ip(canon) {
+                return Some(canon);
+            }
+        }
+    }
+    Some(peer_ip)
 }
 
 async fn mesh_http_rpc_handler(
@@ -1074,6 +1134,37 @@ async fn send_ws_timed(socket: &mut WebSocket, msg: Message) -> bool {
     )
 }
 
+struct WsConnRateLimiter {
+    window: Duration,
+    max_cmds: usize,
+    timestamps: VecDeque<Instant>,
+}
+
+impl WsConnRateLimiter {
+    fn new(window: Duration, max_cmds: usize) -> Self {
+        Self {
+            window,
+            max_cmds,
+            timestamps: VecDeque::with_capacity(max_cmds.min(256)),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        while let Some(&oldest) = self.timestamps.front() {
+            if now.saturating_duration_since(oldest) >= self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps.len() >= self.max_cmds {
+            return false;
+        }
+        self.timestamps.push_back(now);
+        true
+    }
+}
+
 async fn handle_mesh_ws_connection(
     mut socket: WebSocket,
     state: Arc<ClientState>,
@@ -1085,6 +1176,8 @@ async fn handle_mesh_ws_connection(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_interval.tick().await;
     let mut last_activity = Instant::now();
+    let mut cmd_rate_limiter = WsConnRateLimiter::new(WS_CMD_RATE_WINDOW, WS_CMD_RATE_MAX);
+    let mut bad_frames: usize = 0;
 
     debug!("mesh WebSocket client connected");
 
@@ -1136,9 +1229,15 @@ async fn handle_mesh_ws_connection(
                     Message::Text(text) => {
                         let cmd_started = Instant::now();
                         if text.len() > MAX_MESH_MESSAGE_BYTES {
+                            bad_frames += 1;
                             metrics.record_rpc("", false, cmd_started.elapsed().as_millis() as u64);
                             let err = ws_error_frame(None, "invalidRequest", "message exceeds 256 KiB limit");
                             if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
+                                break;
+                            }
+                            if bad_frames >= WS_MAX_BAD_FRAMES {
+                                debug!("closing mesh WebSocket client after repeated malformed frames");
+                                let _ = send_ws_timed(&mut socket, Message::Close(None)).await;
                                 break;
                             }
                             continue;
@@ -1146,9 +1245,15 @@ async fn handle_mesh_ws_connection(
                         let req: Value = match serde_json::from_str(&text) {
                             Ok(v) => v,
                             Err(e) => {
+                                bad_frames += 1;
                                 metrics.record_rpc("", false, cmd_started.elapsed().as_millis() as u64);
                                 let err = ws_error_frame(None, "jsonInvalid", &format!("invalid JSON: {e}"));
                                 if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
+                                    break;
+                                }
+                                if bad_frames >= WS_MAX_BAD_FRAMES {
+                                    debug!("closing mesh WebSocket client after repeated malformed frames");
+                                    let _ = send_ws_timed(&mut socket, Message::Close(None)).await;
                                     break;
                                 }
                                 continue;
@@ -1160,6 +1265,19 @@ async fn handle_mesh_ws_connection(
                             .or_else(|| req.get("method"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
+
+                        if !cmd_rate_limiter.allow(cmd_started) {
+                            metrics.record_rpc(command, false, cmd_started.elapsed().as_millis() as u64);
+                            let err = ws_error_frame(
+                                id,
+                                "tooBusy",
+                                "per-connection WebSocket command rate limit exceeded",
+                            );
+                            if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
+                                break;
+                            }
+                            continue;
+                        }
 
                         state.rpc_requests.fetch_add(1, Ordering::Relaxed);
                         let inner_res = match command {
@@ -1205,9 +1323,15 @@ async fn handle_mesh_ws_connection(
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
                     Message::Binary(_) => {
+                        bad_frames += 1;
                         metrics.record_rpc("", false, 0);
                         let err = ws_error_frame(None, "invalidRequest", "binary WebSocket frames not supported");
                         if !send_ws_timed(&mut socket, Message::Text(err.to_string())).await {
+                            break;
+                        }
+                        if bad_frames >= WS_MAX_BAD_FRAMES {
+                            debug!("closing mesh WebSocket client after repeated malformed frames");
+                            let _ = send_ws_timed(&mut socket, Message::Close(None)).await;
                             break;
                         }
                     }
@@ -1509,5 +1633,68 @@ mod tests {
         assert!(err.contains("failed to bind"), "unexpected err: {err}");
         assert!(!conflict_metrics.is_serving());
         drop(occupied);
+    }
+
+    #[test]
+    fn mesh_local_only_methods_include_tx_set_and_verify_witness() {
+        assert!(is_mesh_local_only_method("tx_set"));
+        assert!(is_mesh_local_only_method("verify_witness"));
+        assert!(!is_mesh_local_only_method("account_info"));
+    }
+
+    #[test]
+    fn extract_client_ip_rejects_duplicate_headers_and_rfc2544_synthetic_ips() {
+        let proxy = Some(ConnectInfo("127.0.0.1:12345".parse::<SocketAddr>().unwrap()));
+        let proxy_ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Single valid cf-connecting-ip is accepted.
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", "203.0.113.5".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&h, proxy),
+            Some("203.0.113.5".parse().unwrap())
+        );
+
+        // Duplicate cf-connecting-ip / x-forwarded-for / x-real-ip headers are rejected.
+        for name in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
+            let mut dup = HeaderMap::new();
+            dup.append(name, "203.0.113.1".parse().unwrap());
+            dup.append(name, "203.0.113.2".parse().unwrap());
+            assert_eq!(
+                extract_client_ip(&dup, proxy),
+                Some(proxy_ip),
+                "duplicate {name} must be rejected"
+            );
+        }
+
+        // RFC 2544 synthetic benchmark IPs (198.18.0.0/15 and IPv4-mapped IPv6) are rejected.
+        for synthetic in ["198.18.0.1", "198.19.255.254", "::ffff:198.18.1.2"] {
+            for name in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
+                let mut h = HeaderMap::new();
+                h.insert(name, synthetic.parse().unwrap());
+                assert_eq!(
+                    extract_client_ip(&h, proxy),
+                    Some(proxy_ip),
+                    "RFC 2544 IP {synthetic} in {name} must be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ws_conn_rate_limiter_enforces_sliding_window() {
+        let mut limiter = WsConnRateLimiter::new(WS_CMD_RATE_WINDOW, WS_CMD_RATE_MAX);
+        let t0 = Instant::now();
+        for _ in 0..WS_CMD_RATE_MAX {
+            assert!(limiter.allow(t0));
+        }
+        assert!(
+            !limiter.allow(t0 + Duration::from_secs(5)),
+            "121st command within 10s window must be rejected"
+        );
+        assert!(
+            limiter.allow(t0 + WS_CMD_RATE_WINDOW),
+            "command after 10s window elapses must be allowed"
+        );
     }
 }

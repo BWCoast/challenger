@@ -451,11 +451,20 @@ fn commit_flat_locked(
         count
     } else {
         let changes: Vec<([u8; 32], Option<Vec<u8>>)> = match parent {
-            Some(p) if p.root_hash() == flat.root_hash() => p
-                .diff(state)
-                .into_iter()
-                .map(|item| (item.key, item.new_data))
-                .collect(),
+            Some(p) if p.root_hash() == flat.root_hash() => match p.try_diff(state) {
+                Ok(items) => items
+                    .into_iter()
+                    .map(|item| (item.key, item.new_data))
+                    .collect(),
+                Err(err) => {
+                    tracing::debug!(
+                        seq,
+                        error = %err,
+                        "SHAMap::try_diff failed on pruned/incomplete map; falling back to FlatState::diff_to_shamap"
+                    );
+                    flat.diff_to_shamap(state).map_err(flat_err)?
+                }
+            },
             _ => flat.diff_to_shamap(state).map_err(flat_err)?,
         };
         let count = changes.len();
@@ -2843,3 +2852,100 @@ fn format_seq_range(start: u32, end: u32) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod h8_tests {
+    use super::*;
+    use xrpl_shamap::SHAMapNodeID;
+
+    #[test]
+    fn commit_flat_locked_handles_pruned_state_without_panicking() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrpl-validator-h8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cfg = FlatStateConfig::new(&dir);
+        cfg.sync = xrpl_bonneville::SyncMode::Never;
+        let mut flat = FlatState::create(cfg).unwrap();
+
+        let k1 = [0x10u8; 32];
+        let k2 = [0x20u8; 32];
+        let v1 = vec![0xAAu8; 32];
+        let v2 = vec![0xBBu8; 32];
+        let v1_next = vec![0xCCu8; 32];
+
+        let mut parent = SHAMap::new(SHAMapKind::State);
+        parent.insert(k1, v1.clone()).unwrap();
+        parent.insert(k2, v2.clone()).unwrap();
+        let mut child_full = parent.clone();
+        parent.set_immutable();
+
+        let mut h1 = LedgerHeader::default();
+        h1.ledger_seq = 1;
+        h1.account_hash = parent.root_hash();
+        h1.update_hash();
+        flat.apply_ledger(1, &h1.encode_raw(false), &[(k1, Some(v1)), (k2, Some(v2))])
+            .unwrap();
+
+        child_full.update(k1, v1_next.clone()).unwrap();
+        child_full.set_immutable();
+
+        // Build a pruned-base parent SHAMap (only root installed, branches Unloaded),
+        // matching `flat.root_hash()`. `try_diff` returns Err where `diff()` panicked,
+        // and `commit_flat_locked` falls back to `flat.diff_to_shamap(&child_full)`.
+        let mut parent_pruned = SHAMap::new_syncing(SHAMapKind::State, parent.root_hash());
+        let p_nodes = parent
+            .get_node_fat(&SHAMapNodeID::root(), 64, true)
+            .unwrap();
+        for (id, bytes) in &p_nodes {
+            if id.is_root() {
+                parent_pruned.add_root_node_wire(bytes).unwrap();
+            }
+        }
+        assert!(!parent_pruned.is_complete());
+        assert!(parent_pruned.try_diff(&child_full).is_err());
+
+        let mut h2 = LedgerHeader::default();
+        h2.ledger_seq = 2;
+        h2.parent_hash = h1.hash;
+        h2.account_hash = child_full.root_hash();
+        h2.update_hash();
+
+        let flat_lock = Mutex::new(flat);
+        let metrics = StorageMetrics::default();
+        assert!(
+            commit_flat_locked(&flat_lock, &h2, Some(&parent_pruned), &child_full, &metrics, false)
+                .unwrap()
+        );
+        let guard = flat_lock.lock().unwrap();
+        assert_eq!(guard.latest_seq(), 2);
+        assert_eq!(guard.root_hash(), child_full.root_hash());
+        assert_eq!(guard.get(&k1).unwrap().as_deref(), Some(v1_next.as_slice()));
+
+        // Mismatched unloaded subtree on `state` returns a recoverable Err instead of panicking.
+        let mut bad_pruned = SHAMap::new_syncing(SHAMapKind::State, parent.root_hash());
+        for (id, bytes) in &p_nodes {
+            if id.is_root() {
+                bad_pruned.add_root_node_wire(bytes).unwrap();
+            }
+        }
+        let mut h3 = LedgerHeader::default();
+        h3.ledger_seq = 3;
+        h3.parent_hash = h2.hash;
+        h3.account_hash = parent.root_hash();
+        h3.update_hash();
+        drop(guard);
+        assert!(
+            commit_flat_locked(&flat_lock, &h3, Some(&child_full), &bad_pruned, &metrics, false)
+                .is_err()
+        );
+
+        drop(flat_lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

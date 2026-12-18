@@ -19,6 +19,36 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serves Streamable HTTP MCP + OpenAPI 3.1 on `bind_addr`.
 pub async fn serve_http(bind_addr: SocketAddr, server: McpServer) -> std::io::Result<()> {
+    let env_token = std::env::var("CHALLENGER_MCP_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let has_auth_token = server.auth_token().is_some() || env_token.is_some();
+    let allow_unauth_nonloopback = std::env::var("CHALLENGER_MCP_ALLOW_UNAUTH_NONLOOPBACK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !bind_addr.ip().is_loopback() && !has_auth_token {
+        if !allow_unauth_nonloopback {
+            tracing::error!(
+                addr = %bind_addr,
+                "refusing to bind challenger-mcp HTTP server to non-loopback address without auth token (set --auth-token / CHALLENGER_MCP_AUTH_TOKEN, or CHALLENGER_MCP_ALLOW_UNAUTH_NONLOOPBACK=1 to override)"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing non-loopback HTTP bind without auth token (set CHALLENGER_MCP_AUTH_TOKEN or CHALLENGER_MCP_ALLOW_UNAUTH_NONLOOPBACK=1)",
+            ));
+        }
+        tracing::warn!(
+            addr = %bind_addr,
+            "SECURITY WARNING: challenger-mcp HTTP server bound to non-loopback address WITHOUT auth token"
+        );
+    } else if !has_auth_token {
+        tracing::warn!(
+            addr = %bind_addr,
+            "challenger-mcp HTTP server starting without Bearer auth token (loopback-only)"
+        );
+    }
+
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     tracing::info!(addr = %local_addr, "challenger-mcp HTTP server listening");
@@ -276,6 +306,9 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ReadOutcom
                     }
                     content_type = Some(v.to_owned());
                 } else if k.eq_ignore_ascii_case("authorization") {
+                    if authorization.is_some() {
+                        return Ok(ReadOutcome::BadRequest("duplicate Authorization"));
+                    }
                     authorization = Some(v.to_owned());
                 }
             }
@@ -299,12 +332,13 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<ReadOutcom
     while buf.len() < target_len {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            break;
+            return Ok(ReadOutcome::BadRequest(
+                "truncated request body (EOF before Content-Length)",
+            ));
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    let body_end = buf.len().min(target_len);
-    let body = buf[body_start..body_end].to_vec();
+    let body = buf[body_start..target_len].to_vec();
     Ok(ReadOutcome::Request {
         method,
         path,
@@ -562,7 +596,26 @@ async fn handle_conn(
             let args: Value = if body.is_empty() {
                 json!({})
             } else {
-                serde_json::from_slice(body).unwrap_or_else(|_| json!({}))
+                match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let bytes = serde_json::to_vec(&json!({
+                            "error": "bad_request",
+                            "message": format!("malformed JSON body: {e}")
+                        }))
+                        .unwrap_or_default();
+                        write_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            "application/json; charset=utf-8",
+                            allowed_origin,
+                            &bytes,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
             };
             match server.call_tool(tool_name, &args).await {
                 Ok(data) => {
@@ -730,4 +783,80 @@ async fn write_response(
     })
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn http_rejects_duplicate_auth_truncated_body_malformed_tools_json_and_unauth_nonloopback() {
+        let nonloopback: SocketAddr = "192.0.2.1:0".parse().unwrap();
+        if std::env::var_os("CHALLENGER_MCP_AUTH_TOKEN").is_none()
+            && std::env::var_os("CHALLENGER_MCP_ALLOW_UNAUTH_NONLOOPBACK").is_none()
+        {
+            let err = serve_http(
+                nonloopback,
+                McpServer::new(None, "https://challenger.lukejudges.com".into()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into())
+            .with_auth_token(Some("tok-123".into()));
+        let handle = tokio::spawn(serve_http(addr, srv));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        async fn send_half_close(addr: SocketAddr, raw: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8(out).unwrap()
+        }
+
+        // 1. Duplicate Authorization header -> 400
+        let r_dup_auth = send_half_close(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nAuthorization: Bearer tok-123\r\nAuthorization: Bearer other\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(r_dup_auth.starts_with("HTTP/1.1 400"), "{r_dup_auth}");
+
+        // 2. Truncated body (EOF before Content-Length) -> 400
+        let r_trunc = send_half_close(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nAuthorization: Bearer tok-123\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{{\"a\":1}}",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(r_trunc.starts_with("HTTP/1.1 400"), "{r_trunc}");
+
+        // 3. Malformed JSON in POST /tools/<name> -> 400 (not 200 with {})
+        let bad_json = "{not-valid-json";
+        let r_bad_json = send_half_close(
+            addr,
+            &format!(
+                "POST /tools/xrpl_mesh_join_guide HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nAuthorization: Bearer tok-123\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_json}",
+                addr.port(),
+                bad_json.len()
+            ),
+        )
+        .await;
+        assert!(r_bad_json.starts_with("HTTP/1.1 400"), "{r_bad_json}");
+
+        handle.abort();
+    }
 }

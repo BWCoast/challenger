@@ -28,12 +28,11 @@ pub const MAX_PING_MESSAGE_SIZE: usize = 1_024;
 #[must_use]
 pub const fn max_payload_len(msg_type: MessageType) -> usize {
     match msg_type {
-        MessageType::MtPing => MAX_PING_MESSAGE_SIZE,
+        MessageType::MtPing | MessageType::MtReplayDeltaReq => MAX_PING_MESSAGE_SIZE,
         MessageType::MtLedgerData
         | MessageType::MtTransactions
         | MessageType::MtGetObjects
-        | MessageType::MtReplayDeltaReq
-        | MessageType::MtReplayDeltaResponse => MAX_MESSAGE_SIZE,
+        | MessageType::MtReplayDeltaResponse => 16 * 1024 * 1024,
         MessageType::MtManifests
         | MessageType::MtValidatorListCollection
         | MessageType::MtTransaction
@@ -461,9 +460,13 @@ mod tests {
     #[test]
     fn per_message_type_payload_limits_enforced() {
         assert_eq!(max_payload_len(MessageType::MtPing), 1_024);
+        assert_eq!(max_payload_len(MessageType::MtReplayDeltaReq), 1_024);
         assert_eq!(max_payload_len(MessageType::MtValidation), 64 * 1024);
         assert_eq!(max_payload_len(MessageType::MtTransaction), 1024 * 1024);
-        assert_eq!(max_payload_len(MessageType::MtLedgerData), MAX_MESSAGE_SIZE);
+        assert_eq!(
+            max_payload_len(MessageType::MtLedgerData),
+            16 * 1024 * 1024
+        );
         assert_eq!(max_payload_len(MessageType::Unknown(999)), 64 * 1024);
 
         // Header claiming 64 KiB + 1 for MtValidation rejected before buffering body

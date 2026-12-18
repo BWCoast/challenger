@@ -562,10 +562,10 @@ impl Transactor for AMMWithdraw {
                     .tx
                     .get_amount(&sf::E_PRICE)
                     .ok_or(TxEngineError::MissingField("EPrice"))?;
-                let bal = if amt_min.issue() == bal1.issue() {
-                    bal1
+                let (bal, other_bal) = if amt_min.issue() == bal1.issue() {
+                    (bal1, bal2)
                 } else {
-                    bal2
+                    (bal2, bal1)
                 };
                 let b_num = Number::from_amount(&bal);
                 let lpt_num = Number::from_amount(&lpt_bal);
@@ -587,6 +587,9 @@ impl Transactor for AMMWithdraw {
                 if tok_calc.is_zero() || tok_calc.is_negative() || tok_calc > lp_holds {
                     return Ok(TER::TecAmmInvalidTokens);
                 }
+                if tok_calc == lpt_bal && !other_bal.is_zero() {
+                    return Ok(TER::TecAmmBalance);
+                }
                 let a_out = get_rounded_asset_cb(
                     &rules,
                     || Ok(Number::from_amount(&tok_calc) / ep_num),
@@ -594,6 +597,9 @@ impl Transactor for AMMWithdraw {
                     |rm| Number::from_amount(&tok_calc).div_round(ep_num, rm),
                     IsDeposit::No,
                 )?;
+                if a_out > bal {
+                    return Ok(TER::TecAmmBalance);
+                }
                 if !amt_min.is_zero() && a_out < amt_min {
                     return Ok(TER::TecAmmFailed);
                 }

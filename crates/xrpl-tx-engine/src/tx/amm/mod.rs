@@ -844,6 +844,9 @@ pub(crate) fn delete_amm_account(
 
     for (_k, sle_rs) in to_delete_rs {
         if sle_rs.is_flag(LSF_AMM_NODE) {
+            if !sle_rs.get_amount(&sf::BALANCE).is_none_or(|b| b.is_zero()) {
+                return Ok(TER::TecAmmNotEmpty);
+            }
             let low = sle_rs
                 .get_amount(&sf::LOW_LIMIT)
                 .and_then(|a| match a.issue() {
@@ -895,6 +898,14 @@ pub(crate) fn delete_amm_account(
         let _ = adjust_owner_count(view, &amm_acct, -1)?;
     }
 
+    // Verify AMM pseudo-account has zero XRP balance before deleting AMM & AccountRoot
+    let acct_kl = Keylet::account(&amm_acct);
+    if let Some(acct_sle) = view.peek(&acct_kl)? {
+        if !acct_sle.get_amount(&sf::BALANCE).is_none_or(|b| b.is_zero()) {
+            return Ok(TER::TecAmmNotEmpty);
+        }
+    }
+
     // Remove ltAMM from amm_acct ownerDir
     let amm_node = amm_sle.get_u64(&sf::OWNER_NODE).unwrap_or(0);
     let _ = owner_dir_remove(view, &amm_acct, amm_node, &amm_keylet.key, false)?;
@@ -907,7 +918,6 @@ pub(crate) fn delete_amm_account(
     view.erase(amm_keylet.key, fresh_amm)?;
 
     // Erase AMM pseudo-account AccountRoot
-    let acct_kl = Keylet::account(&amm_acct);
     if let Some(acct_sle) = view.peek(&acct_kl)? {
         view.erase(acct_kl.key, acct_sle)?;
     }

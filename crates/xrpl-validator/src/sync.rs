@@ -1118,14 +1118,15 @@ impl SyncEngine {
     ) {
         // Pause historical backfill while catching up to the live network tip so
         // peer slots and the single resident tree stay dedicated to consensus.
-        if self
-            .peer_ledger_seqs
-            .values()
-            .copied()
-            .max()
-            .is_some_and(|peer_tip| tip.ledger_seq.saturating_add(1) < peer_tip)
-        {
-            return;
+        // Use the lower median of peer-reported sequences rather than max so a
+        // single untrusted peer reporting `u32::MAX` cannot halt ancestor backfill.
+        if !self.peer_ledger_seqs.is_empty() {
+            let mut seqs: Vec<u32> = self.peer_ledger_seqs.values().copied().collect();
+            seqs.sort_unstable();
+            let peer_tip = seqs[(seqs.len() - 1) / 2];
+            if tip.ledger_seq.saturating_add(1) < peer_tip {
+                return;
+            }
         }
         let min_backfill_seq = if ledger_mgr.uses_bonneville_only_state() {
             tip.ledger_seq.saturating_sub(256)
@@ -1276,22 +1277,30 @@ impl SyncEngine {
                         return Ok(None);
                     }
                 };
-                if let Some(expected_seq) = self
+                if let Some((expected_seq, is_backfill)) = self
                     .pending_ledgers
                     .get(&hash)
-                    .and_then(|entry| entry.ledger_seq)
+                    .and_then(|entry| entry.ledger_seq.map(|seq| (seq, entry.is_backfill)))
                 {
                     if expected_seq != 0 && expected_seq != header.ledger_seq {
-                        warn!(
+                        if is_backfill {
+                            warn!(
+                                %hash,
+                                expected_seq,
+                                got_seq = header.ledger_seq,
+                                "ignoring LiBase response with mismatched ledger_seq"
+                            );
+                            self.stalled_peers.insert(peer_id, now_ms);
+                            self.peer_model.record_reply(peer_id, 100, 0, 1, true, false);
+                            self.send_base_request(hash, now_ms, overlay).await;
+                            return Ok(None);
+                        }
+                        debug!(
                             %hash,
-                            expected_seq,
-                            got_seq = header.ledger_seq,
-                            "ignoring LiBase response with mismatched ledger_seq"
+                            hint_seq = expected_seq,
+                            verified_seq = header.ledger_seq,
+                            "accepting LWR0-verified LiBase header despite mismatched non-backfill ledger_seq hint"
                         );
-                        self.stalled_peers.insert(peer_id, now_ms);
-                        self.peer_model.record_reply(peer_id, 100, 0, 1, true, false);
-                        self.send_base_request(hash, now_ms, overlay).await;
-                        return Ok(None);
                     }
                 }
                 self.stalled_peers.remove(&peer_id);
@@ -4703,5 +4712,154 @@ mod tests {
             !sync.no_ledger_peers.contains_key(&10),
             "clear_slots_for_acq must clean up no_ledger_peers"
         );
+    }
+
+    #[tokio::test]
+    async fn spoofed_acquire_ledger_seq_hint_does_not_reject_verified_header_or_penalize_peer() {
+        let mut src = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("src genesis");
+        let genesis = src.lcl_snapshot().unwrap().header;
+        let hdr2 = src
+            .close_ledger(&CloseLedgerRequest {
+                parent_header: genesis,
+                tx_set: TxSet::new(),
+                ordered_txs: Vec::new(),
+                close_time: 120,
+                close_time_agreed: true,
+                close_time_resolution: 10,
+                consensus_fail: false,
+            })
+            .unwrap();
+        let snap2 = src.get_snapshot(&hdr2.hash256()).unwrap().unwrap();
+        let hash2 = hdr2.hash256();
+
+        let mut dst = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("dst genesis");
+        let (pk, sk) = Seed::from_passphrase("spoofed-seq-hint-node")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, _rx) =
+            OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+        let mut sync = SyncEngine::new();
+        let honest_peer = PeerId(42);
+        let untouched_peer = PeerId(43);
+
+        // Start a non-backfill AcquireLedger with a spoofed u32::MAX sequence hint.
+        sync.start_acquire_ledger(hash2, Some(u32::MAX), 100, &dst, &overlay)
+            .await;
+
+        let cookie = sync.alloc_cookie();
+        sync.base_slots.insert(
+            honest_peer,
+            PeerSlot {
+                request: cookie,
+                hash: hash2,
+                kind: PeerSlotKind::Base,
+                sent_ms: 100,
+                state: PeerSlotState::Sent,
+            },
+        );
+        let reply = TMLedgerData::from_ledger_base(
+            &snap2.header,
+            Some(&snap2.state_map),
+            Some(&snap2.tx_map),
+            Some(cookie),
+        )
+        .unwrap();
+
+        sync.handle_ledger_data(honest_peer, reply, 110, &mut dst, &overlay)
+            .await
+            .unwrap();
+
+        // The LWR\0-verified header must be accepted with its authenticated ledger_seq (2).
+        let entry = sync
+            .pending_ledgers
+            .get(&hash2)
+            .expect("pending ledger entry");
+        assert_eq!(entry.ledger_seq, Some(2));
+        assert!(
+            matches!(entry.stage, LedgerSyncStage::Active { .. }),
+            "expected verified header to advance sync to Active, got {:?}",
+            entry.stage
+        );
+
+        // The honest peer must not be stalled, backed off, or marked toxic.
+        assert!(
+            !sync.stalled_peers.contains_key(&honest_peer),
+            "honest peer must not be marked stalled"
+        );
+        assert!(
+            !sync.peer_model.is_backed_off(honest_peer, 110),
+            "honest peer must not be penalized or backed off"
+        );
+        let ctx = PeerContext {
+            overlay_rtt_ms: 10,
+            seq_lag: 0.0,
+            stalled: false,
+            is_backfill: false,
+        };
+        assert!(
+            sync.peer_model.score(honest_peer, ctx) >= sync.peer_model.score(untouched_peer, ctx),
+            "honest peer score must not be degraded or marked toxic"
+        );
+
+        overlay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn single_u32_max_peer_status_does_not_pause_backfill_when_honest_peers_at_tip() {
+        let mut src = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("src genesis");
+        let mut headers = vec![src.lcl_snapshot().unwrap().header];
+        for seq in 2..=5u32 {
+            let hdr = src
+                .close_ledger(&CloseLedgerRequest {
+                    parent_header: headers.last().unwrap().clone(),
+                    tx_set: TxSet::new(),
+                    ordered_txs: Vec::new(),
+                    close_time: 100 + seq * 10,
+                    close_time_agreed: true,
+                    close_time_resolution: 10,
+                    consensus_fail: false,
+                })
+                .unwrap();
+            headers.push(hdr);
+        }
+
+        let mut dst = LedgerManager::new_in_memory_genesis(&[], FeeSettings::default(), None)
+            .expect("dst genesis");
+        let s5 = src.get_snapshot(&headers[4].hash256()).unwrap().unwrap();
+        dst.store_acquired_ledger(s5.header.clone(), s5.state_map, s5.tx_map)
+            .unwrap();
+        dst.mark_validated(s5.header.hash256(), 5).unwrap();
+
+        let (pk, sk) = Seed::from_passphrase("backfill-median-node")
+            .derive_node_keypair(KeyType::Secp256k1)
+            .unwrap();
+        let (overlay, _rx) =
+            OverlayManager::start(OverlayConfig::new(pk, sk, "127.0.0.1:0".parse().unwrap()))
+                .await
+                .unwrap();
+
+        let mut sync = SyncEngine::new();
+        // Honest peers are at tip (seq 5), while a single untrusted peer reports u32::MAX.
+        sync.peer_ledger_seqs.insert(PeerId(1), 5);
+        sync.peer_ledger_seqs.insert(PeerId(2), 5);
+        sync.peer_ledger_seqs.insert(PeerId(3), u32::MAX);
+
+        sync.backfill_missing_ancestors(&s5.header, 100, &dst, &overlay)
+            .await;
+
+        let h4 = headers[3].hash256();
+        assert!(
+            sync.pending_ledgers.contains_key(&h4),
+            "single u32::MAX peer must not pause ancestor backfill when honest peers are at tip"
+        );
+        assert_eq!(sync.pending_ledgers.get(&h4).unwrap().ledger_seq, Some(4));
+
+        overlay.shutdown().await;
     }
 }

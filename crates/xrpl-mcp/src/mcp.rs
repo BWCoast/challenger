@@ -152,7 +152,7 @@ impl McpServer {
             "xrpl_pay_prepare" => self.tool_pay_prepare(args).await,
             "xrpl_mesh_status" => crate::mesh::tool_mesh_status(args).await,
             "xrpl_mesh_relay_health" => crate::mesh::tool_mesh_relay_health(args).await,
-            "xrpl_mesh_join_guide" => Ok(crate::mesh::tool_mesh_join_guide(args)),
+            "xrpl_mesh_join_guide" => crate::mesh::tool_mesh_join_guide(args),
             "xrpl_submit_preflight" => {
                 crate::mesh::tool_submit_preflight(self.rpc.as_ref(), args).await
             }
@@ -408,25 +408,53 @@ impl McpServer {
 
     async fn tool_sandbox_create(&self, args: &Value) -> Result<Value, String> {
         let mut fund_accounts = Vec::new();
-        if let Some(arr) = args.get("fund_accounts").and_then(Value::as_array) {
-            if arr.len() > MAX_FUND_ACCOUNTS {
-                return Err(format!(
-                    "fund_accounts exceeds maximum of {MAX_FUND_ACCOUNTS} entries per create call"
-                ));
+        match args.get("fund_accounts") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(arr)) => {
+                if arr.len() > MAX_FUND_ACCOUNTS {
+                    return Err(format!(
+                        "fund_accounts exceeds maximum of {MAX_FUND_ACCOUNTS} entries per create call"
+                    ));
+                }
+                for (idx, item) in arr.iter().enumerate() {
+                    let Some(obj) = item.as_object() else {
+                        return Err(format!("fund_accounts[{idx}] must be a JSON object"));
+                    };
+                    let addr = match obj.get("account") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(_) => {
+                            return Err(format!("fund_accounts[{idx}].account must be a string"));
+                        }
+                    };
+                    let xrp = match obj.get("xrp") {
+                        None => 1000,
+                        Some(v) => {
+                            let amount = v.as_u64().ok_or_else(|| {
+                                format!(
+                                    "fund_accounts[{idx}].xrp must be a positive integer (>= 1)"
+                                )
+                            })?;
+                            if amount < 1 {
+                                return Err(format!(
+                                    "fund_accounts[{idx}].xrp must be at least 1"
+                                ));
+                            }
+                            amount
+                        }
+                    };
+                    fund_accounts.push((addr, xrp));
+                }
             }
-            for item in arr {
-                let addr = item
-                    .get("account")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let xrp = item.get("xrp").and_then(Value::as_u64).unwrap_or(1000);
-                fund_accounts.push((addr, xrp));
+            Some(_) => {
+                return Err("`fund_accounts` must be an array".to_owned());
             }
         }
-        let quantum = args
-            .get("quantum")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let quantum = match args.get("quantum") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("`quantum` must be a boolean".to_owned()),
+        };
         let tip = self.resolve_tip().await;
         let sandboxes = Arc::clone(&self.sandboxes);
         let rpc = self.rpc.clone();
@@ -2253,4 +2281,56 @@ pub fn build_explain_tx_output(hash: &str, res: Value) -> Value {
         "affected_node_count": meta.get("AffectedNodes").and_then(Value::as_array).map_or(0, Vec::len),
         "raw_tx": res,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sandbox_create_validates_xrp_and_argument_types() {
+        let srv = McpServer::new(None, "https://challenger.lukejudges.com".into());
+
+        for bad_xrp in [
+            json!("500"),
+            json!(-10),
+            json!(12.5),
+            json!(true),
+            json!(null),
+            json!(0),
+            json!({}),
+        ] {
+            let err = srv
+                .call_tool(
+                    "xrpl_sandbox_create",
+                    &json!({ "fund_accounts": [{ "xrp": bad_xrp }] }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("xrp"),
+                "expected xrp validation error, got: {err}"
+            );
+        }
+
+        // Omitting xrp still defaults cleanly to 1000 XRP.
+        let ok = srv
+            .call_tool("xrpl_sandbox_create", &json!({ "fund_accounts": [{}] }))
+            .await
+            .unwrap();
+        assert_eq!(ok["funded_accounts"][0]["funded_xrp"], 1000);
+
+        // Non-string account or non-array fund_accounts are rejected cleanly.
+        assert!(srv
+            .call_tool(
+                "xrpl_sandbox_create",
+                &json!({ "fund_accounts": [{ "account": 123 }] })
+            )
+            .await
+            .is_err());
+        assert!(srv
+            .call_tool("xrpl_sandbox_create", &json!({ "fund_accounts": "oops" }))
+            .await
+            .is_err());
+    }
 }

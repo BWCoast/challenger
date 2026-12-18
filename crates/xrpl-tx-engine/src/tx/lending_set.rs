@@ -386,7 +386,11 @@ fn n(value: u32) -> Number {
     Number::from_u64(u64::from(value))
 }
 
-fn payment_factor(rate: Number, remaining: u32, stabilized: bool) -> Result<Number, TxEngineError> {
+pub(crate) fn payment_factor(
+    rate: Number,
+    remaining: u32,
+    stabilized: bool,
+) -> Result<Number, TxEngineError> {
     let one = Number::ONE;
     let mut term = n(remaining).mul_round(rate, NEAR)?;
     let (mut raised, difference) = if stabilized && term < Number::new(1, -9)? {

@@ -3,7 +3,7 @@
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -157,7 +157,7 @@ impl ObjectStore {
     pub async fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<(), String> {
         match self {
             ObjectStore::Local(root) => {
-                let path = local_path(root, key);
+                let path = local_path(root, key)?;
                 if let Some(p) = path.parent() {
                     tokio::fs::create_dir_all(p).await.map_err(|e| e.to_string())?;
                 }
@@ -172,7 +172,7 @@ impl ObjectStore {
 
     pub async fn exists(&self, key: &str) -> Result<bool, String> {
         match self {
-            ObjectStore::Local(root) => Ok(local_path(root, key).exists()),
+            ObjectStore::Local(root) => Ok(local_path(root, key)?.exists()),
             ObjectStore::R2(c) => c.head_object(key).await,
         }
     }
@@ -180,7 +180,7 @@ impl ObjectStore {
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         match self {
             ObjectStore::Local(root) => {
-                let p = local_path(root, key);
+                let p = local_path(root, key)?;
                 if !p.exists() {
                     return Ok(None);
                 }
@@ -192,8 +192,30 @@ impl ObjectStore {
     }
 }
 
-fn local_path(root: &Path, key: &str) -> PathBuf {
-    root.join(key.trim_start_matches('/'))
+fn local_path(root: &Path, key: &str) -> Result<PathBuf, String> {
+    if key.is_empty() || key.contains('\0') || key.contains('\\') {
+        return Err(format!("invalid object key: {key:?}"));
+    }
+    let mut out = root.to_path_buf();
+    let mut has_normal = false;
+    for comp in Path::new(key).components() {
+        match comp {
+            Component::Normal(part) => {
+                out.push(part);
+                has_normal = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "invalid object key (disallowed path component): {key:?}"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!("invalid object key (no path components): {key:?}"));
+    }
+    Ok(out)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -247,5 +269,27 @@ mod tests {
         let (d2, dt2) = format_utc_timestamps(1709210096);
         assert_eq!(d2, "20240229");
         assert_eq!(dt2, "20240229T123456Z");
+    }
+
+    #[test]
+    fn local_path_rejects_traversal_and_special_chars() {
+        let root = Path::new("/tmp/archive-root");
+        assert_eq!(
+            local_path(root, "state_v3/manifest.json").unwrap(),
+            root.join("state_v3").join("manifest.json")
+        );
+        for bad in [
+            "../etc/passwd",
+            "state_v3/../../escape",
+            "/etc/passwd",
+            "a\\b",
+            "a\0b",
+            "",
+        ] {
+            assert!(
+                local_path(root, bad).is_err(),
+                "expected key {bad:?} to be rejected"
+            );
+        }
     }
 }

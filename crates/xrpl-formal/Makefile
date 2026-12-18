@@ -39,6 +39,8 @@ kani-fast:
 		kani_consensus::proof_seq_enforcer_try_advance_monotonic_never_expires \
 		kani_consensus::proof_round_close_time_aligned_and_idempotent \
 		kani_consensus::proof_proposal_seq_bow_out_absorbing \
+		kani_consensus::proof_negative_unl_quorum_prevents_byzantine_preemption \
+		kani_consensus::proof_validation_partial_and_negative_unl_never_preempt \
 		kani_dispute::proof_disputed_tx_vote_tally_no_double_count \
 		kani_dispute::proof_disputed_tx_unanimous_never_flips \
 		kani_dispute::proof_disputed_tx_avalanche_flip_requires_threshold \

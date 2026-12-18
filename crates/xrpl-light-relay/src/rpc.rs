@@ -2,6 +2,16 @@
 
 use super::*;
 
+pub(super) fn format_complete_ledgers(state: &AppState, seq: u32) -> String {
+    if seq == 0 {
+        "empty".to_owned()
+    } else if state.lakehouse.is_some() && seq >= 32_570 {
+        format!("32570-{seq}")
+    } else {
+        format!("{seq}")
+    }
+}
+
 async fn latest_quorum_ledger_info(state: &Arc<AppState>) -> Option<(Hash256, u32, Vec<u8>)> {
     let guard = state.recent_headers.read().await;
     let (h, seq, frame) = guard.back()?;
@@ -19,6 +29,15 @@ pub(super) async fn handle_rippled_rpc(
     state: &Arc<AppState>,
     client_ip: IpAddr,
     req: serde_json::Value,
+) -> (serde_json::Value, RpcBackend) {
+    handle_rippled_rpc_inner(state, client_ip, req, false).await
+}
+
+async fn handle_rippled_rpc_inner(
+    state: &Arc<AppState>,
+    client_ip: IpAddr,
+    req: serde_json::Value,
+    already_holds_hub_permit: bool,
 ) -> (serde_json::Value, RpcBackend) {
     let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
     let cmd = req.get("command").and_then(|c| c.as_str()).unwrap_or("");
@@ -67,7 +86,7 @@ pub(super) async fn handle_rippled_rpc(
                         "fee_ref": fees.fee_ref,
                         "reserve_base": fees.reserve_base,
                         "reserve_inc": fees.reserve_inc,
-                        "validated_ledgers": format!("{seq}"),
+                        "validated_ledgers": format_complete_ledgers(state, seq),
                     }));
                 }
             }
@@ -103,11 +122,7 @@ pub(super) async fn handle_rippled_rpc(
                 })
                 .unwrap_or((0, String::new(), 0));
             let network_id = state.config.network.network_id().unwrap_or(0);
-            let complete_ledgers = if seq > 0 {
-                format!("{seq}")
-            } else {
-                "empty".to_owned()
-            };
+            let complete_ledgers = format_complete_ledgers(state, seq);
             let server_state_str = if seq > 0 { "full" } else { "connected" };
             if cmd == "server_state" {
                 let fees = state
@@ -171,6 +186,49 @@ pub(super) async fn handle_rippled_rpc(
             }
         }
         "fee" => {
+            // Fast path: serve live Mainnet open-ledger fee & TxQ from our fallback hub
+            // (cached for 750ms) so wallets never underpay during fee escalation / congestion.
+            if let Some((ts, cached)) = state.live_fee_cache.read().await.as_ref() {
+                if ts.elapsed() < Duration::from_millis(750) {
+                    return ok(cached.clone());
+                }
+            }
+            if !state.config.rpc_fallbacks.is_empty() {
+                let http_body = serde_json::json!({ "method": "fee", "params": [{}] });
+                for url in &state.config.rpc_fallbacks {
+                    if let Ok(resp) = state
+                        .rpc_http
+                        .post(url)
+                        .timeout(Duration::from_millis(1500))
+                        .json(&http_body)
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Some(v) =
+                                read_bounded_rpc_json(resp, MAX_UPSTREAM_RPC_BODY_BYTES).await
+                            {
+                                if let Some(result) = v.get("result") {
+                                    let is_err = result
+                                        .get("status")
+                                        .and_then(|s| s.as_str())
+                                        == Some("error");
+                                    if !is_err && result.get("drops").is_some() {
+                                        let mut res = result.clone();
+                                        if let Some(obj) = res.as_object_mut() {
+                                            obj.remove("status");
+                                        }
+                                        *state.live_fee_cache.write().await =
+                                            Some((Instant::now(), res.clone()));
+                                        return ok(res);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let Some((h, seq, raw_hdr)) = latest_quorum_ledger_info(state).await else {
                 return err("noNetwork", "relay is syncing validated ledgers");
             };
@@ -264,7 +322,14 @@ pub(super) async fn handle_rippled_rpc(
             let is_historical = req.get("ledger_hash").is_some()
                 || req.get("ledger_index").is_some_and(|v| v.is_u64());
             if is_historical {
-                return proxy_rippled_rpc(state, cmd, &req, &id).await;
+                return proxy_rippled_rpc_inner(
+                    state,
+                    cmd,
+                    &req,
+                    &id,
+                    already_holds_hub_permit,
+                )
+                .await;
             }
             let Some(account) = req.get("account").and_then(|a| a.as_str()) else {
                 return err("invalidParams", "missing 'account' field");
@@ -294,13 +359,27 @@ pub(super) async fn handle_rippled_rpc(
                 } => (path_hex, ledger_header_hex),
                 ServerMsg::ProofRes { error: Some(e), .. } => {
                     if !state.config.rpc_fallbacks.is_empty() {
-                        return proxy_rippled_rpc(state, "account_info", &req, &id).await;
+                        return proxy_rippled_rpc_inner(
+                            state,
+                            "account_info",
+                            &req,
+                            &id,
+                            already_holds_hub_permit,
+                        )
+                        .await;
                     }
                     return err("internal", &e);
                 }
                 _ => {
                     if !state.config.rpc_fallbacks.is_empty() {
-                        return proxy_rippled_rpc(state, "account_info", &req, &id).await;
+                        return proxy_rippled_rpc_inner(
+                            state,
+                            "account_info",
+                            &req,
+                            &id,
+                            already_holds_hub_permit,
+                        )
+                        .await;
                     }
                     return err("internal", "unexpected proof response");
                 }
@@ -357,7 +436,14 @@ pub(super) async fn handle_rippled_rpc(
             // (e.g. tefPAST_SEQ, tesSUCCESS, tecUNFUNDED_PAYMENT). Standalone relays without their
             // own hub broadcast directly over XRPL P2P instead of proxying to third-party RPCs.
             if state.config.has_own_rpc_hub {
-                return proxy_rippled_rpc(state, "submit", &req, &id).await;
+                return proxy_rippled_rpc_inner(
+                    state,
+                    "submit",
+                    &req,
+                    &id,
+                    already_holds_hub_permit,
+                )
+                .await;
             }
             match handle_submit_tx(state, "rpc-submit".to_owned(), tx_blob.to_owned()).await {
                 ServerMsg::SubmitRes {
@@ -382,11 +468,11 @@ pub(super) async fn handle_rippled_rpc(
             if !state.check_submit_rate_limit(client_ip).await {
                 return err("slowDown", "submit rate limit exceeded");
             }
-            proxy_rippled_rpc(state, cmd, &req, &id).await
+            proxy_rippled_rpc_inner(state, cmd, &req, &id, already_holds_hub_permit).await
         }
         _ => {
             if is_allowed_public_rpc_method(cmd) {
-                proxy_rippled_rpc(state, cmd, &req, &id).await
+                proxy_rippled_rpc_inner(state, cmd, &req, &id, already_holds_hub_permit).await
             } else {
                 err(
                     "unknownCmd",
@@ -480,8 +566,8 @@ fn sanitize_forwarded_rpc_params(
             if k == "limit" {
                 if let Some(n) = v.as_u64() {
                     param_obj.insert(k.clone(), serde_json::json!(n.min(400)));
-                    continue;
                 }
+                continue;
             }
             param_obj.insert(k.clone(), v.clone());
         }
@@ -642,7 +728,7 @@ fn hub_read_cache_key(
                 .or_else(|| li.as_str().and_then(|s| s.parse::<u64>().ok()));
             let is_cacheable_seq = li
                 .as_str()
-                .is_some_and(|s| matches!(s, "validated" | "closed" | "current"))
+                .is_some_and(|s| matches!(s, "validated" | "closed"))
                 || numeric_seq.is_some_and(|n| n > 0 && n <= u64::from(tip_seq));
             if !is_cacheable_seq {
                 return None;
@@ -657,11 +743,15 @@ fn hub_read_cache_key(
         }
     }
     let canonical = serde_json::to_string(param_obj).ok()?;
-    if is_immutable_historical {
-        Some(format!("hist:{cmd}:{canonical}"))
+    let key = if is_immutable_historical {
+        format!("hist:{cmd}:{canonical}")
     } else {
-        Some(format!("{tip_seq}:{cmd}:{canonical}"))
+        format!("{tip_seq}:{cmd}:{canonical}")
+    };
+    if key.len() > 512 {
+        return None;
     }
+    Some(key)
 }
 
 fn is_hub_read_cache_fresh(key: &str, cached_seq: u32, ts: Instant, tip_seq: u32) -> bool {
@@ -744,11 +834,12 @@ async fn refresh_cheap_rpc_snapshot(state: &Arc<AppState>) -> Option<CheapRpcSna
     let base_fee_xrp = (fees.fee_base as f64) / 1_000_000.0;
     let res_base_xrp = (fees.reserve_base as f64) / 1_000_000.0;
     let res_inc_xrp = (fees.reserve_inc as f64) / 1_000_000.0;
+    let complete_ledgers = format_complete_ledgers(state, seq);
     let info_json = format!(
-        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"io_latency_ms\":1,\"load_factor\":1,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"age\":2,\"base_fee_xrp\":{base_fee_xrp},\"hash\":\"{hash_hex}\",\"reserve_base_xrp\":{res_base_xrp},\"reserve_inc_xrp\":{res_inc_xrp},\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}"
+        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{complete_ledgers}\",\"io_latency_ms\":1,\"load_factor\":1,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"age\":2,\"base_fee_xrp\":{base_fee_xrp},\"hash\":\"{hash_hex}\",\"reserve_base_xrp\":{res_base_xrp},\"reserve_inc_xrp\":{res_inc_xrp},\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}"
     );
     let state_json = format!(
-        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"io_latency_ms\":1,\"load_base\":256,\"load_factor\":256,\"load_factor_fee_escalation\":256,\"load_factor_fee_queue\":256,\"load_factor_fee_reference\":256,\"load_factor_server\":256,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"base_fee\":{},\"close_time\":{close_time},\"hash\":\"{hash_hex}\",\"reserve_base\":{},\"reserve_inc\":{},\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}",
+        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{complete_ledgers}\",\"io_latency_ms\":1,\"load_base\":256,\"load_factor\":256,\"load_factor_fee_escalation\":256,\"load_factor_fee_queue\":256,\"load_factor_fee_reference\":256,\"load_factor_server\":256,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"base_fee\":{},\"close_time\":{close_time},\"hash\":\"{hash_hex}\",\"reserve_base\":{},\"reserve_inc\":{},\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}",
         fees.fee_base, fees.reserve_base, fees.reserve_inc
     );
     let server_info = Arc::new(format!("{{\"info\":{info_json}}}"));
@@ -789,6 +880,9 @@ fn record_hot_hub_rpc(
         return;
     };
     let hot_key = format!("{cmd}:{canonical}");
+    if hot_key.len() > 512 {
+        return;
+    }
     if let Ok(mut map) = state.hot_hub_rpcs.lock() {
         let now = Instant::now();
         if map.len() >= 256 {
@@ -930,7 +1024,7 @@ async fn store_hub_read_cache(
             (tip_seq, Instant::now(), backend, Arc::clone(&raw)),
         );
     }
-    if let Some(waiters) = state
+    if let Some((_, waiters)) = state
         .hub_read_inflight
         .lock()
         .ok()
@@ -945,12 +1039,17 @@ async fn store_hub_read_cache(
 struct HubInflightGuard<'a> {
     state: &'a AppState,
     key: String,
+    generation: u64,
 }
 
 impl Drop for HubInflightGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut m) = self.state.hub_read_inflight.lock() {
-            m.remove(&self.key);
+            if m.get(&self.key)
+                .is_some_and(|(gen_id, _)| *gen_id == self.generation)
+            {
+                m.remove(&self.key);
+            }
         }
     }
 }
@@ -961,10 +1060,30 @@ pub(super) async fn proxy_rippled_rpc(
     ws_req: &serde_json::Value,
     id: &serde_json::Value,
 ) -> (serde_json::Value, RpcBackend) {
-    let tip_seq = latest_quorum_ledger_info(state)
+    proxy_rippled_rpc_inner(state, cmd, ws_req, id, false).await
+}
+
+async fn proxy_rippled_rpc_inner(
+    state: &Arc<AppState>,
+    cmd: &str,
+    ws_req: &serde_json::Value,
+    id: &serde_json::Value,
+    already_holds_hub_permit: bool,
+) -> (serde_json::Value, RpcBackend) {
+    let Some((_, tip_seq, _)) = latest_quorum_ledger_info(state)
         .await
-        .map(|(_, s, _)| s)
-        .unwrap_or(108_800_000);
+        .filter(|(_, s, _)| *s > 0)
+    else {
+        return (
+            serde_json::json!({
+                "id": id,
+                "status": "error",
+                "error": "noNetwork",
+                "error_message": "relay is syncing validated ledgers",
+            }),
+            RpcBackend::Relay,
+        );
+    };
 
     // 1) Direct R2 Lakehouse fast path for historical `ledger` (>1,000 ledgers behind tip)
     //    and explicitly historical `account_tx`.
@@ -1419,16 +1538,18 @@ pub(super) async fn proxy_rippled_rpc(
                 .hub_read_inflight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(waiters) = inflight.get_mut(key) {
+            if let Some((_, waiters)) = inflight.get_mut(key) {
                 let (tx, rx) = oneshot::channel();
                 waiters.push(tx);
                 Some(rx)
             } else {
-                inflight.insert(key.clone(), Vec::new());
+                let generation = state.hub_inflight_gen.fetch_add(1, Ordering::Relaxed);
+                inflight.insert(key.clone(), (generation, Vec::new()));
                 is_singleflight_leader = true;
                 _hub_inflight_guard = Some(HubInflightGuard {
                     state,
                     key: key.clone(),
+                    generation,
                 });
                 None
             }
@@ -1496,7 +1617,25 @@ pub(super) async fn proxy_rippled_rpc(
                     .or_else(|| ws_req.get("ledger_index"))
                     .and_then(|v| v.as_u64())
                     .and_then(|n| u32::try_from(n).ok());
+                let mut hub_saturated = false;
+                let hub_permit = if already_holds_hub_permit || state.config.rpc_fallbacks.is_empty()
+                {
+                    None
+                } else {
+                    match state.hub_rpc_sem.try_acquire() {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            hub_saturated = true;
+                            state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                            None
+                        }
+                    }
+                };
                 let hub_fut = async {
+                    let _permit = hub_permit;
+                    if hub_saturated {
+                        return None;
+                    }
                     for url in &state.config.rpc_fallbacks {
                         if let Ok(resp) = state.rpc_http.post(url).json(&http_body).send().await {
                             if resp.status().is_success() {
@@ -1555,6 +1694,17 @@ pub(super) async fn proxy_rippled_rpc(
                         }
                     }
                 }
+                if hub_saturated {
+                    return (
+                        serde_json::json!({
+                            "id": id,
+                            "status": "error",
+                            "error": "slowDown",
+                            "error_message": "relay busy; try again shortly",
+                        }),
+                        RpcBackend::Relay,
+                    );
+                }
                 return (
                     serde_json::json!({
                         "id": id,
@@ -1600,13 +1750,31 @@ pub(super) async fn proxy_rippled_rpc(
     let mut saw_503 = false;
     let mut hub_error_resp: Option<serde_json::Value> = None;
     for url in &state.config.rpc_fallbacks {
+        let _heavy_permit = if is_heavy_state_dump {
+            state.heavy_hub_sem.acquire().await.ok()
+        } else {
+            None
+        };
+        let _hub_permit = if already_holds_hub_permit {
+            None
+        } else {
+            match state.hub_rpc_sem.try_acquire() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                    return (
+                        serde_json::json!({
+                            "id": id,
+                            "status": "error",
+                            "error": "slowDown",
+                            "error_message": "relay busy; try again shortly",
+                        }),
+                        RpcBackend::Relay,
+                    );
+                }
+            }
+        };
         let send_res = {
-            let _heavy_permit = if is_heavy_state_dump {
-                state.heavy_hub_sem.acquire().await.ok()
-            } else {
-                None
-            };
-            let _hub_permit = state.hub_rpc_sem.acquire().await.ok();
             let mut attempt = state.rpc_http.post(url).json(&http_body).send().await;
             for backoff_ms in [50u64, 150u64] {
                 let retryable = match &attempt {
@@ -1621,6 +1789,8 @@ pub(super) async fn proxy_rippled_rpc(
             }
             attempt
         };
+        drop(_hub_permit);
+        drop(_heavy_permit);
         if let Ok(ref resp) = send_res {
             if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
                 saw_503 = true;
@@ -1960,13 +2130,7 @@ pub(super) async fn proxy_rippled_rpc(
         }
     }
 
-    if is_singleflight_leader {
-        if let Some(ref key) = hub_cache_key {
-            if let Ok(mut m) = state.hub_read_inflight.lock() {
-                m.remove(key);
-            }
-        }
-    }
+    drop(_hub_inflight_guard);
 
     if let Some(err_resp) = hub_error_resp {
         return (err_resp, RpcBackend::Hub);
@@ -2068,10 +2232,21 @@ pub(super) async fn http_rpc_handler(
     );
     ws_obj.insert("command".to_owned(), serde_json::json!(method));
 
+    let Ok(_hub_permit) = state.hub_rpc_sem.try_acquire() else {
+        state.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            resp_headers,
+            r#"{"result":{"status":"error","error":"slowDown","error_message":"relay busy; try again shortly"}}"#
+                .to_owned(),
+        )
+            .into_response();
+    };
+
     let ws_req = serde_json::Value::Object(ws_obj);
     let param_keys = extract_param_keys(&ws_req);
     let t0 = Instant::now();
-    let (res, backend) = handle_rippled_rpc(&state, client_ip, ws_req).await;
+    let (res, backend) = handle_rippled_rpc_inner(&state, client_ip, ws_req, true).await;
     let ok = res.get("status").and_then(|s| s.as_str()) == Some("success");
     let err_code = (!ok)
         .then(|| {
@@ -2195,5 +2370,22 @@ mod tests {
         assert_eq!(p_exact.ledger_min, None);
         assert_eq!(p_exact.ledger_max, Some(50_000_000));
         assert_eq!(p_exact.marker, Some((49_999_999, 7)));
+    }
+
+    #[test]
+    fn hub_read_cache_key_excludes_current_and_caps_length() {
+        let mut p_current = serde_json::Map::new();
+        p_current.insert("account".to_owned(), serde_json::json!("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"));
+        p_current.insert("ledger_index".to_owned(), serde_json::json!("current"));
+        assert_eq!(hub_read_cache_key("account_info", &p_current, 90_000_000), None);
+
+        let mut p_val = serde_json::Map::new();
+        p_val.insert("account".to_owned(), serde_json::json!("rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"));
+        p_val.insert("ledger_index".to_owned(), serde_json::json!("validated"));
+        assert!(hub_read_cache_key("account_info", &p_val, 90_000_000).is_some());
+
+        let mut p_giant = serde_json::Map::new();
+        p_giant.insert("junk".to_owned(), serde_json::json!("A".repeat(600)));
+        assert_eq!(hub_read_cache_key("account_info", &p_giant, 90_000_000), None);
     }
 }

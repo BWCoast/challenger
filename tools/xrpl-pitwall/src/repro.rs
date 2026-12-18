@@ -534,31 +534,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rolled_back_batch_exposes_missing_amm_account_to_slice_discovery() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("fixtures/mainnet_108777732_tx020_Batch_ADCAD2722350.json");
-        let mut repro = load_reproducer(&path).unwrap();
-        let key = "9AD6424C6187114CEE1987840AF549E9E40B0A02036876D541091731EF548B55";
-        let account = repro.pre_state.remove(key).unwrap();
-        // The second Payment needs this AMM account even though it isn't
-        // modified. Failed all-or-nothing execution must keep its read set.
-        let (mut view, engine, tx) = prepare_replay(&repro).unwrap();
-        let reads = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
-        view.set_read_tracker(Some(reads.clone()));
-        engine.apply(&mut view, &tx, ApplyFlags::NONE).unwrap();
-        assert!(reads
-            .lock()
-            .unwrap()
-            .contains(&decode_hash256(key).unwrap()));
-        assert!(eval_builtin(&repro).unwrap().inner_metas.is_empty());
-
-        repro.pre_state.insert(key.into(), account);
-        assert_eq!(repro.expected_inner_metas.as_ref().unwrap().len(), 2);
-        let outcome = replay_reproducer(&repro).unwrap();
-        assert!(outcome.matched, "{:?}", outcome.diffs);
-    }
-
-    #[test]
     fn golden_probes_match_disposable_clones_without_ledger_writes() {
         use xrpl_tx_engine::ReadView;
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");

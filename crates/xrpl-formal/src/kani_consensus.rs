@@ -9,7 +9,7 @@ use xrpl_consensus::dispute::DisputedTx;
 use xrpl_consensus::parms::{participants_needed, AvalancheState, ConsensusParms};
 use xrpl_consensus::proposal::{Proposal, SEQ_FINAL, SEQ_JOIN, SEQ_LEAVE};
 use xrpl_consensus::timing::{eff_close_time, get_next_ledger_time_resolution, round_close_time};
-use xrpl_consensus::validation::SeqEnforcer;
+use xrpl_consensus::validation::{calculate_quorum, SeqEnforcer};
 use xrpl_crypto::Hash256;
 
 /// Proves that `participants_needed(n, 80)` satisfies:
@@ -289,4 +289,197 @@ fn proof_proposal_seq_bow_out_absorbing() {
     assert_eq!(p.position, pos2);
     assert_eq!(p.close_time, ct2);
     assert_eq!(p.time_seen, t3);
+}
+
+/// Proves that live `calculate_quorum(n, n - disabled)` under XRPL Negative UNL bounds
+/// (`disabled <= (n - 1) / 4`, `5 * f < n`) strictly prevents `< 20%` Byzantine validators,
+/// disabled Negative-UNL validators, and partial (`!is_full`) validators from meeting
+/// preemption quorum without active honest full-validation support.
+#[kani::proof]
+fn proof_negative_unl_quorum_prevents_byzantine_preemption() {
+    let n: usize = kani::any();
+    let disabled: usize = kani::any();
+    let f: usize = kani::any();
+    kani::assume((5..=256).contains(&n));
+    kani::assume(disabled <= (n - 1) / 4);
+    kani::assume(f <= n && 5 * f < n);
+
+    let q = calculate_quorum(n, n - disabled);
+    assert!(q >= 1 && q <= n);
+    assert!(q > f);
+    assert!(2 * q > n + f);
+
+    // 60% absolute floor + 80% effective quorum both hold.
+    assert!(100 * q >= 60 * n);
+    assert!(100 * q >= 80 * (n - disabled));
+}
+
+/// Exact fixed-capacity model of `ValidationTracker` acquiring/preemption eligibility
+/// (`crates/xrpl-consensus/src/validation.rs`: `add`, `insert_trie_for`, `remove_trie_for`,
+/// `set_negative_unl`, `expire`, and `get_preferred::acq_preempt`).
+struct AcqPreemptModel<const N: usize> {
+    trusted: [bool; N],
+    is_full: [bool; N],
+    has_current: [bool; N],
+    on_fork: [bool; N],
+    negative_unl: [bool; N],
+    acquiring: [bool; N],
+}
+
+impl<const N: usize> AcqPreemptModel<N> {
+    fn new(trusted: [bool; N]) -> Self {
+        Self {
+            trusted,
+            is_full: [false; N],
+            has_current: [false; N],
+            on_fork: [false; N],
+            negative_unl: [false; N],
+            acquiring: [false; N],
+        }
+    }
+
+    fn is_eligible(&self, idx: usize) -> bool {
+        !self.negative_unl[idx]
+            && self.has_current[idx]
+            && self.trusted[idx]
+            && self.is_full[idx]
+            && self.on_fork[idx]
+    }
+
+    /// Mirrors `ValidationTracker::add` -> `insert_trie_for` for an unacquired fork.
+    fn add_validation(&mut self, idx: usize, is_full: bool, on_fork: bool) {
+        self.acquiring[idx] = false;
+        self.has_current[idx] = true;
+        self.is_full[idx] = is_full;
+        self.on_fork[idx] = on_fork;
+        if self.trusted[idx] && self.is_eligible(idx) {
+            self.acquiring[idx] = true;
+        }
+    }
+
+    /// Mirrors `ValidationTracker::set_negative_unl`.
+    fn set_negative_unl(&mut self, new_neg: [bool; N]) {
+        for i in 0..N {
+            let was_neg = self.negative_unl[i];
+            let is_neg = new_neg[i];
+            self.negative_unl[i] = is_neg;
+            if self.has_current[i] && self.trusted[i] && was_neg != is_neg {
+                if self.is_full[i] && !is_neg && self.on_fork[i] {
+                    self.acquiring[i] = true;
+                } else {
+                    self.acquiring[i] = false;
+                }
+            }
+        }
+    }
+
+    /// Mirrors `ValidationTracker::expire`.
+    fn expire(&mut self, idx: usize) {
+        self.has_current[idx] = false;
+        self.is_full[idx] = false;
+        self.on_fork[idx] = false;
+        self.acquiring[idx] = false;
+    }
+
+    /// Mirrors `ValidationTracker::get_preferred` `acq_preempt` check.
+    fn acq_preempt(&self, q: usize, curr_seq: u32, acq_seq: u32) -> bool {
+        let mut eligible_count = 0usize;
+        for i in 0..N {
+            if self.acquiring[i] && self.is_eligible(i) {
+                eligible_count += 1;
+            }
+        }
+        q > 0
+            && eligible_count >= q
+            && (acq_seq == curr_seq || acq_seq > curr_seq.saturating_add(1))
+    }
+}
+
+/// Proves that across arbitrary sequences of validations (`full` vs `partial` `!is_full`),
+/// `set_negative_unl` updates, and expirations:
+/// 1. Partial (`!is_full`) and Negative-UNL validations NEVER enter `acquiring`.
+/// 2. Partial and Negative-UNL validations NEVER trigger `acq_preempt`, even when their
+///    combined count meets or exceeds quorum `q` (including with explicit `quorum_override`).
+/// 3. Unacquired `curr_seq + 1` ledgers NEVER trigger `acq_preempt`.
+#[kani::proof]
+fn proof_validation_partial_and_negative_unl_never_preempt() {
+    const N: usize = 5;
+    let trusted: [bool; N] = kani::any();
+    let mut model = AcqPreemptModel::<N>::new(trusted);
+
+    let use_override: bool = kani::any();
+    let override_q: usize = kani::any();
+    kani::assume((1..=N).contains(&override_q));
+
+    let curr_seq: u32 = kani::any();
+    let acq_seq: u32 = kani::any();
+
+    for _ in 0..5 {
+        let op: u8 = kani::any();
+        kani::assume(op < 3);
+        let idx: usize = kani::any();
+        kani::assume(idx < N);
+
+        match op {
+            0 => {
+                let is_full: bool = kani::any();
+                let on_fork: bool = kani::any();
+                model.add_validation(idx, is_full, on_fork);
+            }
+            1 => {
+                let mut neg: [bool; N] = kani::any();
+                // Keep Negative UNL within protocol bound when not overriding quorum, or arbitrary.
+                let neg_count = neg.iter().filter(|&&b| b).count();
+                if !use_override {
+                    kani::assume(neg_count <= 1);
+                }
+                let _ = &mut neg;
+                model.set_negative_unl(neg);
+            }
+            _ => {
+                model.expire(idx);
+            }
+        }
+
+        // Invariant 1: No partial (!is_full), Negative-UNL, or untrusted peer is ever in `acquiring`.
+        let mut active_full_fork_count = 0usize;
+        for i in 0..N {
+            if model.acquiring[i] {
+                assert!(model.trusted[i]);
+                assert!(model.has_current[i]);
+                assert!(model.is_full[i]);
+                assert!(model.on_fork[i]);
+                assert!(!model.negative_unl[i]);
+            }
+            if model.is_eligible(i) {
+                active_full_fork_count += 1;
+            }
+        }
+
+        // Compute live quorum (either explicit quorum_override.max(1) or calculate_quorum).
+        let total_trusted = trusted.iter().filter(|&&b| b).count();
+        let disabled_trusted = (0..N)
+            .filter(|&i| trusted[i] && model.negative_unl[i])
+            .count();
+        let q = if use_override {
+            override_q.max(1)
+        } else {
+            calculate_quorum(total_trusted, total_trusted.saturating_sub(disabled_trusted))
+        };
+
+        let preempts = model.acq_preempt(q, curr_seq, acq_seq);
+
+        // Invariant 2: Partial (!is_full) and Negative-UNL validations never trigger acq_preempt.
+        if active_full_fork_count < q || q == 0 {
+            assert!(!preempts);
+        }
+
+        // Invariant 3: Direct child seq (curr_seq + 1) and older seq (< curr_seq) never preempt.
+        if curr_seq < u32::MAX && acq_seq == curr_seq + 1 {
+            assert!(!preempts);
+        }
+        if acq_seq < curr_seq {
+            assert!(!preempts);
+        }
+    }
 }

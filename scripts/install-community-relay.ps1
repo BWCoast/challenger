@@ -2,20 +2,20 @@
 # Works With or Without Docker · Zero Open Ports · Zero Home IP Exposure · Self-Healing
 #
 # Quick start (PowerShell):
-#   irm https://challenger.sh/install-relay.ps1 | iex
+#   irm https://challenger.lukejudges.com/install-relay.ps1 | iex
 #
 # Force native (non-Docker) mode (also selected automatically if Docker isn't running):
-#   $env:CHALLENGER_NATIVE = "1"; irm https://challenger.sh/install-relay.ps1 | iex
+#   $env:CHALLENGER_NATIVE = "1"; irm https://challenger.lukejudges.com/install-relay.ps1 | iex
 #
 # Optional customization before running:
 #   $env:CHALLENGER_LABEL = "My Windows Relay"; $env:CHALLENGER_REGION = "us-east"
-#   irm https://challenger.sh/install-relay.ps1 | iex
+#   irm https://challenger.lukejudges.com/install-relay.ps1 | iex
 #
 # Check status:
-#   $env:CHALLENGER_STATUS = "1"; irm https://challenger.sh/install-relay.ps1 | iex
+#   $env:CHALLENGER_STATUS = "1"; irm https://challenger.lukejudges.com/install-relay.ps1 | iex
 #
 # Stop & remove:
-#   $env:CHALLENGER_STOP = "1"; irm https://challenger.sh/install-relay.ps1 | iex
+#   $env:CHALLENGER_STOP = "1"; irm https://challenger.lukejudges.com/install-relay.ps1 | iex
 
 & {
     $ErrorActionPreference = "Stop"
@@ -59,8 +59,8 @@
     $Region       = Sanitize-Region $env:CHALLENGER_REGION
     $RawLabel     = $env:CHALLENGER_LABEL
     $Label        = Sanitize-Json $RawLabel "Community Relay"
-    $RegisterUrl  = if ($env:CHALLENGER_REGISTER_URL) { $env:CHALLENGER_REGISTER_URL } else { "https://challenger.sh/api/mesh/register" }
-    $LakehouseUrl = if ($env:LAKEHOUSE_PUBLIC_URL) { $env:LAKEHOUSE_PUBLIC_URL } else { "https://archive.challenger.sh" }
+    $RegisterUrl  = if ($env:CHALLENGER_REGISTER_URL) { $env:CHALLENGER_REGISTER_URL } else { "https://challenger.lukejudges.com/api/mesh/register" }
+    $LakehouseUrl = if ($env:LAKEHOUSE_PUBLIC_URL) { $env:LAKEHOUSE_PUBLIC_URL } else { "https://archive.lukejudges.com" }
     $MaxBwMbps    = if ($env:CHALLENGER_MAX_BANDWIDTH_MBPS) { $env:CHALLENGER_MAX_BANDWIDTH_MBPS } else { "10" }
     $Image        = if ($env:CHALLENGER_RELAY_IMAGE) { $env:CHALLENGER_RELAY_IMAGE } else { "ghcr.io/lj-xrpl/challenger-light:latest" }
     $ReleaseTag   = if ($env:CHALLENGER_LIGHT_VERSION) { $env:CHALLENGER_LIGHT_VERSION } else { "light-v0.4.0" }
@@ -260,8 +260,8 @@ goto loop
             Write-Host "  Relay starting in background (logs: $LogFile)."
         }
         Write-Host "  Live in 24/7 native mode (no Docker required)!"
-        Write-Host '  Check status: $env:CHALLENGER_STATUS="1"; irm https://challenger.sh/install-relay.ps1 | iex'
-        Write-Host '  Stop anytime: $env:CHALLENGER_STOP="1"; irm https://challenger.sh/install-relay.ps1 | iex'
+        Write-Host '  Check status: $env:CHALLENGER_STATUS="1"; irm https://challenger.lukejudges.com/install-relay.ps1 | iex'
+        Write-Host '  Stop anytime: $env:CHALLENGER_STOP="1"; irm https://challenger.lukejudges.com/install-relay.ps1 | iex'
     }
 
     if ($ForceNative -or -not (Test-DockerReady)) {
@@ -304,7 +304,7 @@ goto loop
         "--max-peers", "6", "--max-proofs-per-min", "60", "--max-global-proofs-per-min", "1200",
         "--max-inflight-proofs", "32",
         "--allowed-origin", "https://light.lukejudges.com",
-        "--allowed-origin", "https://challenger.sh",
+        "--allowed-origin", "https://challenger.lukejudges.com",
         "--trust-cf-headers"
     )
     if ($runRelay.ExitCode -ne 0) {
@@ -419,6 +419,6 @@ done
 
     Write-Host ""
     Write-Host "  Live in 24/7 persistent mode! Your relay now serves real XRPL Mesh traffic."
-    Write-Host '  Check status: $env:CHALLENGER_STATUS="1"; irm https://challenger.sh/install-relay.ps1 | iex'
-    Write-Host '  Stop anytime: $env:CHALLENGER_STOP="1"; irm https://challenger.sh/install-relay.ps1 | iex'
+    Write-Host '  Check status: $env:CHALLENGER_STATUS="1"; irm https://challenger.lukejudges.com/install-relay.ps1 | iex'
+    Write-Host '  Stop anytime: $env:CHALLENGER_STOP="1"; irm https://challenger.lukejudges.com/install-relay.ps1 | iex'
 }

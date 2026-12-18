@@ -40,16 +40,24 @@ pub struct PeerFeatures {
     pub is_inbound: bool,
 }
 
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 impl PeerFeatures {
     fn encode(&self) -> [f32; IN_DIM] {
         [
-            (self.rtt_ms / 2500.0).clamp(0.0, 1.0),
-            self.first_seen_rate.clamp(0.0, 1.0),
-            self.sync_useful_ratio.clamp(0.0, 1.0),
-            self.timeout_rate.clamp(0.0, 1.0),
-            (self.subnet_density / 4.0).clamp(0.0, 1.0),
-            self.fault_rate.clamp(0.0, 1.0),
-            (self.tenure_secs / 3600.0).clamp(0.0, 1.0),
+            sanitize_unit(self.rtt_ms / 2500.0),
+            sanitize_unit(self.first_seen_rate),
+            sanitize_unit(self.sync_useful_ratio),
+            sanitize_unit(self.timeout_rate),
+            sanitize_unit(self.subnet_density / 4.0),
+            sanitize_unit(self.fault_rate),
+            sanitize_unit(self.tenure_secs / 3600.0),
             f32::from(self.is_inbound),
         ]
     }
@@ -179,8 +187,22 @@ impl MiniJevDecider {
 
     /// One online SGD step (cross-entropy loss) against observed `target`.
     pub fn update_peer_outcome(&mut self, f: &PeerFeatures, target: PeerAction) {
+        if !self.lr.is_finite()
+            || !f.rtt_ms.is_finite()
+            || !f.first_seen_rate.is_finite()
+            || !f.sync_useful_ratio.is_finite()
+            || !f.timeout_rate.is_finite()
+            || !f.subnet_density.is_finite()
+            || !f.fault_rate.is_finite()
+            || !f.tenure_secs.is_finite()
+        {
+            return;
+        }
         let x = f.encode();
         let (h, mut d_logits) = self.forward(&x);
+        if !h.iter().all(|v| v.is_finite()) || !d_logits.iter().all(|v| v.is_finite()) {
+            return;
+        }
         d_logits[target as usize] -= 1.0;
 
         let mut d_h = [0.0f32; HIDDEN_DIM];
@@ -189,17 +211,32 @@ impl MiniJevDecider {
                 d_h[j] = (0..OUT_DIM).map(|c| d_logits[c] * self.w2[c][j]).sum();
             }
         }
+        if !d_h.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let lr = self.lr;
         for c in 0..OUT_DIM {
-            self.b2[c] -= lr * d_logits[c];
+            let db2 = lr * d_logits[c];
+            if db2.is_finite() {
+                self.b2[c] -= db2;
+            }
             for j in 0..HIDDEN_DIM {
-                self.w2[c][j] -= lr * d_logits[c] * h[j];
+                let dw2 = lr * d_logits[c] * h[j];
+                if dw2.is_finite() {
+                    self.w2[c][j] -= dw2;
+                }
             }
         }
         for j in 0..HIDDEN_DIM {
-            self.b1[j] -= lr * d_h[j];
+            let db1 = lr * d_h[j];
+            if db1.is_finite() {
+                self.b1[j] -= db1;
+            }
             for i in 0..IN_DIM {
-                self.w1[j][i] -= lr * d_h[j] * x[i];
+                let dw1 = lr * d_h[j] * x[i];
+                if dw1.is_finite() {
+                    self.w1[j][i] -= dw1;
+                }
             }
         }
     }
@@ -287,5 +324,34 @@ mod tests {
             d.update_peer_outcome(&borderline, PeerAction::Evict);
         }
         assert_eq!(d.classify_peer(&borderline).value, PeerAction::Evict);
+    }
+
+    #[test]
+    fn non_finite_features_never_poison_weights_or_classification() {
+        let mut d = MiniJevDecider::new();
+        let poisoned = PeerFeatures {
+            rtt_ms: f32::NAN,
+            first_seen_rate: f32::INFINITY,
+            sync_useful_ratio: f32::NEG_INFINITY,
+            timeout_rate: f32::NAN,
+            subnet_density: f32::NAN,
+            fault_rate: f32::NAN,
+            tenure_secs: f32::INFINITY,
+            is_inbound: true,
+        };
+        d.update_peer_outcome(&poisoned, PeerAction::Ban);
+
+        assert!(d.w1.iter().flatten().all(|w| w.is_finite()));
+        assert!(d.b1.iter().all(|b| b.is_finite()));
+        assert!(d.w2.iter().flatten().all(|w| w.is_finite()));
+        assert!(d.b2.iter().all(|b| b.is_finite()));
+
+        let nan_decision = d.classify_peer(&poisoned);
+        assert!(nan_decision.prob.is_finite());
+        assert!(nan_decision.confidence.is_finite());
+
+        let healthy = d.classify_peer(&peer(35.0, 0.35, 0.9, 0.0, 0.0));
+        assert_eq!(healthy.value, PeerAction::Keep);
+        assert!(healthy.prob.is_finite() && healthy.confidence > 0.85);
     }
 }

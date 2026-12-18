@@ -10,15 +10,17 @@ use k256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 use k256::ecdsa::{
     Signature as K256Signature, SigningKey as K256SigningKey, VerifyingKey as K256VerifyingKey,
 };
-use k256::{NonZeroScalar, Scalar, SecretKey as K256SecretKey};
+pub use k256::elliptic_curve::zeroize::Zeroizing;
+use k256::{Scalar, SecretKey as K256SecretKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha512};
 
 use crate::account::AccountId;
 use crate::base58::{decode_base58_token, encode_base58_fixed, TokenType};
 use crate::error::CryptoError;
-use crate::hash::{sha512_half, sha512_half_chunks, sha512_half_prefixed, HashPrefix};
+use crate::hash::{sha512_half, sha512_half_prefixed, HashPrefix};
 
 const MAX_DERIVATION_ATTEMPTS: u32 = 128;
 
@@ -46,6 +48,29 @@ pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
         unsafe { core::ptr::write_volatile(b, 0) };
     }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+struct ZeroizeSha512(Sha512);
+
+impl Drop for ZeroizeSha512 {
+    fn drop(&mut self) {
+        // SAFETY: `Sha512` (`CoreWrapper<CtVariableCoreWrapper<Sha512VarCore, U64>>`) is a flat
+        // POD struct of integer state, byte block buffer, cursor, and `PhantomData` where
+        // all-zero bytes are valid and no destructor invariants exist.
+        unsafe { k256::elliptic_curve::zeroize::zeroize_flat_type(&mut self.0) };
+    }
+}
+
+pub(crate) fn secret_sha512_half(chunks: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = ZeroizeSha512(Sha512::new());
+    for chunk in chunks {
+        hasher.0.update(chunk);
+    }
+    let mut digest = hasher.0.finalize_reset();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&digest[..32]);
+    zeroize_bytes(&mut digest);
+    out
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -260,6 +285,20 @@ pub fn ecdsa_canonicality(sig: &[u8]) -> Option<EcdsaCanonicality> {
     parse_der_ecdsa_canonical(sig).map(|(c, _, _)| c)
 }
 
+/// Normalizes a strict minimal DER secp256k1 signature to canonical low-S DER.
+///
+/// Returns `None` if `sig` is not a valid strict minimal DER secp256k1 signature.
+#[must_use]
+pub fn normalize_ecdsa_der(sig: &[u8]) -> Option<Vec<u8>> {
+    let (canonicality, r_be, s_be) = parse_der_ecdsa_canonical(sig)?;
+    if canonicality == EcdsaCanonicality::FullyCanonical {
+        return Some(sig.to_vec());
+    }
+    let parsed = K256Signature::from_scalars(r_be, s_be).ok()?;
+    let normalized = parsed.normalize_s().unwrap_or(parsed);
+    Some(normalized.to_der().as_bytes().to_vec())
+}
+
 /// Checks `ed25519Canonical` (`PublicKey.cpp:153-172`): 64 bytes with little-endian `S < L`.
 fn ed25519_canonical(sig: &[u8]) -> bool {
     if sig.len() != 64 {
@@ -413,7 +452,7 @@ impl PublicKey {
         let Ok(parsed_sig) = K256Signature::from_scalars(r_be, s_be) else {
             return false;
         };
-        let normalized = parsed_sig.normalize_s();
+        let normalized = parsed_sig.normalize_s().unwrap_or(parsed_sig);
         vk.verify_prehash(digest, &normalized).is_ok()
     }
 }
@@ -560,17 +599,17 @@ impl SecretKey {
                 actual: slice.len(),
             });
         }
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(slice);
-        Ok(Self(bytes))
+        let mut sk = Self([0u8; 32]);
+        sk.0.copy_from_slice(slice);
+        Ok(sk)
     }
 
     /// Generates a cryptographically random 32-byte secret key.
     #[must_use]
     pub fn random() -> Self {
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
-        Self(bytes)
+        let mut sk = Self([0u8; 32]);
+        OsRng.fill_bytes(&mut sk.0);
+        sk
     }
 
     /// Returns the raw 32-byte secret scalar / seed.
@@ -586,7 +625,7 @@ impl SecretKey {
                 let sk = K256SigningKey::from_slice(&self.0)
                     .map_err(|_| CryptoError::InvalidSecretKey)?;
                 let vk = sk.verifying_key();
-                let point = vk.to_sec1_point(true);
+                let point = vk.to_encoded_point(true);
                 PublicKey::from_slice(point.as_bytes())
             }
             KeyType::Ed25519 => {
@@ -663,7 +702,7 @@ impl SecretKey {
         let sig: K256Signature = sk
             .sign_prehash(digest)
             .map_err(|_| CryptoError::InvalidSecretKey)?;
-        let low_s = sig.normalize_s();
+        let low_s = sig.normalize_s().unwrap_or(sig);
         Ok(Signature(low_s.to_der().as_bytes().to_vec()))
     }
 }
@@ -831,10 +870,8 @@ macro_rules! define_private_key_wrapper {
 
             /// Decodes a Base58Check private key token.
             pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
-                let mut bytes = decode_base58_token(encoded, $token)?;
-                let res = Self::from_slice(&bytes);
-                zeroize_bytes(&mut bytes);
-                res
+                let bytes = Zeroizing::new(decode_base58_token(encoded, $token)?);
+                Self::from_slice(&bytes)
             }
 
             /// Encodes this private key as a Base58Check token.
@@ -962,35 +999,32 @@ impl Seed {
                 actual: slice.len(),
             });
         }
-        let mut bytes = [0u8; 16];
-        bytes.copy_from_slice(slice);
-        Ok(Self(bytes))
+        let mut seed = Self([0u8; 16]);
+        seed.0.copy_from_slice(slice);
+        Ok(seed)
     }
 
     /// Generates a cryptographically random 16-byte seed.
     #[must_use]
     pub fn random() -> Self {
-        let mut bytes = [0u8; 16];
-        OsRng.fill_bytes(&mut bytes);
-        Self(bytes)
+        let mut seed = Self([0u8; 16]);
+        OsRng.fill_bytes(&mut seed.0);
+        seed
     }
 
     /// Derives a 16-byte seed from a passphrase (`sha512_half(passphrase)[..16]`).
     #[must_use]
     pub fn from_passphrase(passphrase: &str) -> Self {
-        let mut hash = sha512_half(passphrase.as_bytes());
-        let mut bytes = [0u8; 16];
-        bytes.copy_from_slice(&hash[..16]);
-        zeroize_bytes(&mut hash);
-        Self(bytes)
+        let hash = secret_sha512_half(&[passphrase.as_bytes()]);
+        let mut seed = Self([0u8; 16]);
+        seed.0.copy_from_slice(&hash[..16]);
+        seed
     }
 
     /// Decodes a Base58Check `FamilySeed` (`s...`) string.
     pub fn from_base58(encoded: &str) -> Result<Self, CryptoError> {
-        let mut bytes = decode_base58_token(encoded, TokenType::FamilySeed)?;
-        let res = Self::from_slice(&bytes);
-        zeroize_bytes(&mut bytes);
-        res
+        let bytes = Zeroizing::new(decode_base58_token(encoded, TokenType::FamilySeed)?);
+        Self::from_slice(&bytes)
     }
 
     /// Encodes this seed as a Base58Check `FamilySeed` (`s...`) string.
@@ -1012,7 +1046,12 @@ impl Seed {
     ///   and as the generator root for secp256k1 account key derivation).
     pub fn derive_secret_key(&self, key_type: KeyType) -> Result<SecretKey, CryptoError> {
         match key_type {
-            KeyType::Ed25519 => Ok(SecretKey::from_bytes(sha512_half(&self.0))),
+            KeyType::Ed25519 => {
+                let raw = secret_sha512_half(&[&self.0]);
+                let mut sk = SecretKey([0u8; 32]);
+                sk.0.copy_from_slice(&*raw);
+                Ok(sk)
+            }
             KeyType::Secp256k1 => derive_deterministic_root_key(&self.0),
         }
     }
@@ -1058,24 +1097,26 @@ impl Seed {
             KeyType::Secp256k1 => {
                 let root_sk = derive_deterministic_root_key(&self.0)?;
                 let generator = root_sk.derive_public_key(KeyType::Secp256k1)?;
-                let mut tweak_bytes = calculate_tweak(generator.as_bytes(), ordinal)?;
+                let tweak_bytes = calculate_tweak(generator.as_bytes(), ordinal)?;
 
-                let root_k256_res = K256SecretKey::from_slice(root_sk.as_bytes());
-                let tweak_k256_res = K256SecretKey::from_slice(&tweak_bytes);
-                zeroize_bytes(&mut tweak_bytes);
-                let root_k256 = root_k256_res.map_err(|_| CryptoError::KeyDerivationFailed)?;
-                let tweak_k256 = tweak_k256_res.map_err(|_| CryptoError::KeyDerivationFailed)?;
+                let root_k256 = K256SecretKey::from_slice(root_sk.as_bytes())
+                    .map_err(|_| CryptoError::KeyDerivationFailed)?;
+                let tweak_k256 = K256SecretKey::from_slice(&*tweak_bytes)
+                    .map_err(|_| CryptoError::KeyDerivationFailed)?;
+                drop(tweak_bytes);
 
-                let root_scalar = root_k256.to_nonzero_scalar();
-                let tweak_scalar = tweak_k256.to_nonzero_scalar();
-                let mut sum_scalar: Scalar = *root_scalar.as_ref() + *tweak_scalar.as_ref();
-                let sum_nz_opt = Option::<NonZeroScalar>::from(NonZeroScalar::new(sum_scalar));
-                k256::elliptic_curve::zeroize::Zeroize::zeroize(&mut sum_scalar);
-                let sum_nz = sum_nz_opt.ok_or(CryptoError::KeyDerivationFailed)?;
+                let root_scalar = Zeroizing::new(root_k256.to_nonzero_scalar());
+                let tweak_scalar = Zeroizing::new(tweak_k256.to_nonzero_scalar());
+                let sum_scalar: Zeroizing<Scalar> =
+                    Zeroizing::new(root_scalar.as_ref().add(tweak_scalar.as_ref()));
+                if bool::from(sum_scalar.is_zero()) {
+                    return Err(CryptoError::KeyDerivationFailed);
+                }
 
-                let mut raw_sk: [u8; 32] = sum_nz.to_bytes().into();
-                let sk = SecretKey::from_bytes(raw_sk);
-                zeroize_bytes(&mut raw_sk);
+                let field_bytes = Zeroizing::new(sum_scalar.to_bytes());
+                let mut sk = SecretKey([0u8; 32]);
+                sk.0.copy_from_slice(&field_bytes);
+                drop(field_bytes);
 
                 let pk = sk.derive_public_key(KeyType::Secp256k1)?;
                 Ok((AccountPublicKey(pk), AccountPrivateKey(sk)))
@@ -1093,34 +1134,30 @@ impl FromStr for Seed {
 }
 
 fn derive_deterministic_root_key(seed: &[u8; 16]) -> Result<SecretKey, CryptoError> {
-    let mut buf = [0u8; 20];
+    let mut buf = Zeroizing::new([0u8; 20]);
     buf[..16].copy_from_slice(seed);
 
     for seq in 0..MAX_DERIVATION_ATTEMPTS {
         buf[16..20].copy_from_slice(&seq.to_be_bytes());
-        let mut candidate = sha512_half(&buf);
-        if K256SigningKey::from_slice(&candidate).is_ok() {
-            zeroize_bytes(&mut buf);
-            let sk = SecretKey::from_bytes(candidate);
-            zeroize_bytes(&mut candidate);
+        let candidate = secret_sha512_half(&[&buf[..]]);
+        if K256SigningKey::from_slice(&*candidate).is_ok() {
+            let mut sk = SecretKey([0u8; 32]);
+            sk.0.copy_from_slice(&*candidate);
             return Ok(sk);
         }
-        zeroize_bytes(&mut candidate);
     }
 
-    zeroize_bytes(&mut buf);
     Err(CryptoError::KeyDerivationFailed)
 }
 
-fn calculate_tweak(generator: &[u8; 33], ordinal: u32) -> Result<[u8; 32], CryptoError> {
+fn calculate_tweak(generator: &[u8; 33], ordinal: u32) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     let ordinal_be = ordinal.to_be_bytes();
     for subseq in 0..MAX_DERIVATION_ATTEMPTS {
         let subseq_be = subseq.to_be_bytes();
-        let mut candidate = sha512_half_chunks(&[generator, &ordinal_be, &subseq_be]);
-        if K256SigningKey::from_slice(&candidate).is_ok() {
+        let candidate = secret_sha512_half(&[generator, &ordinal_be, &subseq_be]);
+        if K256SigningKey::from_slice(&*candidate).is_ok() {
             return Ok(candidate);
         }
-        zeroize_bytes(&mut candidate);
     }
     Err(CryptoError::KeyDerivationFailed)
 }
