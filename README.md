@@ -3,7 +3,7 @@
 A Rust implementation of the XRP Ledger validator server, written against [`rippled`](https://github.com/XRPLF/rippled) as the reference: cryptography, the binary codec, SHAMap, a node store, the peer protocol, consensus, the transaction engine, the Bonneville flat-state engine, the Pitwall differential execution oracle, and the `challenger` validator binary that ties them together.
 
 > **Status: public beta (not yet externally audited).**
-> Continuously verified in live operation: shadowing XRPL Mainnet (154k+ consecutive validated ledgers) with Pitwall differential replay, serving the 5-region global Mainnet Light Mesh (`wss://mesh.challenger.sh`, 131k+ RPC/s), and running live 5-city mixed-client BFT consensus on **[Challenger Alphanet](https://alphanet.lukejudges.com/)** (4 Rust + 1 C++ `rippled` validator), alongside 136 E2E tests, 62 [`xrpl-pitwall`](tools/xrpl-pitwall/README.md) golden fixtures, and the **[`xrpl-formal`](crates/xrpl-formal/README.md)** formal verification suite (Kani symbolic proofs, TLA+ consensus models, and Miri UB checks). See [SECURITY.md](SECURITY.md), [docs/STATUS.md](docs/STATUS.md), and [`challenger-example.cfg`](challenger-example.cfg).
+> Continuously verified in live operation: shadowing XRPL Mainnet (154k+ consecutive validated ledgers) with Pitwall differential replay, serving the 5-region global Mainnet Light Mesh (`wss://mesh.challenger.sh`, 131k+ RPC/s), and operating dedicated non-AWS Mainnet P2P mega-hubs (`hub.challenger.sh:51235`), alongside 136 E2E tests, 62 [`xrpl-pitwall`](tools/xrpl-pitwall/README.md) golden fixtures, and the **[`xrpl-formal`](crates/xrpl-formal/README.md)** formal verification suite (Kani symbolic proofs, TLA+ consensus models, and Miri UB checks). *(Note: Challenger Alphanet is currently paused in replacement of dedicated Mainnet hubs to strengthen the core network.)* See [SECURITY.md](SECURITY.md), [docs/STATUS.md](docs/STATUS.md), and [`challenger-example.cfg`](challenger-example.cfg).
 
 ## Try it
 
@@ -17,7 +17,7 @@ cd challenger
 
 That builds the validator, generates keys and config, starts it with the live terminal TUI, and serves its web dashboard at `http://127.0.0.1:5005/dashboard`. Pass `--mainnet`, `--testnet`, or `--devnet` (or `--network <name>`) to connect to a live XRPL network, or `--cluster 5` to spin up a five-node local TLS 1.3 mesh. Press `q` or `Ctrl-C` to stop cleanly.
 
-* **Opt-in Fleet Telemetry (`--telemetry`):** Off by default. When enabled, sends anonymous 60s performance beacons (OS/arch, CPU cores, `git_sha`, close/apply/persist ms, RSS/disk MB, tip lag, top stall handler — zero keys, zero IP storage, zero RPC queries) to the live timing sheet at **[challenger.sh/fleet](https://challenger.sh/fleet)**.
+* **Opt-in Fleet Telemetry (`--telemetry`):** Off by default. When enabled, sends anonymous 60s performance beacons (OS/arch, CPU cores, `git_sha`, close/apply/persist ms, RSS/disk MB, tip lag, top stall handler — zero keys, zero IP storage, zero RPC queries) to the live timing sheet at **[challenger.lukejudges.com/fleet](https://challenger.lukejudges.com/fleet)**.
 
 Then talk to it:
 
@@ -27,15 +27,11 @@ curl -s http://127.0.0.1:5005/ -d '{"method":"server_info","params":[{}]}'
 
 The HTTP port has no password. `submit`, `feature`, and `consensus_info` require the caller to be on the admin allowlist. Generated configs allow loopback only and bind the listener to loopback. Read the [security section](docs/OPERATING.md#security) before running this on a machine other people can reach.
 
-## Challenger Alphanet (Live Global Mixed-Client Consensus)
+## Challenger Alphanet (Currently Paused — Reallocated to Mainnet Hubs)
 
-A public, geo-distributed 5-city XRPL test network (`NetworkID: 21339`, 4/5 BFT quorum) running **4 Challenger Rust validators** (Falkenstein, Helsinki, Ashburn, Hillsboro) in live consensus alongside **1 C++ `rippled 3.3.0` parity validator** (Singapore) with bit-identical validated ledger hashes:
+> **Status:** Challenger Alphanet (`NetworkID: 21339`) is currently paused in replacement of dedicated hubs on XRPL Mainnet (`hub.challenger.sh:51235`) to help strengthen the core network.
 
-* **Live Dashboard & Telemetry:** [https://alphanet.lukejudges.com/](https://alphanet.lukejudges.com/)
-* **Public HTTP / WebSocket RPC:** `https://alphanet.lukejudges.com/rpc` / `wss://alphanet.lukejudges.com/rpc`
-* **Public Faucet (1,000 test XRP):** `POST https://faucet.alphanet.lukejudges.com/` (send `{"destination":"r..."}` or `{}` to generate and fund a fresh wallet)
-* **Live UNL & Prometheus Metrics:** [https://vl.alphanet.lukejudges.com/](https://vl.alphanet.lukejudges.com/) · [https://alphanet.lukejudges.com/metrics](https://alphanet.lukejudges.com/metrics)
-* **Join as an observer:** [docs/ALPHANET.md](docs/ALPHANET.md) (config, bootstrap, and how to check the node is following)
+Prior to pausing, Alphanet operated as a 5-city XRPL test network (4/5 BFT quorum) running **4 Challenger Rust validators** (Falkenstein, Helsinki, Ashburn, Hillsboro) alongside **1 C++ `rippled 3.3.0` parity validator** (Singapore) with bit-identical validated ledger hashes. Historical setup and observer instructions remain archived in [docs/ALPHANET.md](docs/ALPHANET.md).
 
 ## Challenger Light — Zero-Trust XRPL on Your Phone or Laptop
 
@@ -49,7 +45,7 @@ cargo install --git https://github.com/LJ-XRPL/challenger xrpl-light-client
 challenger-light
 # Or enable on-device stateless proposing / 0-DB shadow validation (zero third-party hub):
 challenger-light --stateless-propose --stateless-verify
-# Or share bandwidth with the global mesh (wss://mesh.challenger.sh/) directly from your light node:
+# Or share bandwidth with the global mesh (wss://mesh.lukejudges.com/) directly from your light node:
 challenger-light --join-mesh --mesh-url https://relay.yourdomain.com
 curl -s http://127.0.0.1:5005/ -d '{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]}'
 
@@ -64,8 +60,8 @@ Read **[docs/LIGHT.md](docs/LIGHT.md)** for live Mainnet verification receipts, 
 
 Connect **Claude.ai**, **Claude Desktop**, **ChatGPT Connectors / Custom GPTs**, **Claude Code**, or **Cursor** directly to XRPL Mainnet via Challenger's native `6.2 MB` Rust **Model Context Protocol (MCP `2025-03-26`)** server:
 
-* **Hosted MCP (zero install):** `https://challenger.sh/mcp`
-* **OpenAPI 3.1 (ChatGPT Custom GPT Actions):** `https://challenger.sh/openapi.json`
+* **Hosted MCP (zero install):** `https://challenger.lukejudges.com/mcp`
+* **OpenAPI 3.1 (ChatGPT Custom GPT Actions):** `https://challenger.lukejudges.com/openapi.json`
 * **Local stdio (`challenger-mcp`):**
   ```bash
   cargo install --git https://github.com/LJ-XRPL/challenger xrpl-mcp
@@ -85,7 +81,7 @@ Measured on an 8 vCPU AMD EPYC-Genoa host (`Linux 6.8.0`) with matched 8-thread 
 | **64 clients** | **109,799 req/s** (`0.42 ms` p50 / `1.47 ms` p99) | 13,739 req/s (`4.20 ms`) | 22,835 req/s (`2.48 ms`) | 23,580 req/s (`2.43 ms`) | 8,602 req/s (`3.72 ms`) |
 | **Peak RSS** | **25.2 MB** | 145.8 MB | ~298 MB | ~300 MB | 1,548 MB (total stack) |
 
-Full timing details: [challenger.sh/benchmarks](https://challenger.sh/benchmarks).
+Full timing details: [challenger.lukejudges.com/benchmarks](https://challenger.lukejudges.com/benchmarks).
 
 ## What is in the box
 
@@ -158,7 +154,7 @@ The end-to-end suite drives the compiled binary only through its config file, HT
 | [Transactions](docs/TRANSACTIONS.md) | Every supported transaction type and ledger invariant |
 | [Testing](docs/TESTING.md) | Test layers, the end-to-end suite, how to add tests |
 | [Status](docs/STATUS.md) | What is implemented, verified, and missing |
-| [Challenger Lakehouse](crates/challenger-archive/README.md) | Random-access full-history R2 archive (`CHALPACK v3`) vs. `xrpla` ([blog deep dive](https://challenger.sh/blog/challenger-lakehouse-vs-xrpla/)) |
+| [Challenger Lakehouse](crates/challenger-archive/README.md) | Random-access full-history R2 archive (`CHALPACK v3`) vs. `xrpla` ([blog deep dive](https://challenger.lukejudges.com/blog/challenger-lakehouse-vs-xrpla/)) |
 | [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) | How to change it and how to report a vulnerability |
 
 Each crate's README is also its rustdoc front page: `cargo doc --workspace --no-deps --open`.

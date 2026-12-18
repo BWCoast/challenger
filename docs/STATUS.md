@@ -9,8 +9,8 @@ Offline verification reproducible directly from a clean checkout:
 
 Live-network verification running continuously in production:
 - **Live XRPL Mainnet hubs & Pitwall differential replay:** Multi-week live Mainnet shadowing and Pitwall byte-exact replay against `rippled` across EU, US-East, and GCC hubs.
-- **Global 5-region Mainnet Light Mesh (`wss://mesh.challenger.sh`):** Verified at 131,000+ cheap RPC/s per relay path (0 errors across 4.1M requests), 3,420 heavy RPC/s sustained (4,500 burst), and 100,000/100,000 zero-error cold-state replay.
-- **Live 5-city mixed-client Challenger Alphanet (`https://alphanet.lukejudges.com/`, `NetworkID: 21339`):** 4 Challenger Rust validators (DE, FI, US-East, US-West) in live 4/5 BFT consensus with 1 C++ `rippled` validator (Singapore), verified at 100% Rust/C++ state-hash parity across live payments, flag-ledger boundaries, and high-TPS write bursts.
+- **Global 5-region Mainnet Light Mesh (`wss://mesh.lukejudges.com`):** Verified at 131,000+ cheap RPC/s per relay path (0 errors across 4.1M requests), 3,420 heavy RPC/s sustained (4,500 burst), and 100,000/100,000 zero-error cold-state replay.
+- **5-city mixed-client Challenger Alphanet (`NetworkID: 21339`, currently paused — capacity reallocated to dedicated XRPL Mainnet hubs at `hub.challenger.sh:51235`):** Previously ran 4 Challenger Rust validators (DE, FI, US-East, US-West) in 4/5 BFT consensus with 1 C++ `rippled` validator (Singapore), verified at 100% Rust/C++ state-hash parity across live payments, flag-ledger boundaries, and high-TPS write bursts.
 
 **Measured local benchmark (release, 8 vCPU AMD EPYC Genoa, 1,000 Ed25519 Payment txs):** `29.48 ms` hot-path `close_only` (**33,921 TPS**) / `32.05 ms` including NodeStore persist (**31,202 TPS**), bit-for-bit identical ledger, state, and transaction hashes against serial execution.
 
@@ -137,8 +137,8 @@ What this shows:
 
 What has been verified since (Dec 2026):
 
-- **Long-running Mainnet peering & UNL following:** Live Mainnet shadow validator (`state=validating`, 32 peers, **154,701+ consecutive validated ledgers**, 6.8+ days continuous uptime) and regional Mainnet hubs (`eu-hub`, `us-east`, `gcc`) pulling live UNL manifests from `vl.ripple.com`, verifying 80% quorum validations, and serving the 5-region Light Mesh (`wss://mesh.challenger.sh`, 131k+ cheap RPC/s).
-- **Bidirectional Rust <-> C++ `rippled` peering & consensus:** Live 5-city **Challenger Alphanet** (`https://alphanet.lukejudges.com/`, `NetworkID: 21339`) runs 4 Challenger Rust validators alongside a C++ `rippled` validator (both inbound and outbound TLS P2P connections) in live 4/5 BFT consensus with 100% state-hash parity across live payments, high-TPS bursts, and flag-ledger boundaries.
+- **Long-running Mainnet peering & UNL following:** Live Mainnet shadow validator (`state=validating`, 32 peers, **154,701+ consecutive validated ledgers**, 6.8+ days continuous uptime) and regional Mainnet hubs (`eu-hub`, `us-east`, `gcc`) pulling live UNL manifests from `vl.ripple.com`, verifying 80% quorum validations, and serving the 5-region Light Mesh (`wss://mesh.lukejudges.com`, 131k+ cheap RPC/s).
+- **Bidirectional Rust <-> C++ `rippled` peering & consensus:** Verified on the 5-city **Challenger Alphanet** (`NetworkID: 21339`, currently paused while compute is reallocated to dedicated Mainnet P2P hubs at `hub.challenger.sh`) running 4 Challenger Rust validators alongside a C++ `rippled` validator (both inbound and outbound TLS P2P connections) in 4/5 BFT consensus with 100% state-hash parity across live payments, high-TPS bursts, and flag-ledger boundaries.
 - **Still open on the overlay:** `TLS 1.2` against `rippled` (live peers negotiate TLS 1.3) and `X-Protocol-Ctl: compr=lz4` compressed frames (Challenger does not advertise `compr=lz4`).
 
 Two things the live runs turned up:
@@ -242,4 +242,4 @@ Enabling an unsupported or unwired amendment on a ledger this node validates is 
 
 ## Bottom line
 
-Challenger is in **public beta**: continuously shadowing live XRPL Mainnet (154,701+ consecutive validated ledgers) with Pitwall byte-exact replay (100k+ Mainnet txs), serving the 5-region global Mainnet Light Mesh (`131k+` cheap RPC/s, `100,000/100,000` zero-error cold-state replay), and running live 5-city mixed-client BFT consensus alongside C++ `rippled` on [Challenger Alphanet](https://alphanet.lukejudges.com/). A formal external security audit has not yet been performed.
+Challenger is in **public beta**: continuously shadowing live XRPL Mainnet (154,701+ consecutive validated ledgers) with Pitwall byte-exact replay (100k+ Mainnet txs), serving the 5-region global Mainnet Light Mesh (`131k+` cheap RPC/s, `100,000/100,000` zero-error cold-state replay), and operating dedicated Mainnet P2P mega-hubs (`hub.challenger.sh:51235`, replacing the temporarily paused Alphanet test cluster). A formal external security audit has not yet been performed.

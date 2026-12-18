@@ -1,8 +1,10 @@
 # Joining Challenger Alphanet
 
+> **Notice (Paused):** Challenger Alphanet (`NetworkID: 21339`) is currently paused in replacement of dedicated hubs on XRPL Mainnet (`hub.challenger.sh:51235`) to help strengthen the core network. The observer instructions below are preserved for reference when Alphanet is re-enabled.
+
 Challenger Alphanet is a public XRPL test network (`NetworkID: 21339`) run by this project: four `challenger` validators and one `rippled` validator. This guide connects a `challenger` node to it as an **observer**: the node follows the network and serves RPC, but does not validate.
 
-It is not Mainnet, and it is not the Challenger Mesh (`wss://mesh.challenger.sh/`, a Mainnet RPC service). Test XRP from the faucet has no value.
+It is not Mainnet, and it is not the Challenger Mesh (`wss://mesh.lukejudges.com/`, a Mainnet RPC service). Test XRP from the faucet has no value.
 
 ## Before you start
 
