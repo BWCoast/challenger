@@ -452,6 +452,7 @@ pub(super) async fn run_overlay_loop(
                                             break;
                                         };
                                         unvalidated_header_frames.remove(&old);
+                                        received_header_set.remove(&old);
                                     }
                                     if unvalidated_header_frames
                                         .insert(hash, (header.ledger_seq, Arc::clone(&frame)))

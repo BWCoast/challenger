@@ -609,8 +609,6 @@ fn parse_fee_settings_sle(sle: &xrpl_codec::STObject) -> VerifiedFeeSettings {
         if v > 0 {
             out.fee_ref = u64::from(v);
         }
-    } else {
-        out.fee_ref = out.fee_base;
     }
     if let Some(d) = sle.get_amount(&xrpl_codec::sf::RESERVE_BASE_DROPS).and_then(st_amount_xrp_drops) {
         out.reserve_base = d;
@@ -1593,7 +1591,9 @@ impl AppState {
                                             if let Some(sle) = verified.entry {
                                                 let parsed = parse_fee_settings_sle(&sle);
                                                 if let Ok(mut g) = st2.verified_fee_cache.lock() {
-                                                    *g = Some((seq, parsed));
+                                                    if g.is_none_or(|(prev_seq, _)| seq >= prev_seq) {
+                                                        *g = Some((seq, parsed));
+                                                    }
                                                 }
                                             }
                                         }
@@ -2589,7 +2589,7 @@ async fn handle_ws_client(
                             {
                                 let raw = &bytes[1..119];
                                 if let Ok(hdr) = xrpl_light_core::decode_header_bytes(raw) {
-                                    if hdr.ledger_seq >= last_rpc_seq
+                                    if hdr.ledger_seq > last_rpc_seq
                                         && !seen_ledger_hashes.contains(&hdr.hash)
                                     {
                                         if seen_ledger_hashes.len() >= 32 {
@@ -2626,6 +2626,12 @@ async fn handle_ws_client(
                             if seq > last_rpc_seq {
                                 last_rpc_seq = seq;
                                 if let Ok(hdr) = xrpl_light_core::decode_header_bytes(raw) {
+                                    if !seen_ledger_hashes.contains(&hdr.hash) {
+                                        if seen_ledger_hashes.len() >= 32 {
+                                            seen_ledger_hashes.pop_front();
+                                        }
+                                        seen_ledger_hashes.push_back(hdr.hash);
+                                    }
                                     let fees = state
                                         .verified_fee_cache
                                         .lock()

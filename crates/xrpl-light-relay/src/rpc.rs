@@ -110,6 +110,12 @@ pub(super) async fn handle_rippled_rpc(
             };
             let server_state_str = if seq > 0 { "full" } else { "connected" };
             if cmd == "server_state" {
+                let fees = state
+                    .verified_fee_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.map(|(_, f)| f))
+                    .unwrap_or_default();
                 let state_obj = serde_json::json!({
                     "build_version": "challenger-light-relay-0.1",
                     "complete_ledgers": complete_ledgers,
@@ -125,17 +131,23 @@ pub(super) async fn handle_rippled_rpc(
                     "server_state": server_state_str,
                     "uptime": uptime,
                     "validated_ledger": {
-                        "base_fee": 10,
+                        "base_fee": fees.fee_base,
                         "close_time": close_time,
                         "hash": hash_hex,
-                        "reserve_base": 1_000_000,
-                        "reserve_inc": 200_000,
+                        "reserve_base": fees.reserve_base,
+                        "reserve_inc": fees.reserve_inc,
                         "seq": seq,
                     },
                     "validation_quorum": validation_quorum,
                 });
                 ok(serde_json::json!({ "state": state_obj }))
             } else {
+                let fees = state
+                    .verified_fee_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.map(|(_, f)| f))
+                    .unwrap_or_default();
                 let info = serde_json::json!({
                     "build_version": "challenger-light-relay-0.1",
                     "complete_ledgers": complete_ledgers,
@@ -147,10 +159,10 @@ pub(super) async fn handle_rippled_rpc(
                     "uptime": uptime,
                     "validated_ledger": {
                         "age": 2,
-                        "base_fee_xrp": 0.00001,
+                        "base_fee_xrp": (fees.fee_base as f64) / 1_000_000.0,
                         "hash": hash_hex,
-                        "reserve_base_xrp": 1.0,
-                        "reserve_inc_xrp": 0.2,
+                        "reserve_base_xrp": (fees.reserve_base as f64) / 1_000_000.0,
+                        "reserve_inc_xrp": (fees.reserve_inc as f64) / 1_000_000.0,
                         "seq": seq,
                     },
                     "validation_quorum": validation_quorum,
@@ -163,6 +175,7 @@ pub(super) async fn handle_rippled_rpc(
                 return err("noNetwork", "relay is syncing validated ledgers");
             };
             let mut fee_settings = VerifiedFeeSettings::default();
+            let mut verified_by_proof = false;
             // Fast path: reuse quorum-verified FeeSettings for this ledger_seq (<1 ms)
             let cached_fees = state
                 .verified_fee_cache
@@ -171,7 +184,11 @@ pub(super) async fn handle_rippled_rpc(
                 .and_then(|g| g.filter(|(s, _)| *s == seq).map(|(_, f)| f));
             if let Some(f) = cached_fees {
                 fee_settings = f;
+                verified_by_proof = true;
             } else {
+                if !state.check_per_ip_proof_rate_limit(client_ip).await {
+                    return err("slowDown", "rate limit exceeded");
+                }
                 // Read from pre-warmed FeeSettings proof cache and verify SHAMap Merkle proof
                 let pr = handle_proof_request(
                     state,
@@ -182,7 +199,6 @@ pub(super) async fn handle_rippled_rpc(
                     "state".to_owned(),
                 )
                 .await;
-                let mut verified_ok = false;
                 if let ServerMsg::ProofRes {
                     path_hex,
                     error: None,
@@ -202,7 +218,7 @@ pub(super) async fn handle_rippled_rpc(
                                 &key_arr,
                                 &path,
                             ) {
-                                verified_ok = true;
+                                verified_by_proof = true;
                                 if let Some(sle) = verified.entry {
                                     fee_settings = parse_fee_settings_sle(&sle);
                                 }
@@ -210,9 +226,11 @@ pub(super) async fn handle_rippled_rpc(
                         }
                     }
                 }
-                if verified_ok {
+                if verified_by_proof {
                     if let Ok(mut g) = state.verified_fee_cache.lock() {
-                        *g = Some((seq, fee_settings));
+                        if g.is_none_or(|(prev_seq, _)| seq >= prev_seq) {
+                            *g = Some((seq, fee_settings));
+                        }
                     }
                 }
             }
@@ -235,7 +253,7 @@ pub(super) async fn handle_rippled_rpc(
                     "reference_level": "256",
                 },
                 "max_queue_size": "2000",
-                "verified_by_proof": true,
+                "verified_by_proof": verified_by_proof,
             }))
         }
         "account_info" => {
@@ -717,11 +735,21 @@ async fn refresh_cheap_rpc_snapshot(state: &Arc<AppState>) -> Option<CheapRpcSna
         "{{\"ledger_hash\":\"{hash_hex}\",\"ledger_index\":{seq}}}"
     ));
     let network_id = state.config.network.network_id().unwrap_or(0);
+    let fees = state
+        .verified_fee_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.map(|(_, f)| f))
+        .unwrap_or_default();
+    let base_fee_xrp = (fees.fee_base as f64) / 1_000_000.0;
+    let res_base_xrp = (fees.reserve_base as f64) / 1_000_000.0;
+    let res_inc_xrp = (fees.reserve_inc as f64) / 1_000_000.0;
     let info_json = format!(
-        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"io_latency_ms\":1,\"load_factor\":1,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"age\":2,\"base_fee_xrp\":0.00001,\"hash\":\"{hash_hex}\",\"reserve_base_xrp\":1.0,\"reserve_inc_xrp\":0.2,\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}"
+        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"io_latency_ms\":1,\"load_factor\":1,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"age\":2,\"base_fee_xrp\":{base_fee_xrp},\"hash\":\"{hash_hex}\",\"reserve_base_xrp\":{res_base_xrp},\"reserve_inc_xrp\":{res_inc_xrp},\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}"
     );
     let state_json = format!(
-        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"io_latency_ms\":1,\"load_base\":256,\"load_factor\":256,\"load_factor_fee_escalation\":256,\"load_factor_fee_queue\":256,\"load_factor_fee_reference\":256,\"load_factor_server\":256,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"base_fee\":10,\"close_time\":{close_time},\"hash\":\"{hash_hex}\",\"reserve_base\":1000000,\"reserve_inc\":200000,\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}"
+        "{{\"build_version\":\"challenger-light-relay-0.1\",\"complete_ledgers\":\"{seq}\",\"io_latency_ms\":1,\"load_base\":256,\"load_factor\":256,\"load_factor_fee_escalation\":256,\"load_factor_fee_queue\":256,\"load_factor_fee_reference\":256,\"load_factor_server\":256,\"network_id\":{network_id},\"peers\":{peers},\"server_state\":\"full\",\"uptime\":{uptime},\"validated_ledger\":{{\"base_fee\":{},\"close_time\":{close_time},\"hash\":\"{hash_hex}\",\"reserve_base\":{},\"reserve_inc\":{},\"seq\":{seq}}},\"validation_quorum\":{validation_quorum}}}",
+        fees.fee_base, fees.reserve_base, fees.reserve_inc
     );
     let server_info = Arc::new(format!("{{\"info\":{info_json}}}"));
     let server_state = Arc::new(format!("{{\"state\":{state_json}}}"));
