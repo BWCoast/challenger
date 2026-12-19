@@ -12,6 +12,7 @@ mod peers;
 mod status;
 mod rpc;
 mod requests;
+mod vpn;
 
 use peer_model::{PeerContext, PeerDecisionModel};
 use peers::{run_overlay_loop, run_peer_connector};
@@ -28,10 +29,10 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -191,6 +192,7 @@ struct CliConfig {
     tester_keys: Vec<String>,
     rpc_fallbacks: Vec<String>,
     has_own_rpc_hub: bool,
+    vpn_exit: vpn::VpnExitConfig,
 }
 
 impl std::fmt::Debug for CliConfig {
@@ -227,6 +229,7 @@ impl std::fmt::Debug for CliConfig {
             )
             .field("rpc_fallbacks", &self.rpc_fallbacks)
             .field("has_own_rpc_hub", &self.has_own_rpc_hub)
+            .field("vpn_exit", &self.vpn_exit)
             .finish()
     }
 }
@@ -243,6 +246,7 @@ where
     let mut listen: SocketAddr = "0.0.0.0:8080".parse().expect("valid default socket addr");
     let mut network = Network::Testnet;
     let mut peers: Vec<String> = Vec::new();
+    let mut vpn_exit = vpn::VpnExitConfig::default();
     let mut unl_url: Option<String> = None;
     let mut publisher_key: Option<String> = None;
     let mut static_dir: Option<PathBuf> = None;
@@ -463,6 +467,125 @@ where
                     rpc_fallbacks.push(v);
                 }
             }
+            "--enable-vpn-exit" => {
+                vpn_exit.enabled = true;
+            }
+            "--vpn-free-preview" => {
+                vpn_exit.free_preview = true;
+            }
+            "--vpn-access-token" => {
+                let v = args
+                    .next()
+                    .ok_or("--vpn-access-token requires a secret token")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+                if v.len() < 16 {
+                    return Err("--vpn-access-token must be at least 16 chars".to_string());
+                }
+                vpn_exit.access_token = Some(v);
+            }
+            "--vpn-region" => {
+                vpn_exit.region = args
+                    .next()
+                    .ok_or("--vpn-region requires a region code")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+            }
+            "--vpn-endpoint" => {
+                let v = args
+                    .next()
+                    .ok_or("--vpn-endpoint requires HOST:PORT")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+                if !v.is_empty() {
+                    vpn_exit.endpoint = Some(v);
+                }
+            }
+            "--vpn-wg-pubkey" => {
+                let v = args
+                    .next()
+                    .ok_or("--vpn-wg-pubkey requires a base64 WireGuard public key")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+                if !vpn::is_valid_wg_pubkey_b64(&v) {
+                    return Err(format!("invalid --vpn-wg-pubkey '{v}': expected canonical 44-char base64 non-low-order Curve25519 key"));
+                }
+                vpn_exit.wg_pubkey = Some(v);
+            }
+            "--vpn-wg-interface" => {
+                let v = args
+                    .next()
+                    .ok_or("--vpn-wg-interface requires an interface name")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+                if !vpn::is_valid_wg_interface(&v) {
+                    return Err(format!("invalid --vpn-wg-interface '{v}': must be 1..=15 ASCII chars starting with alphanumeric"));
+                }
+                vpn_exit.wg_interface = v;
+            }
+            "--vpn-wg-bin" => {
+                let v = args
+                    .next()
+                    .ok_or("--vpn-wg-bin requires an absolute path to wg")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+                if !v.starts_with('/') {
+                    return Err(format!("--vpn-wg-bin must be an absolute path (got '{v}')"));
+                }
+                vpn_exit.wg_bin = v;
+            }
+            "--vpn-wg-manage" => {
+                vpn_exit.wg_manage = true;
+            }
+            "--vpn-xrpl-address" => {
+                let v = args
+                    .next()
+                    .ok_or("--vpn-xrpl-address requires an XRPL r-address")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+                if !v.is_empty() {
+                    vpn_exit.xrpl_address = Some(v);
+                }
+            }
+            "--vpn-price-drops-per-gb" => {
+                let v = args
+                    .next()
+                    .ok_or("--vpn-price-drops-per-gb requires a number")?
+                    .as_ref()
+                    .to_owned();
+                vpn_exit.price_drops_per_gb = v
+                    .parse()
+                    .map_err(|e| format!("invalid --vpn-price-drops-per-gb '{v}': {e}"))?;
+            }
+            "--vpn-dns" => {
+                vpn_exit.dns = args
+                    .next()
+                    .ok_or("--vpn-dns requires an IP address")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+            }
+            "--vpn-no-pq-psk" => {
+                vpn_exit.pq_psk = false;
+            }
+            "--vpn-multi-hop-entry" => {
+                let v = args
+                    .next()
+                    .ok_or("--vpn-multi-hop-entry requires HOST:PORT")?
+                    .as_ref()
+                    .trim()
+                    .to_owned();
+                if !v.is_empty() {
+                    vpn_exit.multi_hop_entry = Some(v);
+                }
+            }
             other => return Err(format!("unknown flag: {other} (try --help)")),
         }
     }
@@ -510,6 +633,7 @@ where
         tester_keys,
         rpc_fallbacks,
         has_own_rpc_hub,
+        vpn_exit,
     })
 }
 
@@ -537,6 +661,16 @@ OPTIONS:
   --max-peers <N>                   Maximum outbound XRPL peer connections (default: 6)
   --allowed-origin <ORIGIN>         Allowlisted browser Origin for /ws (repeatable)
   --trust-cf-headers                Trust CF-Connecting-IP from loopback/RFC1918 proxies
+  --enable-vpn-exit                 [Experimental] Enable Challenger Shield dVPN exit control plane (dedicated exit hosts only)
+  --vpn-region <REGION>             Advertised VPN exit region code (e.g. eu-ch, us-east, sg)
+  --vpn-endpoint <HOST:PORT>        Advertised WireGuard UDP endpoint (e.g. vpn-ch.challenger.sh:51820)
+  --vpn-wg-pubkey <BASE64>          Exit node WireGuard Curve25519 public key
+  --vpn-wg-interface <IFACE>        WireGuard interface name (default: wg0)
+  --vpn-wg-manage                   Provision/revoke peers directly via `wg set`
+  --vpn-xrpl-address <R_ADDR>       Exit node XRPL payout address for Payment Channels
+  --vpn-price-drops-per-gb <DROPS>  Price per GB in drops (default: 10000 = 0.01 XRP)
+  --vpn-dns <IP>                    Tunnel DNS server (default: 10.66.0.1 ad/malware sinkhole)
+  --vpn-multi-hop-entry <HOST:PORT> Optional 2-hop entry relay endpoint
   -h, --help                        Show this help"
     );
 }
@@ -1229,6 +1363,7 @@ struct AppState {
     inflight_per_ip: std::sync::Mutex<HashMap<IpAddr, usize>>,
     rpc_http: reqwest::Client,
     lakehouse: Option<lakehouse::LakehouseReader>,
+    vpn_exit: vpn::VpnExitState,
     started_at: Instant,
 }
 
@@ -1931,6 +2066,7 @@ async fn main() {
                 .build()
                 .expect("reqwest lakehouse client"),
         ),
+        vpn_exit: vpn::VpnExitState::new(config.vpn_exit.clone()),
         started_at: Instant::now(),
     });
 
@@ -2054,6 +2190,22 @@ async fn main() {
         tokio::spawn(run_overlay_loop(st, event_rx));
     }
 
+    // Background VPN expired-session reaper (only runs when --enable-vpn-exit is enabled).
+    // Authoritatively removes expired WireGuard peers via `wg set ... remove` before releasing IPs.
+    if state.vpn_exit.config.enabled {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                let (removed, failed) = st.vpn_exit.reap_expired().await;
+                if removed > 0 || failed > 0 {
+                    info!(removed, failed, "reaped expired Challenger Shield dVPN sessions");
+                }
+            }
+        });
+    }
+
     let app = Router::new()
         .route("/", get(static_handler).post(http_rpc_handler))
         .route("/ws", get(ws_handler))
@@ -2062,6 +2214,9 @@ async fn main() {
         .route("/ready", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/unl", get(unl_handler))
+        .route("/vpn/info", get(vpn_info_handler))
+        .route("/vpn/session", post(vpn_create_session_handler).options(vpn_cors_preflight))
+        .route("/vpn/session/:id", delete(vpn_revoke_session_handler).options(vpn_cors_preflight))
         .fallback(get(static_handler))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(Arc::clone(&state));
@@ -2131,6 +2286,152 @@ async fn main() {
                 }
             }
         });
+    }
+}
+
+fn vpn_cors_origin_for_mutation(state: &AppState, headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let Some(origin_hdr) = headers.get(header::ORIGIN) else {
+        // Non-browser clients (CLI, native app) send no Origin header.
+        return Ok(None);
+    };
+    let origin = origin_hdr
+        .to_str()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if origin.is_empty() {
+        return Err(vpn_json_response(
+            StatusCode::FORBIDDEN,
+            None,
+            "{\"code\":\"ORIGIN_FORBIDDEN\",\"error\":\"invalid Origin header\"}".to_string(),
+        ));
+    }
+    // Check relay's configured --allowed-origin allowlist (or same-host match).
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let same_host = !host.is_empty()
+        && (origin == format!("https://{host}") || origin == format!("http://{host}"));
+    let allowlisted = state
+        .config
+        .allowed_origins
+        .iter()
+        .any(|allowed| allowed == &origin);
+    if same_host || allowlisted {
+        Ok(Some(origin))
+    } else {
+        Err(vpn_json_response(
+            StatusCode::FORBIDDEN,
+            None,
+            "{\"code\":\"ORIGIN_FORBIDDEN\",\"error\":\"browser Origin not in relay --allowed-origin allowlist\"}".to_string(),
+        ))
+    }
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")).map(str::trim)
+}
+
+fn vpn_json_response(status: StatusCode, cors_origin: Option<&str>, body: String) -> Response {
+    let mut b = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::VARY, "Origin");
+    if let Some(origin) = cors_origin {
+        b = b
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, DELETE, OPTIONS")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, Authorization");
+    }
+    b.body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn vpn_cors_preflight(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match vpn_cors_origin_for_mutation(&state, &headers) {
+        Ok(origin) => vpn_json_response(StatusCode::NO_CONTENT, origin.as_deref(), String::new()),
+        Err(resp) => resp,
+    }
+}
+
+async fn vpn_info_handler(State(state): State<Arc<AppState>>) -> Response {
+    let seq = state.latest_ledger_seq.load(Ordering::Relaxed);
+    let info = state.vpn_exit.info(seq);
+    match serde_json::to_string(&info) {
+        Ok(body) => vpn_json_response(StatusCode::OK, Some("*"), body),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn vpn_create_session_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<vpn::CreateSessionRequest>,
+) -> Response {
+    let cors_origin = match vpn_cors_origin_for_mutation(&state, &headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let (client_ip, _) = extract_client_ip_with_edge(
+        &headers,
+        addr.ip(),
+        state.config.trust_cf_headers,
+        state.config.edge_secret.as_deref(),
+    );
+    let bearer = extract_bearer_token(&headers);
+    match state.vpn_exit.create_session(client_ip, bearer, req).await {
+        Ok(resp) => match serde_json::to_string(&resp) {
+            Ok(body) => vpn_json_response(StatusCode::OK, cors_origin.as_deref(), body),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
+        Err((code, err_code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
+            let body = serde_json::to_string(&vpn::VpnErrorResponse {
+                code: err_code,
+                error: msg,
+            })
+            .unwrap_or_else(|_| "{\"code\":\"VPN_ERROR\",\"error\":\"vpn error\"}".to_string());
+            vpn_json_response(status, cors_origin.as_deref(), body)
+        }
+    }
+}
+
+async fn vpn_revoke_session_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let cors_origin = match vpn_cors_origin_for_mutation(&state, &headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    if !state.vpn_exit.config.enabled {
+        let body = serde_json::to_string(&vpn::VpnErrorResponse {
+            code: "VPN_DISABLED",
+            error: "VPN exit mode is disabled on this node".to_string(),
+        })
+        .unwrap_or_default();
+        return vpn_json_response(StatusCode::NOT_FOUND, cors_origin.as_deref(), body);
+    }
+    let bearer = extract_bearer_token(&headers);
+    match state.vpn_exit.revoke_session(&id, bearer).await {
+        Ok(true) => vpn_json_response(StatusCode::OK, cors_origin.as_deref(), "{\"revoked\":true}".to_string()),
+        Ok(false) => vpn_json_response(StatusCode::NOT_FOUND, cors_origin.as_deref(), "{\"revoked\":false}".to_string()),
+        Err((code, err_code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let body = serde_json::to_string(&vpn::VpnErrorResponse {
+                code: err_code,
+                error: msg,
+            })
+            .unwrap_or_default();
+            vpn_json_response(status, cors_origin.as_deref(), body)
+        }
     }
 }
 
@@ -3643,6 +3944,7 @@ mod tests {
                 .build()
                 .unwrap(),
             lakehouse: None,
+            vpn_exit: vpn::VpnExitState::new(vpn::VpnExitConfig::default()),
             started_at: Instant::now(),
         });
 
@@ -3882,6 +4184,7 @@ mod tests {
                 .build()
                 .unwrap(),
             lakehouse: None,
+            vpn_exit: vpn::VpnExitState::new(vpn::VpnExitConfig::default()),
             started_at: Instant::now(),
         });
 
@@ -4005,6 +4308,7 @@ mod tests {
                 .build()
                 .unwrap(),
             lakehouse: None,
+            vpn_exit: vpn::VpnExitState::new(vpn::VpnExitConfig::default()),
             started_at: Instant::now(),
         });
 

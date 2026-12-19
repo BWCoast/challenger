@@ -3346,6 +3346,11 @@
         <span>Pay P2P</span>
         <span class="side-pill" style="background:rgba(225,219,38,0.18);color:var(--warn);border-color:rgba(225,219,38,0.45);">EXP</span>
       </button>
+      <button type="button" class="side-btn" data-tab="vpn">
+        <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>Shield dVPN</span>
+        <span class="side-pill" style="background:rgba(225,219,38,0.18);color:var(--warn);border-color:rgba(225,219,38,0.45);">EXP</span>
+      </button>
 
       <div class="side-section">System</div>
       <button type="button" class="side-btn" data-tab="settings">
@@ -4313,6 +4318,127 @@
               </div>
               <div id="pay-receipts-list"></div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-vpn">
+        <div class="pay-shell">
+          <div class="pay-notice">
+            <span class="pay-notice-tag">Experimental</span>
+            <span>Challenger Shield dVPN · Zero-account WireGuard + Post-Quantum PSK · Settled via XRPL Payment Channels · Core Hetzner XRPL relays stay isolated (--enable-vpn-exit off).</span>
+          </div>
+
+          <!-- CARD 1: EXIT NODE DISCOVERY & STATUS -->
+          <div class="card">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Challenger Shield dVPN</h2>
+                <div class="mono muted" style="font-size:0.7rem;margin-top:0.15rem;">Staked RAM-only WireGuard exit mesh · Verified against 80% UNL quorum</div>
+              </div>
+              <span class="pill" id="vpn-status-pill">Probing…</span>
+            </div>
+
+            <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.4rem;">
+              <input id="vpn-exit-url" type="url" class="input mono" style="flex:1 1 240px;" placeholder="https://exit-node.example.com (defaults to connected relay)">
+              <button type="button" class="btn-primary" id="vpn-probe-btn" style="min-height:40px;padding:0 1rem;">Probe Exit</button>
+            </div>
+
+            <div id="vpn-node-meta" class="mono muted" style="font-size:0.72rem;margin-top:0.65rem;line-height:1.55;">
+              Checking /vpn/info capability on exit node…
+            </div>
+
+            <div class="pay-trust-bar" id="vpn-feature-pills" style="margin-top:0.75rem;">
+              <span>● WireGuard</span>
+              <span>● PQ-PSK</span>
+              <span>● RAM-Only</span>
+              <span>● Threat DNS</span>
+              <span>● Kill Switch</span>
+              <span>● XRPL PayChan</span>
+            </div>
+          </div>
+
+          <!-- CARD 2: SECURITY & FEATURE PARITY CONTROLS -->
+          <div class="card" style="margin-top:0.85rem;">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Security &amp; Tunnel Controls</h2>
+                <div class="mono muted" style="font-size:0.7rem;margin-top:0.15rem;">NordVPN / Surfshark feature parity with zero-account XRPL settlement</div>
+              </div>
+              <span class="pill ok">Curve25519 + PSK</span>
+            </div>
+
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0.65rem;margin-top:0.35rem;">
+              <label style="display:flex;align-items:flex-start;gap:0.5rem;cursor:pointer;font-size:0.78rem;line-height:1.4;padding:0.55rem;border:1px solid var(--border);border-radius:10px;">
+                <input id="vpn-opt-pq" type="checkbox" checked style="margin-top:0.18rem;accent-color:var(--ok);">
+                <span><strong>Post-Quantum PSK</strong><br><span class="muted" style="font-size:0.7rem;">256-bit per-session PresharedKey (ML-KEM ready)</span></span>
+              </label>
+
+              <label style="display:flex;align-items:flex-start;gap:0.5rem;cursor:pointer;font-size:0.78rem;line-height:1.4;padding:0.55rem;border:1px solid var(--border);border-radius:10px;">
+                <input id="vpn-opt-dns" type="checkbox" checked style="margin-top:0.18rem;accent-color:var(--ok);">
+                <span><strong>Threat Protection DNS</strong><br><span class="muted" style="font-size:0.7rem;">Block ads, trackers &amp; malware at exit DNS sinkhole</span></span>
+              </label>
+
+              <label style="display:flex;align-items:flex-start;gap:0.5rem;cursor:pointer;font-size:0.78rem;line-height:1.4;padding:0.55rem;border:1px solid var(--border);border-radius:10px;">
+                <input id="vpn-opt-killswitch" type="checkbox" checked style="margin-top:0.18rem;accent-color:var(--ok);">
+                <span><strong>Full Tunnel + IPv6 Routing</strong><br><span class="muted" style="font-size:0.7rem;">Routes 0.0.0.0/0, ::/0 + 25s keepalive (OS firewall kill switch is configured in the WireGuard app)</span></span>
+              </label>
+
+              <label style="display:flex;align-items:flex-start;gap:0.5rem;cursor:pointer;font-size:0.78rem;line-height:1.4;padding:0.55rem;border:1px solid var(--border);border-radius:10px;">
+                <input id="vpn-opt-split" type="checkbox" style="margin-top:0.18rem;accent-color:var(--ok);">
+                <span><strong>Split Tunneling (LAN Bypass)</strong><br><span class="muted" style="font-size:0.7rem;">Keep 192.168.x.x / 10.x.x.x local devices direct (overrides full-tunnel IPv4)</span></span>
+              </label>
+            </div>
+
+            <div style="margin-top:0.75rem;display:flex;flex-direction:column;gap:0.45rem;">
+              <div class="mono muted" style="font-size:0.68rem;">Optional Exit Access / Management Bearer Token (for gated exits or session renewal)</div>
+              <input id="vpn-bearer-token" type="password" class="input mono" placeholder="Leave blank for free-preview exits" autocomplete="off">
+            </div>
+          </div>
+
+          <!-- CARD 3: CLIENT-SIDE WIREGUARD KEYGEN & CONFIG EXPORT -->
+          <div class="card" style="margin-top:0.85rem;">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Local WireGuard Keypair &amp; Config</h2>
+                <div class="mono muted" style="font-size:0.7rem;margin-top:0.15rem;">Generated locally via Web Crypto X25519 · Secrets redacted in preview until explicit export</div>
+              </div>
+              <button type="button" class="btn-help" id="vpn-regen-key-btn" style="min-height:30px;">↻ New Keypair</button>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:0.45rem;margin-top:0.25rem;">
+              <div class="mono muted" style="font-size:0.68rem;">Local Curve25519 Public Key (sent to exit node)</div>
+              <input id="vpn-client-pubkey" type="text" class="input mono" readonly>
+            </div>
+
+            <div style="display:flex;gap:0.5rem;flex-wrap:wrap;margin-top:0.75rem;">
+              <button type="button" class="btn-primary" id="vpn-provision-btn" style="flex:1 1 200px;min-height:42px;">Generate WireGuard Tunnel (.conf)</button>
+              <button type="button" class="btn-help" id="vpn-copy-conf-btn" style="min-height:42px;padding:0 0.9rem;" disabled>Copy .conf</button>
+              <button type="button" class="btn-help" id="vpn-download-conf-btn" style="min-height:42px;padding:0 0.9rem;" disabled>Download .conf</button>
+            </div>
+
+            <div id="vpn-provision-status" style="margin-top:0.55rem;font-size:0.76rem;"></div>
+
+            <pre id="vpn-conf-preview" class="mono hidden" style="margin-top:0.7rem;padding:0.75rem;border-radius:10px;background:rgba(0,0,0,0.35);border:1px solid var(--border);font-size:0.72rem;overflow-x:auto;line-height:1.45;white-space:pre;"></pre>
+          </div>
+
+          <!-- CARD 4: RUN A DEDICATED EXIT NODE -->
+          <div class="card" style="margin-top:0.85rem;">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Run a Dedicated Exit Node</h2>
+                <div class="mono muted" style="font-size:0.7rem;margin-top:0.15rem;">Opt-in module inside xrpl-light-relay (keep separate from Hetzner XRPL validators/hubs)</div>
+              </div>
+              <span class="pill">Operator CLI</span>
+            </div>
+            <pre class="mono" style="margin:0.35rem 0 0;padding:0.7rem;border-radius:10px;background:rgba(0,0,0,0.35);border:1px solid var(--border);font-size:0.7rem;overflow-x:auto;line-height:1.45;">xrpl-light-relay --network mainnet \
+  --enable-vpn-exit \
+  --vpn-access-token &lt;SECRET_TOKEN&gt; \
+  --vpn-region eu-ch \
+  --vpn-endpoint vpn-ch.example.com:51820 \
+  --vpn-wg-pubkey &lt;WG_PUBKEY_B64&gt; \
+  --vpn-wg-manage \
+  --allowed-origin https://light.challenger.sh</pre>
           </div>
         </div>
       </section>

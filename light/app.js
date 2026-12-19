@@ -576,6 +576,7 @@ document.querySelectorAll("[data-theme-cycle], [data-theme-toggle]").forEach((bt
 const TAB_TITLES = {
   overview: "Overview",
   pay: "Pay P2P (Experimental)",
+  vpn: "Shield dVPN (Experimental)",
   mesh: "Mesh Network (Experimental)",
   verify: "Verify Account",
   ledger: "Ledger & Audit",
@@ -5571,3 +5572,388 @@ function initSquadWars() {
 }
 
 initSquadWars();
+
+/* ---------- Experimental: Challenger Shield dVPN (Web Crypto X25519 + strict local .conf builder) ---------- */
+(function initShieldVpn() {
+  const P = (1n << 255n) - 19n;
+  const A24 = 121665n;
+
+  function mod(a) {
+    const r = a % P;
+    return r >= 0n ? r : r + P;
+  }
+
+  function modPow(base, exp) {
+    let res = 1n;
+    let b = mod(base);
+    let e = exp;
+    while (e > 0n) {
+      if (e & 1n) res = (res * b) % P;
+      b = (b * b) % P;
+      e >>= 1n;
+    }
+    return res;
+  }
+
+  function decodeLittleEndian(bytes) {
+    let n = 0n;
+    for (let i = 31; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]);
+    return n;
+  }
+
+  function encodeLittleEndian(n) {
+    const out = new Uint8Array(32);
+    let v = mod(n);
+    for (let i = 0; i < 32; i++) {
+      out[i] = Number(v & 0xffn);
+      v >>= 8n;
+    }
+    return out;
+  }
+
+  function x25519BaseFallback(scalarBytes) {
+    const kBytes = new Uint8Array(scalarBytes);
+    kBytes[0] &= 248;
+    kBytes[31] &= 127;
+    kBytes[31] |= 64;
+    const k = decodeLittleEndian(kBytes);
+    const x1 = 9n;
+    let x2 = 1n, z2 = 0n, x3 = x1, z3 = 1n, swap = 0n;
+    for (let t = 254; t >= 0; t--) {
+      const kt = (k >> BigInt(t)) & 1n;
+      swap ^= kt;
+      if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+      swap = kt;
+      const A = mod(x2 + z2);
+      const AA = mod(A * A);
+      const B = mod(x2 - z2);
+      const BB = mod(B * B);
+      const E = mod(AA - BB);
+      const C = mod(x3 + z3);
+      const D = mod(x3 - z3);
+      const DA = mod(D * A);
+      const CB = mod(C * B);
+      x3 = mod((DA + CB) * (DA + CB));
+      z3 = mod(x1 * mod((DA - CB) * (DA - CB)));
+      x2 = mod(AA * BB);
+      z2 = mod(E * mod(AA + A24 * E));
+    }
+    if (swap) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+    return encodeLittleEndian(mod(x2 * modPow(z2, P - 2n)));
+  }
+
+  function toB64(bytes) {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }
+
+  function b64UrlToStdBytes(b64u) {
+    const std = b64u.replace(/-/g, "+").replace(/_/g, "/") + "==".slice(0, (4 - (b64u.length % 4)) % 4);
+    const bin = atob(std);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  // Prefer native constant-time Web Crypto X25519 when available; fall back to RFC 7748 BigInt.
+  async function genWgKeypair() {
+    if (crypto.subtle) {
+      try {
+        const kp = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+        const jwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
+        const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+        if (jwk && jwk.d && pubRaw.length === 32) {
+          const privRaw = b64UrlToStdBytes(jwk.d);
+          if (privRaw.length === 32) {
+            const privB64 = toB64(privRaw);
+            privRaw.fill(0);
+            return { privB64, pubB64: toB64(pubRaw), nativeCrypto: true };
+          }
+        }
+      } catch {
+        // Older browsers without Web Crypto X25519 fall through below.
+      }
+    }
+    const priv = new Uint8Array(32);
+    crypto.getRandomValues(priv);
+    priv[0] &= 248;
+    priv[31] &= 127;
+    priv[31] |= 64;
+    const pub = x25519BaseFallback(priv);
+    const privB64 = toB64(priv);
+    priv.fill(0);
+    return { privB64, pubB64: toB64(pub), nativeCrypto: false };
+  }
+
+  // Strict client-side validators (never trust raw server-supplied .conf text: H-05)
+  const WG_KEY_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+  const ASSIGNED_IP_RE = /^10\.66\.(\d{1,3})\.(\d{1,3})\/32$/;
+  const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+  const ENDPOINT_RE = /^[A-Za-z0-9.-]{1,253}:(\d{1,5})$/;
+
+  function isValidWgKey(k) {
+    return typeof k === "string" && WG_KEY_RE.test(k) && k !== "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  }
+
+  function isValidAssignedIp(s) {
+    if (typeof s !== "string") return false;
+    const m = ASSIGNED_IP_RE.exec(s);
+    if (!m) return false;
+    const o2 = Number(m[1]), o3 = Number(m[2]);
+    return o2 <= 255 && o3 >= 2 && o3 <= 254;
+  }
+
+  function isValidDnsIp(s) {
+    if (typeof s !== "string" || !IPV4_RE.test(s)) return false;
+    return s.split(".").every((n) => Number(n) >= 0 && Number(n) <= 255);
+  }
+
+  function isValidEndpoint(s) {
+    if (typeof s !== "string") return false;
+    const m = ENDPOINT_RE.exec(s);
+    if (!m) return false;
+    const port = Number(m[1]);
+    return port >= 1 && port <= 65535 && !s.startsWith("-");
+  }
+
+  function computeAllowedIps(fullTunnelIpv6, splitLan) {
+    if (splitLan) {
+      return "0.0.0.0/5, 8.0.0.0/7, 11.0.0.0/8, 12.0.0.0/6, 16.0.0.0/4, 32.0.0.0/3, 64.0.0.0/2, 128.0.0.0/3, 160.0.0.0/5, 168.0.0.0/6, 172.0.0.0/12, 172.32.0.0/11, 172.64.0.0/10, 172.128.0.0/9, 173.0.0.0/8, 174.0.0.0/7, 176.0.0.0/4, 192.0.0.0/9, 192.128.0.0/11, 192.160.0.0/13, 192.169.0.0/16, 192.170.0.0/15, 192.172.0.0/14, 192.176.0.0/12, 192.192.0.0/10, 193.0.0.0/8, 194.0.0.0/7, 196.0.0.0/6, 200.0.0.0/5, 208.0.0.0/4, ::/0";
+    }
+    return fullTunnelIpv6 ? "0.0.0.0/0, ::/0" : "0.0.0.0/0";
+  }
+
+  function buildLocalConf(sessionData, redactSecrets) {
+    const privVal = redactSecrets ? "<REDACTED_UNTIL_EXPORT>" : localKeys.privB64;
+    const pskVal = sessionData.preshared_key
+      ? (redactSecrets ? "<REDACTED_UNTIL_EXPORT>" : sessionData.preshared_key)
+      : null;
+    const header = sessionData.preview
+      ? "# Challenger Shield dVPN (Local Preview — connect to an enabled --enable-vpn-exit host for a live peer)\n"
+      : "# Challenger Shield dVPN (Constructed locally from validated exit fields)\n";
+    return (
+      header +
+      `[Interface]\nPrivateKey = ${privVal}\nAddress = ${sessionData.assigned_ip}\nDNS = ${sessionData.dns}\nMTU = 1420\n\n` +
+      `[Peer]\nPublicKey = ${sessionData.server_wg_pubkey}\n` +
+      (pskVal ? `PresharedKey = ${pskVal}\n` : "") +
+      `Endpoint = ${sessionData.endpoint}\nAllowedIPs = ${sessionData.allowed_ips}\nPersistentKeepalive = 25\n`
+    );
+  }
+
+  let localKeys = null;
+  let lastInfo = null;
+  let lastProbedBase = null;
+  let activeSession = null;
+  let stateGen = 0;
+
+  const urlInput = el("vpn-exit-url");
+  const statusPill = el("vpn-status-pill");
+  const nodeMeta = el("vpn-node-meta");
+  const pubInput = el("vpn-client-pubkey");
+  const confPre = el("vpn-conf-preview");
+  const provStatus = el("vpn-provision-status");
+  const copyBtn = el("vpn-copy-conf-btn");
+  const dlBtn = el("vpn-download-conf-btn");
+
+  if (!urlInput || !pubInput) return;
+
+  urlInput.value = location.origin;
+
+  function clearExportState() {
+    stateGen += 1;
+    activeSession = null;
+    confPre.textContent = "";
+    confPre.classList.add("hidden");
+    copyBtn.disabled = true;
+    dlBtn.disabled = true;
+  }
+
+  async function initKeys() {
+    clearExportState();
+    localKeys = await genWgKeypair();
+    pubInput.value = localKeys.pubB64;
+  }
+
+  function validatedBaseUrl() {
+    const raw = (urlInput.value || location.origin).trim().replace(/\/+$/, "");
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return null;
+    }
+    const isLocal = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLocal)) {
+      return null;
+    }
+    return parsed.origin;
+  }
+
+  async function probeExit() {
+    clearExportState();
+    const base = validatedBaseUrl();
+    if (!base) {
+      lastInfo = null;
+      lastProbedBase = null;
+      statusPill.textContent = "Invalid URL";
+      statusPill.className = "pill err";
+      nodeMeta.textContent = "Remote exit nodes must use HTTPS (HTTP is only allowed for localhost).";
+      return;
+    }
+    statusPill.textContent = "Probing…";
+    statusPill.className = "pill";
+    nodeMeta.textContent = `Querying ${base}/vpn/info …`;
+    try {
+      const res = await fetch(`${base}/vpn/info`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const info = await res.json();
+      lastInfo = info;
+      lastProbedBase = base;
+      if (info.enabled) {
+        statusPill.textContent = `Exit Ready · ${info.region || "mesh"}`;
+        statusPill.className = "pill ok";
+        const xrpPerGb = ((info.price_drops_per_gb || 0) / 1_000_000).toFixed(4);
+        nodeMeta.textContent = `Endpoint: ${info.endpoint || "unconfigured"} · Admission: ${info.admission_mode || "gated"} · Sessions: ${info.active_sessions}/${info.max_sessions} · Price: ${xrpPerGb} XRP/GB · DNS: ${info.dns} · Ledger #${(info.validated_ledger_seq || 0).toLocaleString()}`;
+      } else {
+        statusPill.textContent = "XRPL Relay Only";
+        statusPill.className = "pill";
+        nodeMeta.textContent = `Connected node is running in pure XRPL relay mode (--enable-vpn-exit is OFF to protect core Hetzner relay IPs). Point the URL above at a dedicated HTTPS --enable-vpn-exit host, or click Generate below to inspect a redacted preview .conf.`;
+      }
+    } catch (err) {
+      lastInfo = null;
+      lastProbedBase = null;
+      statusPill.textContent = "Unavailable";
+      statusPill.className = "pill err";
+      nodeMeta.textContent = `Could not reach ${base}/vpn/info (${err.message || err}). Ensure the target node is running the latest xrpl-light-relay build.`;
+    }
+  }
+
+  urlInput.addEventListener("change", clearExportState);
+  el("vpn-probe-btn")?.addEventListener("click", probeExit);
+
+  el("vpn-regen-key-btn")?.addEventListener("click", async () => {
+    await initKeys();
+    provStatus.textContent = `Generated fresh local Curve25519 keypair (${localKeys.nativeCrypto ? "Web Crypto X25519" : "RFC 7748 fallback"}). Previous config cleared.`;
+    provStatus.style.color = "var(--ok)";
+  });
+
+  el("vpn-provision-btn")?.addEventListener("click", async () => {
+    if (!localKeys) await initKeys();
+    const myGen = stateGen;
+    const base = validatedBaseUrl();
+    if (!base) {
+      provStatus.textContent = "Remote exit nodes must use HTTPS.";
+      provStatus.style.color = "var(--err)";
+      return;
+    }
+
+    const pqPsk = Boolean(el("vpn-opt-pq")?.checked);
+    const dnsAdblock = Boolean(el("vpn-opt-dns")?.checked);
+    const fullTunnelIpv6 = Boolean(el("vpn-opt-killswitch")?.checked);
+    const splitLan = Boolean(el("vpn-opt-split")?.checked);
+    const bearer = (el("vpn-bearer-token")?.value || "").trim();
+    const allowedIps = computeAllowedIps(fullTunnelIpv6, splitLan);
+
+    provStatus.textContent = "Requesting WireGuard tunnel session…";
+    provStatus.style.color = "var(--text-2)";
+
+    if (lastInfo && lastInfo.enabled && lastProbedBase === base) {
+      try {
+        const headers = { "Content-Type": "application/json" };
+        if (bearer) headers["Authorization"] = `Bearer ${bearer}`;
+        const res = await fetch(`${base}/vpn/session`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            client_wg_pubkey: localKeys.pubB64,
+            dns_adblock: dnsAdblock,
+            full_tunnel_ipv6: fullTunnelIpv6,
+            pq_psk: pqPsk,
+            split_lan: splitLan,
+          }),
+        });
+        const data = await res.json();
+        if (myGen !== stateGen) return; // Discard stale response if keys/exit changed
+        if (!res.ok) throw new Error(data.error || data.code || `HTTP ${res.status}`);
+
+        // Strictly validate every field returned by exit before constructing local .conf (H-05)
+        if (!isValidAssignedIp(data.assigned_ip)) throw new Error("Exit returned invalid assigned_ip");
+        if (!isValidWgKey(data.server_wg_pubkey)) throw new Error("Exit returned invalid server_wg_pubkey");
+        if (lastInfo.wg_pubkey && data.server_wg_pubkey !== lastInfo.wg_pubkey) {
+          throw new Error("Exit server_wg_pubkey mismatch vs probed /vpn/info");
+        }
+        if (!isValidEndpoint(data.endpoint)) throw new Error("Exit returned invalid endpoint");
+        if (!isValidDnsIp(data.dns)) throw new Error("Exit returned invalid DNS IP");
+        if (data.preshared_key && !isValidWgKey(data.preshared_key)) {
+          throw new Error("Exit returned invalid preshared_key");
+        }
+
+        activeSession = {
+          preview: false,
+          assigned_ip: data.assigned_ip,
+          server_wg_pubkey: data.server_wg_pubkey,
+          endpoint: data.endpoint,
+          dns: data.dns,
+          preshared_key: data.preshared_key || null,
+          allowed_ips: allowedIps,
+        };
+        confPre.textContent = buildLocalConf(activeSession, true);
+        confPre.classList.remove("hidden");
+        copyBtn.disabled = false;
+        dlBtn.disabled = false;
+        provStatus.textContent = `Session active (${data.assigned_ip}, WG ${data.wg_provisioned ? "live on exit" : "brokered"}). PrivateKey & PSK are redacted in preview and injected only on Copy/Download.`;
+        provStatus.style.color = "var(--ok)";
+        return;
+      } catch (err) {
+        if (myGen !== stateGen) return;
+        provStatus.textContent = `Exit session error: ${err.message || err}`;
+        provStatus.style.color = "var(--err)";
+        return;
+      }
+    }
+
+    // Local redacted preview mode when connected to a pure XRPL relay
+    const previewPsk = pqPsk ? toB64(crypto.getRandomValues(new Uint8Array(32))) : null;
+    activeSession = {
+      preview: true,
+      assigned_ip: "10.66.0.2/32",
+      server_wg_pubkey: "<EXIT_NODE_WG_PUBKEY>",
+      endpoint: "<EXIT_NODE_HOST>:51820",
+      dns: dnsAdblock ? "10.66.0.1" : "1.1.1.1",
+      preshared_key: previewPsk,
+      allowed_ips: allowedIps,
+    };
+    confPre.textContent = buildLocalConf(activeSession, true);
+    confPre.classList.remove("hidden");
+    copyBtn.disabled = false;
+    dlBtn.disabled = false;
+    provStatus.textContent = "Generated redacted preview .conf (current node is XRPL relay-only). Secrets are injected only during explicit Copy/Download.";
+    provStatus.style.color = "var(--warn)";
+  });
+
+  copyBtn?.addEventListener("click", async () => {
+    if (!activeSession || !localKeys) return;
+    try {
+      const fullConf = buildLocalConf(activeSession, false);
+      await navigator.clipboard.writeText(fullConf);
+      const orig = copyBtn.textContent;
+      copyBtn.textContent = "Copied (contains key) ✓";
+      setTimeout(() => { copyBtn.textContent = orig; }, 1800);
+    } catch {}
+  });
+
+  dlBtn?.addEventListener("click", () => {
+    if (!activeSession || !localKeys) return;
+    const fullConf = buildLocalConf(activeSession, false);
+    const blob = new Blob([fullConf], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "challenger-shield.conf";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  });
+
+  initKeys().then(probeExit);
+})();
