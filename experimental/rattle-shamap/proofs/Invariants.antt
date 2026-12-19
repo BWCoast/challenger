@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ⊤, ◌<◌, ◌≤◌
+from Rattle.xrpl_shamap.crate.given use
+    sha512-compress_block-given,
+    sha512-impl-Sha512-update-given
+
+abbrev pub sha512-compress_block {𝓁} : sha512-compress_block-given {𝓁, _}
+sha512-compress_block = record {
+  loop-i = λ _. ⊤;
+  loop-j = λ now. 16 ≤ now.j;
+  loop-r = λ _. ⊤;
+}
+
+abbrev pub sha512-impl-Sha512-update {𝓁} : sha512-impl-Sha512-update-given {𝓁, _}
+sha512-impl-Sha512-update = record {
+  loop-idx = λ now. now.self.old.buf_len < 128;
+}

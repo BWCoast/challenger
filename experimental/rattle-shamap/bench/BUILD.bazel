@@ -1,0 +1,11 @@
+load("//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "bench",
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "//examples/xrpl_shamap",
+        "//library/std",
+    ],
+)

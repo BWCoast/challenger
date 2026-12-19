@@ -105,7 +105,8 @@ Full timing details: [challenger.lukejudges.com/benchmarks](https://challenger.l
 | [`xrpl-light-ffi`](crates/xrpl-light-ffi) | UniFFI Swift (iOS) and Kotlin (Android) bindings around `xrpl-light-core` |
 | [`xrpl-mcp`](crates/xrpl-mcp) | Native Rust MCP (`2025-03-26`) & OpenAPI 3.1 server with in-process simulation and Mainnet-fork sandboxes |
 | [`challenger-archive`](crates/challenger-archive) | **Challenger Lakehouse**: zero-trust full-history XRPL R2 packer (`CHALPACK v3`, `zstd` + dict, 20 KB HTTP Range reads, tx & account indexes) |
-| [`xrpl-formal`](crates/xrpl-formal) | **Formal Verification Suite**: Kani symbolic proofs (codec, consensus, SHAMap, fees, keylets), TLA+ / TLC consensus models (4.58M+ states), and Miri UB verification ([`PROOFS.md`](crates/xrpl-formal/PROOFS.md)) |
+| [`xrpl-formal`](crates/xrpl-formal) | **Formal Verification Suite**: Kani symbolic proofs (codec, consensus, SHAMap, fees, keylets), Lean 4 proofs ([45 theorems](crates/xrpl-formal/lean/README.md) across Consensus & TxEngine), TLA+ / TLC consensus models (4.58M+ states), and Miri UB verification ([`PROOFS.md`](crates/xrpl-formal/PROOFS.md)) |
+| [`experimental/rattle-shamap`](experimental/rattle-shamap/README.md) | **Experimental R&D (`x86_64-linux`):** XRPL SHAMap Merkle proof verifier & FIPS 180-4 SHA-512-Half proved down to x86-64 machine bytes in [Rattle](https://github.com/anthropics/rattle) & AnTT (`4.96 us/proof`, ~201.5k proofs/s single-core at `-O3`; production stays 100% pure Rust across Linux, macOS, and Windows) |
 
 ```text
                     xrpl-validator

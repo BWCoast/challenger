@@ -1,0 +1,8 @@
+{
+  "name": "shamap",
+  "mounts": {
+    "std": "/work/rattle/antt/lib",
+    "native": "/work/rattle/antt/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

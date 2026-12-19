@@ -1,0 +1,69 @@
+#![targets("x86_64-linux")]
+
+use xrpl_shamap::{
+    verify_wire_proof_path,
+    OUTCOME_INCLUDED,
+    WIRE_TYPE_ACCOUNT_STATE,
+    WIRE_TYPE_COMPRESSED_INNER,
+};
+
+fn main() {
+    let mut key1: [u8; 32] = [0x11; 32];
+    key1[0] = 0xAB;
+
+    let mut leaf1 = Vec::new();
+    let payload: [u8; 32] = [
+        0x58, 0x52, 0x50, 0x4C, 0x5F, 0x41, 0x43, 0x43,
+        0x4F, 0x55, 0x4E, 0x54, 0x5F, 0x53, 0x54, 0x41,
+        0x54, 0x45, 0x5F, 0x53, 0x4C, 0x45, 0x5F, 0x44,
+        0x41, 0x54, 0x41, 0x5F, 0x30, 0x30, 0x30, 0x31,
+    ];
+    let mut i: usize = 0;
+    while i < 32 { leaf1.push(payload[i]); i += 1; }
+    i = 0;
+    while i < 32 { leaf1.push(key1[i]); i += 1; }
+    leaf1.push(WIRE_TYPE_ACCOUNT_STATE);
+
+    let leaf1_hash: [u8; 32] = [
+        14, 80, 225, 86, 139, 242, 170, 51, 114, 213, 150, 204, 192, 23, 233, 40,
+        35, 190, 151, 73, 25, 5, 234, 196, 4, 223, 1, 134, 75, 46, 199, 229,
+    ];
+    let inner1_hash: [u8; 32] = [
+        104, 158, 88, 162, 88, 149, 9, 80, 83, 158, 8, 131, 152, 41, 183, 44,
+        179, 227, 133, 205, 242, 99, 227, 202, 110, 187, 57, 223, 27, 176, 69, 150,
+    ];
+    let root_hash: [u8; 32] = [
+        75, 6, 222, 33, 109, 228, 173, 31, 230, 48, 88, 66, 93, 21, 69, 2,
+        2, 5, 233, 194, 29, 68, 139, 140, 226, 74, 62, 149, 91, 223, 228, 30,
+    ];
+
+    let mut inner1 = Vec::new();
+    i = 0;
+    while i < 32 { inner1.push(leaf1_hash[i]); i += 1; }
+    inner1.push(11);
+    i = 0;
+    while i < 32 { inner1.push(0x22); i += 1; }
+    inner1.push(14);
+    inner1.push(WIRE_TYPE_COMPRESSED_INNER);
+
+    let mut root_node = Vec::new();
+    i = 0;
+    while i < 32 { root_node.push(inner1_hash[i]); i += 1; }
+    root_node.push(10);
+    root_node.push(WIRE_TYPE_COMPRESSED_INNER);
+
+    let mut path = Vec::new();
+    path.push(leaf1);
+    path.push(inner1);
+    path.push(root_node);
+
+    let mut passed: usize = 0;
+    let mut iter: usize = 0;
+    while iter < 100000 {
+        if verify_wire_proof_path(&root_hash, &key1, &path[..], OUTCOME_INCLUDED) {
+            passed = passed.wrapping_add(1);
+        }
+        iter += 1;
+    }
+    assert!(passed == 100000);
+}

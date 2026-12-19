@@ -1,0 +1,160 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use refl, ◌≡◌
+
+-- XRPL SHAMap constants (matching crates/xrpl-shamap/src/node_id.rs & proof.rs)
+
+pub max_depth : ℕ
+max_depth = 64
+
+pub branches : ℕ
+branches = 16
+
+pub key_bytes : ℕ
+key_bytes = 32
+
+-- 1. Nibble & 16-way branch selection arithmetic
+
+pub byte_index : ℕ → ℕ
+byte_index depth = depth / 2
+
+pub byte_index_in_bounds : (depth : ℕ) → depth < 64 → byte_index depth < 32
+unfolding byte_index
+byte_index_in_bounds depth h = omega
+
+pub high_nibble : ℕ → ℕ
+high_nibble b = b / 16
+
+pub low_nibble : ℕ → ℕ
+low_nibble b = b % 16
+
+pub high_nibble_bound : (b : ℕ) → b < 256 → high_nibble b < 16
+unfolding high_nibble
+high_nibble_bound b h = omega
+
+pub low_nibble_bound : (b : ℕ) → b < 256 → low_nibble b < 16
+unfolding low_nibble
+low_nibble_bound b h = omega
+
+pub nibble_reconstruct : (b : ℕ) → b < 256 → high_nibble b * 16 + low_nibble b ≡ b
+unfolding high_nibble low_nibble
+nibble_reconstruct b h = omega
+
+pub select_branch : ℕ → ℕ → ℕ
+select_branch depth byte = cond (eqb (depth % 2) 0) (high_nibble byte) (low_nibble byte)
+
+pub select_branch_in_bounds : (depth byte : ℕ) → byte < 256 → select_branch depth byte < 16
+unfolding select_branch high_nibble low_nibble
+select_branch_in_bounds depth byte h = grind
+
+-- 2. Compressed inner-node wire size bound (33 bytes per branch + 1 type byte <= 529)
+
+pub compressed_wire_len : ℕ → ℕ
+compressed_wire_len k = 33 * k + 1
+
+pub compressed_wire_bound : (k : ℕ) → k ≤ 16 → compressed_wire_len k ≤ 529
+unfolding compressed_wire_len
+compressed_wire_bound k h = omega
+
+-- 3. SHAMap Proof Outcome & Terminal Node Verification
+
+pub data ProofOutcome : Type 0 where
+  Included : ProofOutcome
+  ExcludedEmptyBranch : ProofOutcome
+  ExcludedDivergentLeaf : ProofOutcome
+
+pub data ProofNode : Type 0 where
+  Inner : ℕ → ℕ → ProofNode
+  Leaf : ℕ → ℕ → ProofNode
+
+pub andb : Bool → Bool → Bool
+andb true b = b
+andb false _ = false
+
+pub notb : Bool → Bool
+notb true = false
+notb false = true
+
+-- Verify a terminal leaf against expectedHash, targetKey, and outcome
+pub verify_terminal_leaf : ℕ → ℕ → ℕ → ℕ → ProofOutcome → Bool
+verify_terminal_leaf expectedHash targetKey nodeHash leafKey Included =
+  andb (eqb nodeHash expectedHash) (eqb leafKey targetKey)
+verify_terminal_leaf expectedHash targetKey nodeHash leafKey ExcludedDivergentLeaf =
+  andb (eqb nodeHash expectedHash) (notb (eqb leafKey targetKey))
+verify_terminal_leaf _ _ _ _ ExcludedEmptyBranch = false
+
+-- Verify a proof path top-down (depth starts at 0)
+pub verify_steps : ℕ → ℕ → ℕ → List ProofNode → ProofOutcome → Bool
+verify_steps _ _ _ [] _ = false
+verify_steps depth expectedHash targetKey (Leaf nh lk ∷ []) outcome =
+  verify_terminal_leaf expectedHash targetKey nh lk outcome
+verify_steps _ _ _ (Leaf _ _ ∷ (_ ∷ _)) _ = false
+verify_steps depth expectedHash _ (Inner nh ch ∷ []) ExcludedEmptyBranch =
+  andb (ltb depth 64) (andb (eqb nh expectedHash) (eqb ch 0))
+verify_steps _ _ _ (Inner _ _ ∷ []) Included = false
+verify_steps _ _ _ (Inner _ _ ∷ []) ExcludedDivergentLeaf = false
+verify_steps depth expectedHash targetKey (Inner nh ch ∷ (n ∷ ns)) outcome =
+  andb (ltb depth 64)
+    (andb (eqb nh expectedHash)
+      (andb (notb (eqb ch 0))
+        (verify_steps (suc depth) ch targetKey (n ∷ ns) outcome)))
+
+-- Top-level SHAMap proof verifier (matching verify_and_decode_proof_path in proof.rs)
+pub verify_proof : ℕ → ℕ → List ProofNode → ProofOutcome → Bool
+verify_proof zero _ [] ExcludedEmptyBranch = true
+verify_proof zero _ [] Included = false
+verify_proof zero _ [] ExcludedDivergentLeaf = false
+verify_proof zero _ (_ ∷ _) _ = false
+verify_proof (suc r) targetKey path outcome =
+  verify_steps 0 (suc r) targetKey path outcome
+
+-- 4. Machine-Checked Soundness Theorems
+
+pub zero_root_empty_excluded : (k : ℕ) → verify_proof 0 k [] ExcludedEmptyBranch ≡ true
+unfolding verify_proof
+zero_root_empty_excluded k = refl
+
+pub zero_root_rejects_included : (k : ℕ) (p : List ProofNode) → verify_proof 0 k p Included ≡ false
+unfolding verify_proof
+zero_root_rejects_included k [] = refl
+zero_root_rejects_included k (_ ∷ _) = refl
+
+pub zero_root_rejects_nonempty : (k : ℕ) (n : ProofNode) (ns : List ProofNode) (o : ProofOutcome)
+  → verify_proof 0 k (n ∷ ns) o ≡ false
+unfolding verify_proof
+zero_root_rejects_nonempty k n ns o = refl
+
+pub nonzero_root_rejects_empty : (r k : ℕ) (o : ProofOutcome)
+  → verify_proof (suc r) k [] o ≡ false
+unfolding verify_proof verify_steps
+nonzero_root_rejects_empty r k o = refl
+
+pub included_leaf_matches_key : (eh tk nh lk : ℕ)
+  → verify_terminal_leaf eh tk nh lk Included ≡ true
+  → (nh ≡ eh) × (lk ≡ tk)
+unfolding verify_terminal_leaf andb
+included_leaf_matches_key eh tk nh lk h = grind
+
+pub divergent_leaf_ne_key : (eh tk nh lk : ℕ)
+  → verify_terminal_leaf eh tk nh lk ExcludedDivergentLeaf ≡ true
+  → (nh ≡ eh) × (lk ≢ tk)
+unfolding verify_terminal_leaf andb notb
+divergent_leaf_ne_key eh tk nh lk h = grind
+
+pub inclusion_exclusion_disjoint : (eh tk nh lk : ℕ)
+  → verify_terminal_leaf eh tk nh lk Included ≡ true
+  → verify_terminal_leaf eh tk nh lk ExcludedDivergentLeaf ≡ true
+  → ⊥
+unfolding verify_terminal_leaf andb notb
+inclusion_exclusion_disjoint eh tk nh lk h1 h2 = grind
+
+pub inner_at_max_depth_rejected : (eh tk nh ch : ℕ) (ns : List ProofNode) (o : ProofOutcome)
+  → verify_steps 64 eh tk (Inner nh ch ∷ ns) o ≡ false
+unfolding verify_steps andb
+inner_at_max_depth_rejected eh tk nh ch [] Included = refl
+inner_at_max_depth_rejected eh tk nh ch [] ExcludedDivergentLeaf = refl
+inner_at_max_depth_rejected eh tk nh ch [] ExcludedEmptyBranch = refl
+inner_at_max_depth_rejected eh tk nh ch (n ∷ ns) o = refl

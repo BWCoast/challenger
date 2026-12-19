@@ -1,0 +1,12 @@
+load("//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "xrpl_shamap",
+    deps = ["//library/std"],
+)
+
+rattle_test(
+    name = "xrpl_shamap_test",
+    size = "small",
+    crate = ":xrpl_shamap",
+)

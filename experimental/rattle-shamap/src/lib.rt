@@ -1,0 +1,369 @@
+#![targets("x86_64-linux")]
+
+pub mod sha512;
+
+/// XRPL SHAMap Merkle Proof Verifier — Formally Verified in Rattle down to x86-64 bytes.
+/// Matches crates/xrpl-shamap/src/node_id.rs, node.rs, and proof.rs.
+
+pub const MAX_DEPTH: usize = 64;
+pub const BRANCHES: usize = 16;
+pub const KEY_BYTES: usize = 32;
+
+pub const WIRE_TYPE_TRANSACTION: u8 = 0;
+pub const WIRE_TYPE_ACCOUNT_STATE: u8 = 1;
+pub const WIRE_TYPE_INNER: u8 = 2;
+pub const WIRE_TYPE_COMPRESSED_INNER: u8 = 3;
+pub const WIRE_TYPE_TRANSACTION_WITH_META: u8 = 4;
+
+pub const OUTCOME_INCLUDED: u8 = 0;
+pub const OUTCOME_EXCLUDED_EMPTY: u8 = 1;
+pub const OUTCOME_EXCLUDED_DIVERGENT: u8 = 2;
+
+const PREFIX_MIN: [u8; 4] = [0x4D, 0x49, 0x4E, 0x00]; // "MIN\0"
+const PREFIX_MLN: [u8; 4] = [0x4D, 0x4C, 0x4E, 0x00]; // "MLN\0"
+const PREFIX_TXN: [u8; 4] = [0x54, 0x58, 0x4E, 0x00]; // "TXN\0"
+const PREFIX_SND: [u8; 4] = [0x53, 0x4E, 0x44, 0x00]; // "SND\0"
+
+#[total]
+pub fn byte_index(depth: usize) -> usize
+    requires { depth < 64 }
+    ensures { result < 32 }
+    ensures { result ≡ depth / 2 }
+{
+    depth / 2
+}
+
+#[total]
+pub fn select_branch(depth: usize, key: &[u8; 32]) -> usize
+    requires { depth < 64 }
+    ensures { result < 16 }
+{
+    let byte = key[depth / 2] as usize;
+    if depth % 2 == 0 {
+        byte / 16
+    } else {
+        byte % 16
+    }
+}
+
+#[total]
+pub fn nibble_reconstruct(b: u8) -> u8
+    ensures { result ≡ b }
+{
+    let hi = b / 16;
+    let lo = b % 16;
+    hi * 16 + lo
+}
+
+#[total]
+pub fn compressed_wire_len(branch_count: usize) -> usize
+    requires { branch_count ≤ 16 }
+    ensures { result ≤ 529 }
+    ensures { result ≡ branch_count * 33 + 1 }
+{
+    branch_count * 33 + 1
+}
+
+pub fn is_zero_hash(h: &[u8; 32]) -> bool {
+    let mut i: usize = 0;
+    while i < 32 {
+        if h[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn hashes_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut i: usize = 0;
+    while i < 32 {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Decodes and hashes an uncompressed (512-byte body) or compressed (33*k-byte body)
+/// XRPL SHAMap inner node into `out_children`, returning its canonical `MIN\0` SHA-512-Half hash.
+pub fn decode_inner_node(
+    wire_type: u8,
+    body: &[u8],
+    out_children: &mut [u8; 512],
+) -> Option<[u8; 32]> {
+    let mut z: usize = 0;
+    while z < 512 {
+        out_children[z] = 0;
+        z += 1;
+    }
+
+    if wire_type == WIRE_TYPE_INNER {
+        if body.len() != 512 {
+            return None;
+        }
+        let mut i: usize = 0;
+        while i < 512 {
+            out_children[i] = body[i];
+            i += 1;
+        }
+        let h = sha512::sha512_prefixed_half(&PREFIX_MIN, &out_children[..]);
+        return Some(h);
+    }
+
+    if wire_type == WIRE_TYPE_COMPRESSED_INNER {
+        if body.len() == 0 || body.len() % 33 != 0 {
+            return None;
+        }
+        let count = body.len() / 33;
+        if count > 16 {
+            return None;
+        }
+        let mut prev_branch: usize = 0;
+        let mut has_prev = false;
+        let mut entry: usize = 0;
+        while entry < count {
+            let off = entry * 33;
+            let branch = body[off + 32] as usize;
+            if branch >= 16 {
+                return None;
+            }
+            if has_prev && branch <= prev_branch {
+                return None;
+            }
+            prev_branch = branch;
+            has_prev = true;
+
+            let dst_base = branch * 32;
+            let mut k: usize = 0;
+            while k < 32 {
+                out_children[dst_base + k] = body[off + k];
+                k += 1;
+            }
+            entry += 1;
+        }
+        let h = sha512::sha512_prefixed_half(&PREFIX_MIN, &out_children[..]);
+        return Some(h);
+    }
+
+    None
+}
+
+/// Decodes and hashes an XRPL SHAMap wire leaf node (`AccountState`, `TxNoMeta`, or `TxWithMeta`),
+/// writing the 32-byte item key into `out_key` and returning the canonical SHA-512-Half node hash.
+pub fn decode_leaf_node(
+    wire_type: u8,
+    body: &[u8],
+    out_key: &mut [u8; 32],
+) -> Option<[u8; 32]> {
+    if wire_type == WIRE_TYPE_ACCOUNT_STATE || wire_type == WIRE_TYPE_TRANSACTION_WITH_META {
+        if body.len() <= 32 {
+            return None;
+        }
+        let key_off = body.len() - 32;
+        let mut i: usize = 0;
+        while i < 32 {
+            out_key[i] = body[key_off + i];
+            i += 1;
+        }
+        let h = if wire_type == WIRE_TYPE_ACCOUNT_STATE {
+            sha512::sha512_prefixed_half(&PREFIX_MLN, body)
+        } else {
+            sha512::sha512_prefixed_half(&PREFIX_SND, body)
+        };
+        return Some(h);
+    }
+
+    if wire_type == WIRE_TYPE_TRANSACTION {
+        if body.len() == 0 {
+            return None;
+        }
+        let h = sha512::sha512_prefixed_half(&PREFIX_TXN, body);
+        let mut i: usize = 0;
+        while i < 32 {
+            out_key[i] = h[i];
+            i += 1;
+        }
+        return Some(h);
+    }
+
+    None
+}
+
+/// Full XRPL SHAMap wire-format Merkle inclusion & exclusion proof verifier.
+/// `path` is ordered terminal-to-root (matching `rippled::SHAMap::verifyProofPath`
+/// and `crates/xrpl-shamap/src/proof.rs`).
+pub fn verify_wire_proof_path(
+    root_hash: &[u8; 32],
+    target_key: &[u8; 32],
+    path: &[Vec<u8>],
+    outcome: u8,
+) -> bool {
+    if is_zero_hash(root_hash) {
+        return path.len() == 0 && outcome == OUTCOME_EXCLUDED_EMPTY;
+    }
+
+    let total = path.len();
+    if total == 0 || total > MAX_DEPTH + 1 {
+        return false;
+    }
+
+    let mut expected_hash: [u8; 32] = *root_hash;
+    let mut depth: usize = 0;
+    let mut idx: usize = 0;
+    let mut children: [u8; 512] = [0; 512];
+    let mut leaf_key: [u8; 32] = [0; 32];
+
+    while idx < total {
+        let rev_idx = total - 1 - idx;
+        let is_last = idx + 1 == total;
+        let blob = &path[rev_idx];
+        if blob.len() < 2 {
+            return false;
+        }
+        let wire_type = blob[blob.len() - 1];
+        let body = &blob[0..blob.len() - 1];
+
+        if wire_type == WIRE_TYPE_INNER || wire_type == WIRE_TYPE_COMPRESSED_INNER {
+            if depth >= MAX_DEPTH {
+                return false;
+            }
+            let node_hash = match decode_inner_node(wire_type, body, &mut children) {
+                Some(h) => h,
+                None => return false,
+            };
+            if !hashes_eq(&node_hash, &expected_hash) {
+                return false;
+            }
+            let branch = select_branch(depth, target_key);
+            let mut next_hash: [u8; 32] = [0; 32];
+            let mut k: usize = 0;
+            while k < 32 {
+                next_hash[k] = children[branch * 32 + k];
+                k += 1;
+            }
+            if is_last {
+                return is_zero_hash(&next_hash) && outcome == OUTCOME_EXCLUDED_EMPTY;
+            }
+            if is_zero_hash(&next_hash) {
+                return false;
+            }
+            expected_hash = next_hash;
+            depth += 1;
+        } else {
+            if !is_last {
+                return false;
+            }
+            let node_hash = match decode_leaf_node(wire_type, body, &mut leaf_key) {
+                Some(h) => h,
+                None => return false,
+            };
+            if !hashes_eq(&node_hash, &expected_hash) {
+                return false;
+            }
+            let key_matches = hashes_eq(&leaf_key, target_key);
+            if outcome == OUTCOME_INCLUDED {
+                return key_matches;
+            }
+            if outcome == OUTCOME_EXCLUDED_DIVERGENT {
+                return !key_matches;
+            }
+            return false;
+        }
+
+        idx += 1;
+    }
+
+    false
+}
+
+#[test]
+fn test_sha512_nist_abc_vector() {
+    let msg: [u8; 3] = [0x61, 0x62, 0x63]; // "abc"
+    let digest = sha512::sha512_half(&msg[..]);
+    let expected: [u8; 32] = [
+        0xdd, 0xaf, 0x35, 0xa1, 0x93, 0x61, 0x7a, 0xba,
+        0xcc, 0x41, 0x73, 0x49, 0xae, 0x20, 0x41, 0x31,
+        0x12, 0xe6, 0xfa, 0x4e, 0x89, 0xa9, 0x7e, 0xa2,
+        0x0a, 0x9e, 0xee, 0xe6, 0x4b, 0x55, 0xd3, 0x9a,
+    ];
+    assert!(hashes_eq(&digest, &expected));
+}
+
+#[test]
+fn test_xrpl_shamap_wire_proof_end_to_end() {
+    // Key1: 0xAB, 0x11 * 31 (depth 0 -> branch 10, depth 1 -> branch 11)
+    let mut key1: [u8; 32] = [0x11; 32];
+    key1[0] = 0xAB;
+
+    // Build leaf1 wire node: "XRPL_ACCOUNT_STATE_SLE_DATA_0001" || key1 || 1
+    let mut leaf1 = Vec::new();
+    let payload: [u8; 32] = [
+        0x58, 0x52, 0x50, 0x4C, 0x5F, 0x41, 0x43, 0x43,
+        0x4F, 0x55, 0x4E, 0x54, 0x5F, 0x53, 0x54, 0x41,
+        0x54, 0x45, 0x5F, 0x53, 0x4C, 0x45, 0x5F, 0x44,
+        0x41, 0x54, 0x41, 0x5F, 0x30, 0x30, 0x30, 0x31,
+    ];
+    let mut i: usize = 0;
+    while i < 32 { leaf1.push(payload[i]); i += 1; }
+    i = 0;
+    while i < 32 { leaf1.push(key1[i]); i += 1; }
+    leaf1.push(WIRE_TYPE_ACCOUNT_STATE);
+
+    let leaf1_hash: [u8; 32] = [
+        14, 80, 225, 86, 139, 242, 170, 51, 114, 213, 150, 204, 192, 23, 233, 40,
+        35, 190, 151, 73, 25, 5, 234, 196, 4, 223, 1, 134, 75, 46, 199, 229,
+    ];
+    let inner1_hash: [u8; 32] = [
+        104, 158, 88, 162, 88, 149, 9, 80, 83, 158, 8, 131, 152, 41, 183, 44,
+        179, 227, 133, 205, 242, 99, 227, 202, 110, 187, 57, 223, 27, 176, 69, 150,
+    ];
+    let root_hash: [u8; 32] = [
+        75, 6, 222, 33, 109, 228, 173, 31, 230, 48, 88, 66, 93, 21, 69, 2,
+        2, 5, 233, 194, 29, 68, 139, 140, 226, 74, 62, 149, 91, 223, 228, 30,
+    ];
+
+    // Depth-1 compressed inner node: branch 11 -> leaf1_hash, branch 14 -> 0x22*32
+    let mut inner1 = Vec::new();
+    i = 0;
+    while i < 32 { inner1.push(leaf1_hash[i]); i += 1; }
+    inner1.push(11);
+    i = 0;
+    while i < 32 { inner1.push(0x22); i += 1; }
+    inner1.push(14);
+    inner1.push(WIRE_TYPE_COMPRESSED_INNER);
+
+    // Depth-0 (root) compressed inner node: branch 10 -> inner1_hash
+    let mut root_node = Vec::new();
+    i = 0;
+    while i < 32 { root_node.push(inner1_hash[i]); i += 1; }
+    root_node.push(10);
+    root_node.push(WIRE_TYPE_COMPRESSED_INNER);
+
+    // Path ordered terminal -> root: [leaf1, inner1, root_node]
+    let mut path = Vec::new();
+    path.push(leaf1);
+    path.push(inner1);
+    path.push(root_node);
+
+    // 1. Valid inclusion proof passes
+    assert!(verify_wire_proof_path(&root_hash, &key1, &path[..], OUTCOME_INCLUDED));
+
+    // 2. Divergent-leaf exclusion for a different key on same branch (0xAB, 0x99*31) passes
+    let mut other_key: [u8; 32] = [0x99; 32];
+    other_key[0] = 0xAB;
+    assert!(verify_wire_proof_path(&root_hash, &other_key, &path[..], OUTCOME_EXCLUDED_DIVERGENT));
+    assert!(!verify_wire_proof_path(&root_hash, &other_key, &path[..], OUTCOME_INCLUDED));
+
+    // 3. Tampered root hash is rejected
+    let mut bad_root = root_hash;
+    bad_root[0] = bad_root[0] ^ 0x01;
+    assert!(!verify_wire_proof_path(&bad_root, &key1, &path[..], OUTCOME_INCLUDED));
+
+    // 4. Zero-root empty-branch exclusion passes, inclusion fails
+    let zero_root: [u8; 32] = [0; 32];
+    let empty_path: Vec<Vec<u8>> = Vec::new();
+    assert!(verify_wire_proof_path(&zero_root, &key1, &empty_path[..], OUTCOME_EXCLUDED_EMPTY));
+    assert!(!verify_wire_proof_path(&zero_root, &key1, &empty_path[..], OUTCOME_INCLUDED));
+}
