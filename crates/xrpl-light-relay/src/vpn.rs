@@ -2,7 +2,7 @@
 //!
 //! Disabled by default so core XRPL relays/hubs/validators never expose VPN exit functionality.
 //! On dedicated VPN-friendly exit hosts, operators enable `--enable-vpn-exit` to broker
-//! zero-account WireGuard + Post-Quantum PSK sessions with transactional peer lifecycle management.
+//! zero-account WireGuard + NIST FIPS 203 ML-KEM-1024 sessions with transactional lifecycle control.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -10,12 +10,15 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fips203::ml_kem_1024;
+use fips203::traits::{Encaps, SerDes};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 /// Maximum concurrent sessions an exit node can allocate from the 10.66.0.0/16 pool.
 pub const DEFAULT_VPN_MAX_SESSIONS: usize = 512;
@@ -168,11 +171,85 @@ impl std::fmt::Debug for VpnSession {
     }
 }
 
+/// Combined single-lock session store (eliminates lock-order inversion deadlocks).
+struct SessionStore {
+    sessions: HashMap<String, VpnSession>,
+    pubkey_index: HashMap<String, String>,
+    next_host_offset: u16,
+}
+
+impl SessionStore {
+    fn new() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            pubkey_index: HashMap::new(),
+            next_host_offset: 2, // 10.66.0.1 reserved for exit gateway/DNS
+        }
+    }
+
+    fn allocate_ip(&mut self) -> Result<Ipv4Addr, (u16, &'static str, String)> {
+        for _ in 0..65000 {
+            let offset = self.next_host_offset;
+            self.next_host_offset = if offset >= 65530 { 2 } else { offset + 1 };
+            let candidate = Ipv4Addr::new(10, 66, (offset >> 8) as u8, (offset & 0xff) as u8);
+            if candidate.octets()[3] == 0 || candidate.octets()[3] == 255 {
+                continue;
+            }
+            if !self.sessions.values().any(|s| s.assigned_ip == candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err((503, "POOL_EXHAUSTED", "VPN IP address pool exhausted".to_string()))
+    }
+}
+
+/// RAII guard that rolls back a `Provisioning` reservation on ANY early return, error,
+/// semaphore failure, or task cancellation unless explicitly committed via `commit()`.
+struct ReservationGuard<'a> {
+    store: &'a Mutex<SessionStore>,
+    session_id: String,
+    client_pubkey: String,
+    replaced_session: Option<VpnSession>,
+    committed: bool,
+}
+
+impl<'a> ReservationGuard<'a> {
+    fn commit(mut self) {
+        if let Ok(mut st) = self.store.lock() {
+            if let Some(sess) = st.sessions.get_mut(&self.session_id) {
+                sess.status = SessionStatus::Active;
+            }
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Ok(mut st) = self.store.lock() {
+            st.sessions.remove(&self.session_id);
+            if let Some(prev) = self.replaced_session.take() {
+                st.pubkey_index
+                    .insert(prev.client_wg_pubkey.clone(), prev.session_id.clone());
+                st.sessions.insert(prev.session_id.clone(), prev);
+            } else if st
+                .pubkey_index
+                .get(&self.client_pubkey)
+                .map(String::as_str)
+                == Some(self.session_id.as_str())
+            {
+                st.pubkey_index.remove(&self.client_pubkey);
+            }
+        }
+    }
+}
+
 pub struct VpnExitState {
     pub config: VpnExitConfig,
-    sessions: Mutex<HashMap<String, VpnSession>>,
-    pubkey_index: Mutex<HashMap<String, String>>,
-    next_host_offset: Mutex<u16>,
+    store: Mutex<SessionStore>,
     per_ip_recent: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     wg_sem: Semaphore,
 }
@@ -202,6 +279,10 @@ pub struct VpnInfoResponse {
 #[derive(Debug, Deserialize)]
 pub struct CreateSessionRequest {
     pub client_wg_pubkey: String,
+    /// Base64-encoded 1,568-byte NIST FIPS 203 ML-KEM-1024 encapsulation key.
+    /// Required whenever `pq_psk` is true (fail-closed: no silent plaintext PSK downgrade).
+    #[serde(default)]
+    pub client_mlkem_ek: Option<String>,
     #[serde(default = "default_true")]
     pub dns_adblock: bool,
     #[serde(default = "default_true")]
@@ -217,7 +298,7 @@ fn default_true() -> bool {
 }
 
 /// Structured WireGuard session response. Never includes raw server-generated `.conf` text
-/// so browsers always construct configurations locally from strictly validated typed fields.
+/// or plaintext PSKs; when `pq_psk` is enabled, returns only `mlkem_ciphertext`.
 #[derive(Serialize)]
 pub struct CreateSessionResponse {
     pub session_id: String,
@@ -227,7 +308,12 @@ pub struct CreateSessionResponse {
     pub server_wg_pubkey: String,
     pub endpoint: String,
     pub dns: String,
+    /// Always `None` when ML-KEM-1024 is used (plaintext PSKs are never sent on the wire).
     pub preshared_key: Option<String>,
+    /// Base64-encoded 1,568-byte NIST FIPS 203 ML-KEM-1024 ciphertext encapsulating the WireGuard PSK.
+    pub mlkem_ciphertext: Option<String>,
+    /// Post-quantum KEM algorithm used (`"ML-KEM-1024"` when encapsulated).
+    pub pq_kem_alg: Option<&'static str>,
     pub expires_at_unix: u64,
     pub wg_provisioned: bool,
 }
@@ -240,6 +326,8 @@ impl std::fmt::Debug for CreateSessionResponse {
             .field("assigned_ip", &self.assigned_ip)
             .field("endpoint", &self.endpoint)
             .field("preshared_key", &self.preshared_key.as_ref().map(|_| "<redacted>"))
+            .field("mlkem_ciphertext", &self.mlkem_ciphertext.as_ref().map(|_| "<present>"))
+            .field("pq_kem_alg", &self.pq_kem_alg)
             .field("wg_provisioned", &self.wg_provisioned)
             .finish()
     }
@@ -255,9 +343,7 @@ impl VpnExitState {
     pub fn new(config: VpnExitConfig) -> Self {
         Self {
             config,
-            sessions: Mutex::new(HashMap::new()),
-            pubkey_index: Mutex::new(HashMap::new()),
-            next_host_offset: Mutex::new(2), // 10.66.0.1 reserved for exit gateway/DNS
+            store: Mutex::new(SessionStore::new()),
             per_ip_recent: Mutex::new(HashMap::new()),
             wg_sem: Semaphore::new(4),
         }
@@ -266,13 +352,20 @@ impl VpnExitState {
     /// Strictly read-only status summary (never mutates session state or triggers reaping).
     pub fn info(&self, validated_ledger_seq: u64) -> VpnInfoResponse {
         let (active, pending) = self
-            .sessions
+            .store
             .lock()
-            .map(|m| {
-                let a = m.values().filter(|s| s.status == SessionStatus::Active).count();
-                let p = m
+            .map(|st| {
+                let a = st
+                    .sessions
                     .values()
-                    .filter(|s| matches!(s.status, SessionStatus::Revoking | SessionStatus::RemovalFailed))
+                    .filter(|s| s.status == SessionStatus::Active)
+                    .count();
+                let p = st
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        matches!(s.status, SessionStatus::Revoking | SessionStatus::RemovalFailed)
+                    })
                     .count();
                 (a, p)
             })
@@ -311,6 +404,7 @@ impl VpnExitState {
 
         let mut features = vec!["wireguard", "ram-only", "dns-adblock", "full-tunnel-ipv6"];
         if self.config.pq_psk {
+            features.push("ml-kem-1024");
             features.push("pq-psk");
         }
         if self.config.multi_hop_entry.is_some() {
@@ -378,12 +472,12 @@ impl VpnExitState {
     pub async fn reap_expired(&self) -> (usize, usize) {
         let now = Instant::now();
         let candidates: Vec<(String, String)> = {
-            let mut sessions = match self.sessions.lock() {
+            let mut st = match self.store.lock() {
                 Ok(g) => g,
                 Err(_) => return (0, 0),
             };
             let mut list = Vec::new();
-            for sess in sessions.values_mut() {
+            for sess in st.sessions.values_mut() {
                 let due = (sess.status == SessionStatus::Active && now >= sess.expires_at)
                     || sess.status == SessionStatus::RemovalFailed;
                 if due {
@@ -404,17 +498,20 @@ impl VpnExitState {
                 true
             };
 
-            if let Ok(mut sessions) = self.sessions.lock() {
+            if let Ok(mut st) = self.store.lock() {
                 if wg_ok {
-                    if let Some(sess) = sessions.remove(&sid) {
-                        if let Ok(mut idx) = self.pubkey_index.lock() {
-                            if idx.get(&sess.client_wg_pubkey).map(String::as_str) == Some(sid.as_str()) {
-                                idx.remove(&sess.client_wg_pubkey);
-                            }
+                    if let Some(sess) = st.sessions.remove(&sid) {
+                        if st
+                            .pubkey_index
+                            .get(&sess.client_wg_pubkey)
+                            .map(String::as_str)
+                            == Some(sid.as_str())
+                        {
+                            st.pubkey_index.remove(&sess.client_wg_pubkey);
                         }
                         removed += 1;
                     }
-                } else if let Some(sess) = sessions.get_mut(&sid) {
+                } else if let Some(sess) = st.sessions.get_mut(&sid) {
                     sess.status = SessionStatus::RemovalFailed;
                     failed += 1;
                 }
@@ -440,18 +537,13 @@ impl VpnExitState {
         // Fail-closed admission control: require either --vpn-access-token or explicit --vpn-free-preview.
         if let Some(ref expected) = self.config.access_token {
             let supplied = bearer_token.unwrap_or("");
-            // Renewal may supply a session management token; check access_token first, else verify renewal below.
             let is_access_ok = ct_eq_bytes(supplied.as_bytes(), expected.as_bytes());
-            if !is_access_ok {
-                // Allow through ONLY if it matches an existing session's management token for this pubkey.
-                let renewal_ok = self.verify_renewal_token(req.client_wg_pubkey.trim(), supplied);
-                if !renewal_ok {
-                    return Err((
-                        401,
-                        "UNAUTHORIZED",
-                        "valid Bearer admission or session management token required".to_string(),
-                    ));
-                }
+            if !is_access_ok && !self.verify_renewal_token(req.client_wg_pubkey.trim(), supplied) {
+                return Err((
+                    401,
+                    "UNAUTHORIZED",
+                    "valid Bearer admission or session management token required".to_string(),
+                ));
             }
         } else if !self.config.free_preview {
             return Err((
@@ -488,6 +580,58 @@ impl VpnExitState {
             )
         })?;
 
+        // Fail-closed PQ negotiation (M-01): never silently downgrade or emit plaintext PSK.
+        let (wg_psk_for_install, mlkem_ciphertext, pq_kem_alg): (
+            Option<Zeroizing<String>>,
+            Option<String>,
+            Option<&'static str>,
+        ) = if req.pq_psk {
+            if !self.config.pq_psk {
+                return Err((
+                    400,
+                    "PQ_UNAVAILABLE",
+                    "post-quantum ML-KEM-1024 is disabled on this exit node".to_string(),
+                ));
+            }
+            let ek_b64 = req.client_mlkem_ek.as_deref().ok_or_else(|| {
+                (
+                    400,
+                    "MLKEM_EK_REQUIRED",
+                    "client_mlkem_ek is required when pq_psk is true (plaintext PSK fallback is disabled)"
+                        .to_string(),
+                )
+            })?;
+            let ek_bytes = b64_decode_exact_canonical(ek_b64.trim(), ml_kem_1024::EK_LEN)
+                .ok_or_else(|| {
+                    (
+                        400,
+                        "INVALID_MLKEM_EK",
+                        "invalid client_mlkem_ek: expected canonical base64 1568-byte ML-KEM-1024 encapsulation key"
+                            .to_string(),
+                    )
+                })?;
+            let ek_arr: [u8; ml_kem_1024::EK_LEN] = ek_bytes.try_into().map_err(|_| {
+                (400, "INVALID_MLKEM_EK", "invalid ML-KEM-1024 key length".to_string())
+            })?;
+            let ek = ml_kem_1024::EncapsKey::try_from_bytes(ek_arr).map_err(|_| {
+                (
+                    400,
+                    "INVALID_MLKEM_EK",
+                    "client_mlkem_ek failed FIPS 203 modulus validation".to_string(),
+                )
+            })?;
+            // Encapsulate BEFORE reserving a session slot so failure cannot leak reservations.
+            let (ssk, ct) = ek.try_encaps().map_err(|_| {
+                (500, "MLKEM_ENCAPS_FAILED", "ML-KEM-1024 encapsulation failed".to_string())
+            })?;
+            let ssk_raw = Zeroizing::new(ssk.into_bytes());
+            let psk_b64 = Zeroizing::new(b64_encode(&ssk_raw[..]));
+            let ct_b64 = b64_encode(&ct.into_bytes());
+            (Some(psk_b64), Some(ct_b64), Some("ML-KEM-1024"))
+        } else {
+            (None, None, None)
+        };
+
         let ttl = Duration::from_secs(self.config.session_ttl_secs.max(60));
         let now = Instant::now();
         let expires_at = now + ttl;
@@ -500,19 +644,15 @@ impl VpnExitState {
         let (new_mgmt_token, new_mgmt_hash) = generate_management_token();
         let new_session_id = generate_session_id();
 
-        // Phase 1: Reserve slot/IP atomically before invoking WireGuard.
+        // Phase 1: Reserve slot/IP atomically under a single lock, protected by RAII ReservationGuard.
         let (assigned_ip, replaced_session): (Ipv4Addr, Option<VpnSession>) = {
-            let mut sessions = self
-                .sessions
+            let mut st = self
+                .store
                 .lock()
                 .map_err(|_| (500, "INTERNAL_ERROR", "session store lock error".to_string()))?;
-            let mut pubkey_idx = self
-                .pubkey_index
-                .lock()
-                .map_err(|_| (500, "INTERNAL_ERROR", "pubkey index lock error".to_string()))?;
 
-            if let Some(existing_id) = pubkey_idx.get(&client_pubkey).cloned() {
-                let existing = sessions.get(&existing_id).cloned().ok_or_else(|| {
+            if let Some(existing_id) = st.pubkey_index.get(&client_pubkey).cloned() {
+                let existing = st.sessions.get(&existing_id).cloned().ok_or_else(|| {
                     (500, "INTERNAL_ERROR", "inconsistent session index".to_string())
                 })?;
                 if existing.status != SessionStatus::Active {
@@ -522,7 +662,6 @@ impl VpnExitState {
                         "peer session is currently transitioning; retry shortly".to_string(),
                     ));
                 }
-                // Explicit ownership check: renewing an existing pubkey requires its Bearer management token.
                 let supplied = bearer_token.unwrap_or("");
                 if !verify_token_hash(supplied, &existing.mgmt_token_hash) {
                     return Err((
@@ -533,8 +672,8 @@ impl VpnExitState {
                     ));
                 }
                 let ip = existing.assigned_ip;
-                sessions.remove(&existing_id);
-                sessions.insert(
+                st.sessions.remove(&existing_id);
+                st.sessions.insert(
                     new_session_id.clone(),
                     VpnSession {
                         session_id: new_session_id.clone(),
@@ -547,18 +686,19 @@ impl VpnExitState {
                         expires_at_unix,
                     },
                 );
-                pubkey_idx.insert(client_pubkey.clone(), new_session_id.clone());
+                st.pubkey_index
+                    .insert(client_pubkey.clone(), new_session_id.clone());
                 (ip, Some(existing))
             } else {
-                if sessions.len() >= self.config.max_sessions {
+                if st.sessions.len() >= self.config.max_sessions {
                     return Err((
                         503,
                         "EXIT_AT_CAPACITY",
                         "exit node at max VPN session capacity; try another region".to_string(),
                     ));
                 }
-                let ip = self.allocate_ip(&sessions)?;
-                sessions.insert(
+                let ip = st.allocate_ip()?;
+                st.sessions.insert(
                     new_session_id.clone(),
                     VpnSession {
                         session_id: new_session_id.clone(),
@@ -571,23 +711,22 @@ impl VpnExitState {
                         expires_at_unix,
                     },
                 );
-                pubkey_idx.insert(client_pubkey.clone(), new_session_id.clone());
+                st.pubkey_index
+                    .insert(client_pubkey.clone(), new_session_id.clone());
                 (ip, None)
             }
         };
 
-        // Generate per-session PQ PSK in a zeroized stack buffer (never stored in VpnSession).
-        let mut psk_raw = [0u8; 32];
-        let psk_b64 = if self.config.pq_psk && req.pq_psk {
-            rand::rngs::OsRng.fill_bytes(&mut psk_raw);
-            let encoded = b64_encode(&psk_raw);
-            zeroize_bytes(&mut psk_raw);
-            Some(encoded)
-        } else {
-            None
+        let guard = ReservationGuard {
+            store: &self.store,
+            session_id: new_session_id.clone(),
+            client_pubkey: client_pubkey.clone(),
+            replaced_session,
+            committed: false,
         };
 
         // Phase 2: Provision WireGuard peer (bounded concurrency + timeout).
+        // Any error or cancellation here drops `guard`, rolling back the reservation atomically.
         let mut wg_provisioned = false;
         if self.config.wg_manage {
             let _permit = self
@@ -595,23 +734,9 @@ impl VpnExitState {
                 .acquire()
                 .await
                 .map_err(|_| (503, "WG_BUSY", "WireGuard semaphore closed".to_string()))?;
-            if let Err(err) = self
-                .wg_add_peer(&client_pubkey, assigned_ip, psk_b64.as_deref())
-                .await
-            {
+            let psk_ref = wg_psk_for_install.as_deref().map(String::as_str);
+            if let Err(err) = self.wg_add_peer(&client_pubkey, assigned_ip, psk_ref).await {
                 tracing::warn!(session_id = %new_session_id, error = %err, "wg set peer failed; rolling back reservation");
-                // Roll back reservation atomically.
-                if let Ok(mut sessions) = self.sessions.lock() {
-                    sessions.remove(&new_session_id);
-                    if let Ok(mut idx) = self.pubkey_index.lock() {
-                        if let Some(prev) = replaced_session {
-                            idx.insert(prev.client_wg_pubkey.clone(), prev.session_id.clone());
-                            sessions.insert(prev.session_id.clone(), prev);
-                        } else {
-                            idx.remove(&client_pubkey);
-                        }
-                    }
-                }
                 return Err((
                     500,
                     "WG_PROVISION_FAILED",
@@ -620,13 +745,10 @@ impl VpnExitState {
             }
             wg_provisioned = true;
         }
+        drop(wg_psk_for_install); // Zeroizing<String> wipes heap buffer on drop
 
         // Phase 3: Commit Active state only after WireGuard confirms success.
-        if let Ok(mut sessions) = self.sessions.lock() {
-            if let Some(sess) = sessions.get_mut(&new_session_id) {
-                sess.status = SessionStatus::Active;
-            }
-        }
+        guard.commit();
 
         let dns = if req.dns_adblock {
             self.config.dns.clone()
@@ -641,7 +763,9 @@ impl VpnExitState {
             server_wg_pubkey: server_pubkey,
             endpoint,
             dns,
-            preshared_key: psk_b64,
+            preshared_key: None,
+            mlkem_ciphertext,
+            pq_kem_alg,
             expires_at_unix,
             wg_provisioned,
         })
@@ -662,11 +786,11 @@ impl VpnExitState {
         }
 
         let target_pubkey = {
-            let mut sessions = self
-                .sessions
+            let mut st = self
+                .store
                 .lock()
                 .map_err(|_| (500, "INTERNAL_ERROR", "session store lock error".to_string()))?;
-            let Some(sess) = sessions.get_mut(session_id) else {
+            let Some(sess) = st.sessions.get_mut(session_id) else {
                 return Ok(false);
             };
             if !verify_token_hash(supplied, &sess.mgmt_token_hash) {
@@ -695,8 +819,8 @@ impl VpnExitState {
                 .map_err(|_| (503, "WG_BUSY", "WireGuard semaphore closed".to_string()))?;
             if let Err(err) = self.wg_remove_peer(&target_pubkey).await {
                 tracing::warn!(session_id = %session_id, error = %err, "wg remove peer failed; marking RemovalFailed for retry");
-                if let Ok(mut sessions) = self.sessions.lock() {
-                    if let Some(sess) = sessions.get_mut(session_id) {
+                if let Ok(mut st) = self.store.lock() {
+                    if let Some(sess) = st.sessions.get_mut(session_id) {
                         sess.status = SessionStatus::RemovalFailed;
                     }
                 }
@@ -709,12 +833,15 @@ impl VpnExitState {
         }
 
         // Release IP and ownership only after confirmed removal.
-        if let Ok(mut sessions) = self.sessions.lock() {
-            if let Some(sess) = sessions.remove(session_id) {
-                if let Ok(mut idx) = self.pubkey_index.lock() {
-                    if idx.get(&sess.client_wg_pubkey).map(String::as_str) == Some(session_id) {
-                        idx.remove(&sess.client_wg_pubkey);
-                    }
+        if let Ok(mut st) = self.store.lock() {
+            if let Some(sess) = st.sessions.remove(session_id) {
+                if st
+                    .pubkey_index
+                    .get(&sess.client_wg_pubkey)
+                    .map(String::as_str)
+                    == Some(session_id)
+                {
+                    st.pubkey_index.remove(&sess.client_wg_pubkey);
                 }
             }
         }
@@ -725,41 +852,16 @@ impl VpnExitState {
         if supplied.is_empty() {
             return false;
         }
-        let Ok(idx) = self.pubkey_index.lock() else {
+        let Ok(st) = self.store.lock() else {
             return false;
         };
-        let Some(sid) = idx.get(client_pubkey) else {
+        let Some(sid) = st.pubkey_index.get(client_pubkey) else {
             return false;
         };
-        let Ok(sessions) = self.sessions.lock() else {
-            return false;
-        };
-        sessions
+        st.sessions
             .get(sid)
             .map(|s| verify_token_hash(supplied, &s.mgmt_token_hash))
             .unwrap_or(false)
-    }
-
-    fn allocate_ip(
-        &self,
-        sessions: &HashMap<String, VpnSession>,
-    ) -> Result<Ipv4Addr, (u16, &'static str, String)> {
-        let mut cursor = self
-            .next_host_offset
-            .lock()
-            .map_err(|_| (500, "INTERNAL_ERROR", "IP pool lock error".to_string()))?;
-        for _ in 0..65000 {
-            let offset = *cursor;
-            *cursor = if offset >= 65530 { 2 } else { offset + 1 };
-            let candidate = Ipv4Addr::new(10, 66, (offset >> 8) as u8, (offset & 0xff) as u8);
-            if candidate.octets()[3] == 0 || candidate.octets()[3] == 255 {
-                continue;
-            }
-            if !sessions.values().any(|s| s.assigned_ip == candidate) {
-                return Ok(candidate);
-            }
-        }
-        Err((503, "POOL_EXHAUSTED", "VPN IP address pool exhausted".to_string()))
     }
 
     async fn wg_add_peer(
@@ -875,14 +977,15 @@ pub fn is_valid_wg_pubkey_b64(s: &str) -> bool {
     let Some(decoded) = b64_decode_32_canonical(s) else {
         return false;
     };
-    !CURVE25519_LOW_ORDER_POINTS.iter().any(|bad| ct_eq_bytes(&decoded, bad))
+    !CURVE25519_LOW_ORDER_POINTS
+        .iter()
+        .any(|bad| ct_eq_bytes(&decoded, bad))
 }
 
 fn generate_management_token() -> (String, [u8; 32]) {
-    let mut raw = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
-    let token = hex::encode(raw);
-    zeroize_bytes(&mut raw);
+    let mut raw = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut raw[..]);
+    let token = hex::encode(&raw[..]);
     let digest = sha256_bytes(token.as_bytes());
     (token, digest)
 }
@@ -915,19 +1018,10 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = 0;
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 fn generate_session_id() -> String {
-    let mut raw = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
-    let id = hex::encode(raw);
-    zeroize_bytes(&mut raw);
-    id
+    let mut raw = Zeroizing::new([0u8; 16]);
+    rand::rngs::OsRng.fill_bytes(&mut raw[..]);
+    hex::encode(&raw[..])
 }
 
 fn b64_encode(input: &[u8]) -> String {
@@ -967,53 +1061,71 @@ fn b64_val(c: u8) -> Option<u32> {
     }
 }
 
-fn b64_decode_32_canonical(s: &str) -> Option<[u8; 32]> {
+fn b64_decode_exact_canonical(s: &str, expected_len: usize) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.len() != 44 || bytes[43] != b'=' {
+    let expected_b64_len = expected_len.div_ceil(3) * 4;
+    if bytes.len() != expected_b64_len || expected_b64_len == 0 {
         return None;
     }
-    let mut out = [0u8; 32];
-    let mut oi = 0usize;
-    let mut i = 0usize;
-    while i < 40 {
-        let v0 = b64_val(bytes[i])?;
-        let v1 = b64_val(bytes[i + 1])?;
-        let v2 = b64_val(bytes[i + 2])?;
-        let v3 = b64_val(bytes[i + 3])?;
-        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-        out[oi] = ((triple >> 16) & 0xff) as u8;
-        out[oi + 1] = ((triple >> 8) & 0xff) as u8;
-        out[oi + 2] = (triple & 0xff) as u8;
-        oi += 3;
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0;
+    while i < bytes.len() {
+        let c0 = bytes[i];
+        let c1 = bytes[i + 1];
+        let c2 = bytes[i + 2];
+        let c3 = bytes[i + 3];
+        let v0 = b64_val(c0)?;
+        let v1 = b64_val(c1)?;
+        if c2 == b'=' && c3 == b'=' {
+            if i + 4 != bytes.len() || (v1 & 0x0f) != 0 {
+                return None;
+            }
+            let triple = (v0 << 18) | (v1 << 12);
+            out.push(((triple >> 16) & 0xff) as u8);
+        } else if c3 == b'=' {
+            let v2 = b64_val(c2)?;
+            if i + 4 != bytes.len() || (v2 & 0x03) != 0 {
+                return None;
+            }
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6);
+            out.push(((triple >> 16) & 0xff) as u8);
+            out.push(((triple >> 8) & 0xff) as u8);
+        } else {
+            let v2 = b64_val(c2)?;
+            let v3 = b64_val(c3)?;
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+            out.push(((triple >> 16) & 0xff) as u8);
+            out.push(((triple >> 8) & 0xff) as u8);
+            out.push((triple & 0xff) as u8);
+        }
         i += 4;
     }
-    // Final 4 chars: 3 data chars + '=' -> 2 bytes, last 2 bits MUST be zero (canonical).
-    let v0 = b64_val(bytes[40])?;
-    let v1 = b64_val(bytes[41])?;
-    let v2 = b64_val(bytes[42])?;
-    if (v2 & 0x03) != 0 {
-        return None;
-    }
-    let triple = (v0 << 18) | (v1 << 12) | (v2 << 6);
-    out[30] = ((triple >> 16) & 0xff) as u8;
-    out[31] = ((triple >> 8) & 0xff) as u8;
-
-    // Canonical re-encode check
-    if b64_encode(&out) != s {
+    if out.len() != expected_len || b64_encode(&out) != s {
         return None;
     }
     Some(out)
 }
 
+fn b64_decode_32_canonical(s: &str) -> Option<[u8; 32]> {
+    let vec = b64_decode_exact_canonical(s, 32)?;
+    vec.try_into().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fips203::traits::{Decaps, KeyGen};
 
     fn random_valid_pubkey() -> String {
         let mut raw = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut raw);
-        raw[0] |= 2; // ensure not low-order
+        raw[0] |= 2;
         b64_encode(&raw)
+    }
+
+    fn random_mlkem_ek() -> (String, ml_kem_1024::DecapsKey) {
+        let (ek, dk) = ml_kem_1024::KG::try_keygen().expect("mlkem1024 keygen");
+        (b64_encode(&ek.into_bytes()), dk)
     }
 
     #[test]
@@ -1029,21 +1141,14 @@ mod tests {
     fn wg_pubkey_validation_rejects_low_order_and_non_canonical_b64() {
         let valid = random_valid_pubkey();
         assert!(is_valid_wg_pubkey_b64(&valid));
-
-        // All-zero key MUST be rejected
-        let all_zero = b64_encode(&[0u8; 32]);
-        assert!(!is_valid_wg_pubkey_b64(&all_zero));
-
-        // Low-order point [1, 0, ...] MUST be rejected
+        assert!(!is_valid_wg_pubkey_b64(&b64_encode(&[0u8; 32])));
         let mut one = [0u8; 32];
         one[0] = 1;
         assert!(!is_valid_wg_pubkey_b64(&b64_encode(&one)));
 
-        // Non-canonical trailing bits MUST be rejected
         let mut non_canon = valid.into_bytes();
-        non_canon[42] = b'B'; // sets low bit
-        let non_canon_str = String::from_utf8(non_canon).unwrap();
-        assert!(!is_valid_wg_pubkey_b64(&non_canon_str));
+        non_canon[42] = b'B';
+        assert!(!is_valid_wg_pubkey_b64(&String::from_utf8(non_canon).unwrap()));
     }
 
     #[test]
@@ -1068,6 +1173,7 @@ mod tests {
         };
         let state = VpnExitState::new(cfg);
         let client_key = random_valid_pubkey();
+        let (ek_b64, _dk) = random_mlkem_ek();
         let peer_ip: IpAddr = "203.0.113.10".parse().unwrap();
 
         let resp = state
@@ -1076,6 +1182,7 @@ mod tests {
                 None,
                 CreateSessionRequest {
                     client_wg_pubkey: client_key.clone(),
+                    client_mlkem_ek: Some(ek_b64.clone()),
                     dns_adblock: true,
                     full_tunnel_ipv6: true,
                     pq_psk: true,
@@ -1086,17 +1193,20 @@ mod tests {
             .expect("session created");
 
         assert!(resp.assigned_ip.starts_with("10.66."));
-        assert!(resp.preshared_key.is_some());
+        assert!(resp.preshared_key.is_none());
+        assert_eq!(resp.pq_kem_alg, Some("ML-KEM-1024"));
+        assert!(resp.mlkem_ciphertext.is_some());
         assert_eq!(resp.management_token.len(), 64);
         assert_eq!(state.info(1).active_sessions, 1);
 
-        // Unauthenticated hijack/renewal of same pubkey MUST fail with 409
+        // Unauthenticated hijack/renewal MUST fail with 409
         let hijack = state
             .create_session(
                 peer_ip,
                 None,
                 CreateSessionRequest {
                     client_wg_pubkey: client_key.clone(),
+                    client_mlkem_ek: Some(ek_b64.clone()),
                     dns_adblock: true,
                     full_tunnel_ipv6: true,
                     pq_psk: true,
@@ -1106,21 +1216,26 @@ mod tests {
             .await;
         assert_eq!(hijack.unwrap_err().0, 409);
 
-        // Unauthenticated revocation MUST fail with 401
-        let bad_del = state.revoke_session(&resp.session_id, None).await;
-        assert_eq!(bad_del.unwrap_err().0, 401);
+        // Unauthenticated revocation MUST fail with 401; wrong token with 403
+        assert_eq!(state.revoke_session(&resp.session_id, None).await.unwrap_err().0, 401);
+        assert_eq!(
+            state
+                .revoke_session(&resp.session_id, Some("deadbeef"))
+                .await
+                .unwrap_err()
+                .0,
+            403
+        );
 
-        // Wrong token revocation MUST fail with 403
-        let wrong_del = state.revoke_session(&resp.session_id, Some("deadbeef")).await;
-        assert_eq!(wrong_del.unwrap_err().0, 403);
-
-        // Valid Bearer renewal succeeds and rotates token
+        // Valid Bearer renewal succeeds and rotates management_token
+        let (ek_b64_2, _dk2) = random_mlkem_ek();
         let renewed = state
             .create_session(
                 peer_ip,
                 Some(&resp.management_token),
                 CreateSessionRequest {
                     client_wg_pubkey: client_key,
+                    client_mlkem_ek: Some(ek_b64_2),
                     dns_adblock: true,
                     full_tunnel_ipv6: true,
                     pq_psk: true,
@@ -1132,13 +1247,121 @@ mod tests {
         assert_eq!(renewed.assigned_ip, resp.assigned_ip);
         assert_ne!(renewed.management_token, resp.management_token);
 
-        // Revoking with rotated token succeeds
         let revoked = state
             .revoke_session(&renewed.session_id, Some(&renewed.management_token))
             .await
             .unwrap();
         assert!(revoked);
         assert_eq!(state.info(1).active_sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn pq_negotiation_fails_closed_without_plaintext_fallback() {
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: true,
+            endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            pq_psk: true,
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+
+        // pq_psk=true without client_mlkem_ek MUST fail with 400 MLKEM_EK_REQUIRED
+        let err = state
+            .create_session(
+                "203.0.113.11".parse().unwrap(),
+                None,
+                CreateSessionRequest {
+                    client_wg_pubkey: random_valid_pubkey(),
+                    client_mlkem_ek: None,
+                    dns_adblock: true,
+                    full_tunnel_ipv6: true,
+                    pq_psk: true,
+                    split_lan: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+        assert_eq!(err.1, "MLKEM_EK_REQUIRED");
+        assert_eq!(state.info(1).active_sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn mlkem1024_encaps_omits_plaintext_psk_and_decapsulates_cleanly() {
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: true,
+            region: "eu-ch".to_string(),
+            endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let (ek_b64, dk) = random_mlkem_ek();
+
+        let resp = state
+            .create_session(
+                "203.0.113.42".parse().unwrap(),
+                None,
+                CreateSessionRequest {
+                    client_wg_pubkey: random_valid_pubkey(),
+                    client_mlkem_ek: Some(ek_b64),
+                    dns_adblock: true,
+                    full_tunnel_ipv6: true,
+                    pq_psk: true,
+                    split_lan: false,
+                },
+            )
+            .await
+            .expect("mlkem session created");
+
+        assert!(resp.preshared_key.is_none());
+        assert_eq!(resp.pq_kem_alg, Some("ML-KEM-1024"));
+        let ct_b64 = resp.mlkem_ciphertext.expect("ciphertext present");
+        let ct_bytes = b64_decode_exact_canonical(&ct_b64, ml_kem_1024::CT_LEN).unwrap();
+        let ct_arr: [u8; ml_kem_1024::CT_LEN] = ct_bytes.try_into().unwrap();
+        let ct = ml_kem_1024::CipherText::try_from_bytes(ct_arr).unwrap();
+        let ssk = dk.try_decaps(&ct).expect("decapsulate");
+        let derived_psk = b64_encode(&ssk.into_bytes());
+        assert_eq!(derived_psk.len(), 44);
+    }
+
+    #[tokio::test]
+    async fn failed_wg_provision_rolls_back_reservation_cleanly() {
+        let cfg = VpnExitConfig {
+            enabled: true,
+            free_preview: true,
+            wg_manage: true,
+            wg_bin: "/nonexistent/wg-binary".to_string(),
+            endpoint: Some("vpn-ch.challenger.sh:51820".to_string()),
+            wg_pubkey: Some(random_valid_pubkey()),
+            ..VpnExitConfig::default()
+        };
+        let state = VpnExitState::new(cfg);
+        let (ek_b64, _dk) = random_mlkem_ek();
+        let err = state
+            .create_session(
+                "203.0.113.55".parse().unwrap(),
+                None,
+                CreateSessionRequest {
+                    client_wg_pubkey: random_valid_pubkey(),
+                    client_mlkem_ek: Some(ek_b64),
+                    dns_adblock: true,
+                    full_tunnel_ipv6: true,
+                    pq_psk: true,
+                    split_lan: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 500);
+        assert_eq!(err.1, "WG_PROVISION_FAILED");
+        // ReservationGuard MUST have rolled back both session and pubkey index
+        assert_eq!(state.info(1).active_sessions, 0);
+        assert!(state.store.lock().unwrap().sessions.is_empty());
+        assert!(state.store.lock().unwrap().pubkey_index.is_empty());
     }
 
     #[tokio::test]
@@ -1158,9 +1381,10 @@ mod tests {
                 None,
                 CreateSessionRequest {
                     client_wg_pubkey: random_valid_pubkey(),
+                    client_mlkem_ek: None,
                     dns_adblock: true,
                     full_tunnel_ipv6: true,
-                    pq_psk: true,
+                    pq_psk: false,
                     split_lan: false,
                 },
             )

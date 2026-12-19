@@ -4326,7 +4326,7 @@
         <div class="pay-shell">
           <div class="pay-notice">
             <span class="pay-notice-tag">Experimental</span>
-            <span>Challenger Shield dVPN · Zero-account WireGuard + Post-Quantum PSK · Settled via XRPL Payment Channels · Core Hetzner XRPL relays stay isolated (--enable-vpn-exit off).</span>
+            <span>Challenger Shield dVPN · Zero-account WireGuard + NIST FIPS 203 ML-KEM-1024 (WASM) · Settled via XRPL Payment Channels · Core Hetzner XRPL relays stay isolated (--enable-vpn-exit off).</span>
           </div>
 
           <!-- CARD 1: EXIT NODE DISCOVERY & STATUS -->
@@ -4350,10 +4350,10 @@
 
             <div class="pay-trust-bar" id="vpn-feature-pills" style="margin-top:0.75rem;">
               <span>● WireGuard</span>
-              <span>● PQ-PSK</span>
+              <span>● FIPS 203 ML-KEM-1024</span>
               <span>● RAM-Only</span>
               <span>● Threat DNS</span>
-              <span>● Kill Switch</span>
+              <span>● Full Tunnel</span>
               <span>● XRPL PayChan</span>
             </div>
           </div>
@@ -4365,13 +4365,13 @@
                 <h2 class="section-title">Security &amp; Tunnel Controls</h2>
                 <div class="mono muted" style="font-size:0.7rem;margin-top:0.15rem;">NordVPN / Surfshark feature parity with zero-account XRPL settlement</div>
               </div>
-              <span class="pill ok">Curve25519 + PSK</span>
+              <span class="pill ok">X25519 + ML-KEM-1024</span>
             </div>
 
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0.65rem;margin-top:0.35rem;">
               <label style="display:flex;align-items:flex-start;gap:0.5rem;cursor:pointer;font-size:0.78rem;line-height:1.4;padding:0.55rem;border:1px solid var(--border);border-radius:10px;">
                 <input id="vpn-opt-pq" type="checkbox" checked style="margin-top:0.18rem;accent-color:var(--ok);">
-                <span><strong>Post-Quantum PSK</strong><br><span class="muted" style="font-size:0.7rem;">256-bit per-session PresharedKey (ML-KEM ready)</span></span>
+                <span><strong>Quantum-Proof ML-KEM-1024</strong><br><span class="muted" style="font-size:0.7rem;">NIST FIPS 203 KEM in WASM (PSK never sent in plaintext)</span></span>
               </label>
 
               <label style="display:flex;align-items:flex-start;gap:0.5rem;cursor:pointer;font-size:0.78rem;line-height:1.4;padding:0.55rem;border:1px solid var(--border);border-radius:10px;">

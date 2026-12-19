@@ -420,6 +420,128 @@ pub fn pay_build_and_sign_xrp_payment(
         .map_err(|e| JsValue::from_str(&format!("serialize error: {e}")))
 }
 
+/// Ephemeral NIST FIPS 203 ML-KEM-1024 session for Challenger Shield dVPN.
+///
+/// The 3,168-byte decapsulation key (`dk`) stays strictly inside WASM linear memory,
+/// is consumed one-shot on `decapsulate_b64`, and is zeroized on drop.
+#[wasm_bindgen]
+pub struct MlKem1024Session {
+    dk: Option<fips203::ml_kem_1024::DecapsKey>,
+    ek_b64: String,
+}
+
+#[wasm_bindgen]
+impl MlKem1024Session {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Result<MlKem1024Session, JsValue> {
+        use fips203::traits::{KeyGen, SerDes};
+        let (ek, dk) = fips203::ml_kem_1024::KG::try_keygen()
+            .map_err(|_| JsValue::from_str("ML-KEM-1024 keygen failed"))?;
+        let ek_b64 = wasm_b64_encode(&ek.into_bytes());
+        Ok(Self {
+            dk: Some(dk),
+            ek_b64,
+        })
+    }
+
+    /// Returns the Base64-encoded 1,568-byte ML-KEM-1024 public encapsulation key.
+    pub fn encapsulation_key_b64(&self) -> String {
+        self.ek_b64.clone()
+    }
+
+    /// One-shot decapsulation of a Base64-encoded 1,568-byte ML-KEM-1024 ciphertext
+    /// into a 44-character Base64 32-byte WireGuard `PresharedKey`.
+    pub fn decapsulate_b64(&mut self, ct_b64: &str) -> Result<String, JsValue> {
+        use fips203::traits::{Decaps, SerDes};
+        let dk = self
+            .dk
+            .take()
+            .ok_or_else(|| JsValue::from_str("ML-KEM-1024 session already consumed"))?;
+        let raw = wasm_b64_decode_exact_canonical(ct_b64.trim(), fips203::ml_kem_1024::CT_LEN)
+            .ok_or_else(|| JsValue::from_str("invalid ML-KEM-1024 ciphertext"))?;
+        let ct_arr: [u8; fips203::ml_kem_1024::CT_LEN] = raw
+            .try_into()
+            .map_err(|_| JsValue::from_str("invalid ML-KEM-1024 ciphertext length"))?;
+        let ct = fips203::ml_kem_1024::CipherText::try_from_bytes(ct_arr)
+            .map_err(|_| JsValue::from_str("invalid ML-KEM-1024 ciphertext encoding"))?;
+        let ssk = dk
+            .try_decaps(&ct)
+            .map_err(|_| JsValue::from_str("ML-KEM-1024 decapsulation failed"))?;
+        let ssk_bytes = zeroize::Zeroizing::new(ssk.into_bytes());
+        Ok(wasm_b64_encode(&ssk_bytes[..]))
+    }
+}
+
+fn wasm_b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if i + 1 < input.len() { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if i + 2 < input.len() { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+        i += 3;
+    }
+    out
+}
+
+fn wasm_b64_val(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some((c - b'A') as u32),
+        b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+        b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn wasm_b64_decode_exact_canonical(s: &str, expected_len: usize) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    let expected_b64_len = expected_len.div_ceil(3) * 4;
+    if bytes.len() != expected_b64_len || expected_b64_len == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0;
+    while i < bytes.len() {
+        let v0 = wasm_b64_val(bytes[i])?;
+        let v1 = wasm_b64_val(bytes[i + 1])?;
+        if bytes[i + 2] == b'=' && bytes[i + 3] == b'=' {
+            if i + 4 != bytes.len() || (v1 & 0x0f) != 0 {
+                return None;
+            }
+            let triple = (v0 << 18) | (v1 << 12);
+            out.push(((triple >> 16) & 0xff) as u8);
+        } else if bytes[i + 3] == b'=' {
+            let v2 = wasm_b64_val(bytes[i + 2])?;
+            if i + 4 != bytes.len() || (v2 & 0x03) != 0 {
+                return None;
+            }
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6);
+            out.push(((triple >> 16) & 0xff) as u8);
+            out.push(((triple >> 8) & 0xff) as u8);
+        } else {
+            let v2 = wasm_b64_val(bytes[i + 2])?;
+            let v3 = wasm_b64_val(bytes[i + 3])?;
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+            out.push(((triple >> 16) & 0xff) as u8);
+            out.push(((triple >> 8) & 0xff) as u8);
+            out.push((triple & 0xff) as u8);
+        }
+        i += 4;
+    }
+    if out.len() != expected_len || wasm_b64_encode(&out) != s {
+        return None;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

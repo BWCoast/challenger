@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 axum = { version = "0.7", features = ["ws"] }
 challenger-archive = { path = "../challenger-archive" }
+fips203 = "0.4"
 futures-util = "0.3"
 hex.workspace = true
 hmac = "0.12"
@@ -38,6 +39,7 @@ xrpl-crypto.workspace = true
 xrpl-light-core.workspace = true
 xrpl-overlay.workspace = true
 xrpl-shamap.workspace = true
+zeroize = { version = "1", features = ["alloc"] }
 zstd = "0.13"
 
 [lints.rust]

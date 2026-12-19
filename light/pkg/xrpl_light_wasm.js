@@ -399,6 +399,77 @@ export class LightVerifier {
 if (Symbol.dispose) LightVerifier.prototype[Symbol.dispose] = LightVerifier.prototype.free;
 
 /**
+ * Ephemeral NIST FIPS 203 ML-KEM-1024 session for Challenger Shield dVPN.
+ *
+ * The 3,168-byte decapsulation key (`dk`) stays strictly inside WASM linear memory,
+ * is consumed one-shot on `decapsulate_b64`, and is zeroized on drop.
+ */
+export class MlKem1024Session {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        MlKem1024SessionFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_mlkem1024session_free(ptr, 0);
+    }
+    /**
+     * One-shot decapsulation of a Base64-encoded 1,568-byte ML-KEM-1024 ciphertext
+     * into a 44-character Base64 32-byte WireGuard `PresharedKey`.
+     * @param {string} ct_b64
+     * @returns {string}
+     */
+    decapsulate_b64(ct_b64) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(ct_b64, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.mlkem1024session_decapsulate_b64(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Returns the Base64-encoded 1,568-byte ML-KEM-1024 public encapsulation key.
+     * @returns {string}
+     */
+    encapsulation_key_b64() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.mlkem1024session_encapsulation_key_b64(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    constructor() {
+        const ret = wasm.mlkem1024session_new();
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        MlKem1024SessionFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+}
+if (Symbol.dispose) MlKem1024Session.prototype[Symbol.dispose] = MlKem1024Session.prototype.free;
+
+/**
  * Converts a classic `r...` XRPL address into its 32-byte `AccountRoot` SHAMap keylet hex.
  * @param {string} address
  * @returns {string}
@@ -717,6 +788,9 @@ function __wbg_get_imports() {
 const LightVerifierFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_lightverifier_free(ptr, 1));
+const MlKem1024SessionFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_mlkem1024session_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();

@@ -72,6 +72,27 @@ export class LightVerifier {
 }
 
 /**
+ * Ephemeral NIST FIPS 203 ML-KEM-1024 session for Challenger Shield dVPN.
+ *
+ * The 3,168-byte decapsulation key (`dk`) stays strictly inside WASM linear memory,
+ * is consumed one-shot on `decapsulate_b64`, and is zeroized on drop.
+ */
+export class MlKem1024Session {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * One-shot decapsulation of a Base64-encoded 1,568-byte ML-KEM-1024 ciphertext
+     * into a 44-character Base64 32-byte WireGuard `PresharedKey`.
+     */
+    decapsulate_b64(ct_b64: string): string;
+    /**
+     * Returns the Base64-encoded 1,568-byte ML-KEM-1024 public encapsulation key.
+     */
+    encapsulation_key_b64(): string;
+    constructor();
+}
+
+/**
  * Converts a classic `r...` XRPL address into its 32-byte `AccountRoot` SHAMap keylet hex.
  */
 export function account_to_keylet(address: string): string;
@@ -106,6 +127,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_lightverifier_free: (a: number, b: number) => void;
+    readonly __wbg_mlkem1024session_free: (a: number, b: number) => void;
     readonly account_to_keylet: (a: number, b: number) => [number, number, number, number];
     readonly lightverifier_ingest_manifest: (a: number, b: number, c: number) => [number, number, number];
     readonly lightverifier_ingest_manifest_bytes: (a: number, b: number, c: number) => number;
@@ -121,6 +143,9 @@ export interface InitOutput {
     readonly lightverifier_verify_validation_at: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly lightverifier_verify_validation_bytes: (a: number, b: number, c: number) => [number, number, number, number];
     readonly lightverifier_verify_validation_bytes_at: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly mlkem1024session_decapsulate_b64: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly mlkem1024session_encapsulation_key_b64: (a: number) => [number, number];
+    readonly mlkem1024session_new: () => [number, number, number];
     readonly pay_build_and_sign_xrp_payment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly pay_generate_wallet: () => [number, number, number, number];
     readonly pay_sign_handle_claim: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];

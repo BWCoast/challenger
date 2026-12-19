@@ -2,6 +2,7 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const __wbg_lightverifier_free: (a: number, b: number) => void;
+export const __wbg_mlkem1024session_free: (a: number, b: number) => void;
 export const account_to_keylet: (a: number, b: number) => [number, number, number, number];
 export const lightverifier_ingest_manifest: (a: number, b: number, c: number) => [number, number, number];
 export const lightverifier_ingest_manifest_bytes: (a: number, b: number, c: number) => number;
@@ -17,6 +18,9 @@ export const lightverifier_verify_validation: (a: number, b: number, c: number) 
 export const lightverifier_verify_validation_at: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const lightverifier_verify_validation_bytes: (a: number, b: number, c: number) => [number, number, number, number];
 export const lightverifier_verify_validation_bytes_at: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+export const mlkem1024session_decapsulate_b64: (a: number, b: number, c: number) => [number, number, number, number];
+export const mlkem1024session_encapsulation_key_b64: (a: number) => [number, number];
+export const mlkem1024session_new: () => [number, number, number];
 export const pay_build_and_sign_xrp_payment: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
 export const pay_generate_wallet: () => [number, number, number, number];
 export const pay_sign_handle_claim: (a: number, b: number, c: number, d: number, e: bigint) => [number, number, number, number];

@@ -2215,7 +2215,12 @@ async fn main() {
         .route("/metrics", get(metrics_handler))
         .route("/unl", get(unl_handler))
         .route("/vpn/info", get(vpn_info_handler))
-        .route("/vpn/session", post(vpn_create_session_handler).options(vpn_cors_preflight))
+        .route(
+            "/vpn/session",
+            post(vpn_create_session_handler)
+                .options(vpn_cors_preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/vpn/session/:id", delete(vpn_revoke_session_handler).options(vpn_cors_preflight))
         .fallback(get(static_handler))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))

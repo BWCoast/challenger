@@ -5746,6 +5746,17 @@ initSquadWars();
   let lastProbedBase = null;
   let activeSession = null;
   let stateGen = 0;
+  let pqWasmPromise = null;
+
+  async function loadPqWasm() {
+    if (!pqWasmPromise) {
+      pqWasmPromise = import("./pkg/xrpl_light_wasm.js").then(async (mod) => {
+        await mod.default();
+        return mod;
+      });
+    }
+    return pqWasmPromise;
+  }
 
   const urlInput = el("vpn-exit-url");
   const statusPill = el("vpn-status-pill");
@@ -5859,20 +5870,38 @@ initSquadWars();
     provStatus.style.color = "var(--text-2)";
 
     if (lastInfo && lastInfo.enabled && lastProbedBase === base) {
+      let kemSession = null;
       try {
+        let clientMlkemEk = null;
+        if (pqPsk) {
+          provStatus.textContent = "Generating ephemeral NIST FIPS 203 ML-KEM-1024 keypair in WASM…";
+          const wasmMod = await loadPqWasm();
+          kemSession = new wasmMod.MlKem1024Session();
+          clientMlkemEk = kemSession.encapsulation_key_b64();
+        }
+
         const headers = { "Content-Type": "application/json" };
         if (bearer) headers["Authorization"] = `Bearer ${bearer}`;
-        const res = await fetch(`${base}/vpn/session`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            client_wg_pubkey: localKeys.pubB64,
-            dns_adblock: dnsAdblock,
-            full_tunnel_ipv6: fullTunnelIpv6,
-            pq_psk: pqPsk,
-            split_lan: splitLan,
-          }),
-        });
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 15000);
+        let res;
+        try {
+          res = await fetch(`${base}/vpn/session`, {
+            method: "POST",
+            headers,
+            signal: ctrl.signal,
+            body: JSON.stringify({
+              client_wg_pubkey: localKeys.pubB64,
+              client_mlkem_ek: clientMlkemEk,
+              dns_adblock: dnsAdblock,
+              full_tunnel_ipv6: fullTunnelIpv6,
+              pq_psk: pqPsk,
+              split_lan: splitLan,
+            }),
+          });
+        } finally {
+          clearTimeout(timer);
+        }
         const data = await res.json();
         if (myGen !== stateGen) return; // Discard stale response if keys/exit changed
         if (!res.ok) throw new Error(data.error || data.code || `HTTP ${res.status}`);
@@ -5885,8 +5914,20 @@ initSquadWars();
         }
         if (!isValidEndpoint(data.endpoint)) throw new Error("Exit returned invalid endpoint");
         if (!isValidDnsIp(data.dns)) throw new Error("Exit returned invalid DNS IP");
-        if (data.preshared_key && !isValidWgKey(data.preshared_key)) {
-          throw new Error("Exit returned invalid preshared_key");
+
+        let resolvedPsk = null;
+        if (pqPsk) {
+          // Fail closed: require ML-KEM-1024 ciphertext AND reject any plaintext preshared_key (M-01).
+          if (data.preshared_key != null) {
+            throw new Error("Exit returned plaintext preshared_key in PQ mode (refusing downgrade)");
+          }
+          if (data.pq_kem_alg !== "ML-KEM-1024" || typeof data.mlkem_ciphertext !== "string") {
+            throw new Error("Exit did not complete ML-KEM-1024 encapsulation (refusing downgrade)");
+          }
+          resolvedPsk = kemSession.decapsulate_b64(data.mlkem_ciphertext);
+          if (!isValidWgKey(resolvedPsk)) {
+            throw new Error("ML-KEM-1024 decapsulation produced invalid PSK");
+          }
         }
 
         activeSession = {
@@ -5895,14 +5936,15 @@ initSquadWars();
           server_wg_pubkey: data.server_wg_pubkey,
           endpoint: data.endpoint,
           dns: data.dns,
-          preshared_key: data.preshared_key || null,
+          preshared_key: resolvedPsk,
           allowed_ips: allowedIps,
         };
         confPre.textContent = buildLocalConf(activeSession, true);
         confPre.classList.remove("hidden");
         copyBtn.disabled = false;
         dlBtn.disabled = false;
-        provStatus.textContent = `Session active (${data.assigned_ip}, WG ${data.wg_provisioned ? "live on exit" : "brokered"}). PrivateKey & PSK are redacted in preview and injected only on Copy/Download.`;
+        const pqBadge = pqPsk ? "ML-KEM-1024 PSK derived, handshake pending" : "X25519 only";
+        provStatus.textContent = `Session active (${data.assigned_ip}, ${pqBadge}, WG ${data.wg_provisioned ? "live on exit" : "brokered"}). Secrets are redacted in preview and injected only on Copy/Download.`;
         provStatus.style.color = "var(--ok)";
         return;
       } catch (err) {
@@ -5910,6 +5952,10 @@ initSquadWars();
         provStatus.textContent = `Exit session error: ${err.message || err}`;
         provStatus.style.color = "var(--err)";
         return;
+      } finally {
+        if (kemSession) {
+          try { kemSession.free(); } catch {}
+        }
       }
     }
 
@@ -5953,6 +5999,11 @@ initSquadWars();
     a.download = "challenger-shield.conf";
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
+  });
+
+  window.addEventListener("pagehide", () => {
+    clearExportState();
+    localKeys = null;
   });
 
   initKeys().then(probeExit);

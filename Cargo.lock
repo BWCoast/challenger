@@ -508,6 +508,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
+name = "fips203"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8bdb6454f692ca2a2b45cd554c6828c639d7f9c968cf83a678899ec4443a280"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "fips204"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2457,6 +2469,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "challenger-archive",
+ "fips203",
  "futures-util",
  "hex",
  "hmac",
@@ -2479,6 +2492,7 @@ dependencies = [
  "xrpl-light-core",
  "xrpl-overlay",
  "xrpl-shamap",
+ "zeroize",
  "zstd",
 ]
 
