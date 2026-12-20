@@ -46,8 +46,7 @@ use crate::sync::{
     GetLedgerReply, SyncEngine,
 };
 use crate::telemetry::{
-    message_type_wire_name, read_process_memory_bytes,
-    render_prometheus_metrics,
+    message_type_wire_name, read_process_memory_bytes, render_prometheus_metrics,
     AcquiringLedgerEntry, AmendmentItem, AmendmentsSummary, AmendmentsTelemetry,
     AvalancheStageThreshold, AvalancheThresholds, ConsensusTelemetry, DisputeEntry, FeeTelemetry,
     FlagLedgerCountdown, LedgerSummary, LedgerTelemetry, NodeTelemetry, OpenLedgerTelemetry,
@@ -267,7 +266,8 @@ impl ValidatorNode {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (telemetry_tx, telemetry_rx) = watch::channel(None);
-        let (proposed_tx_tx, _proposed_tx_rx) = tokio::sync::broadcast::channel::<Arc<String>>(2048);
+        let (proposed_tx_tx, _proposed_tx_rx) =
+            tokio::sync::broadcast::channel::<Arc<String>>(2048);
         let (validated_tip_tx, validated_tip_rx) = watch::channel(build_published_tip(&ledger_mgr));
         let rpc_metrics = Arc::new(RpcRuntimeMetrics::default());
 
@@ -378,7 +378,10 @@ impl ValidatorNode {
                 let slot: Arc<(
                     std::sync::Mutex<(Option<(std::path::PathBuf, u32, Hash256)>, bool)>,
                     std::sync::Condvar,
-                )> = Arc::new((std::sync::Mutex::new((None, false)), std::sync::Condvar::new()));
+                )> = Arc::new((
+                    std::sync::Mutex::new((None, false)),
+                    std::sync::Condvar::new(),
+                ));
                 let bg = Arc::clone(&slot);
                 let _ = std::thread::Builder::new()
                     .name("challenger-tip-io".to_owned())
@@ -4049,8 +4052,7 @@ mod tests {
         let (peer_pk, peer_sk) = Seed::from_passphrase("share-disputed-peer")
             .derive_node_keypair(KeyType::Secp256k1)
             .unwrap();
-        let mut peer_cfg =
-            OverlayConfig::new(peer_pk, peer_sk, "127.0.0.1:0".parse().unwrap());
+        let mut peer_cfg = OverlayConfig::new(peer_pk, peer_sk, "127.0.0.1:0".parse().unwrap());
         peer_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
         let (peer, _peer_rx) = OverlayManager::start(peer_cfg).await.unwrap();
         let _ = peer.connect(rt.overlay.local_addr()).await.unwrap();
@@ -4073,7 +4075,10 @@ mod tests {
         .await;
         assert!(rt.seen_txs.contains(&tx_id));
         assert_eq!(
-            rt.overlay_tx_counts.get("mtTRANSACTION").copied().unwrap_or(0),
+            rt.overlay_tx_counts
+                .get("mtTRANSACTION")
+                .copied()
+                .unwrap_or(0),
             1
         );
 
@@ -4081,7 +4086,10 @@ mod tests {
         rt.process_actions(vec![ConsensusAction::ShareDisputedTx { tx_id, raw_tx }])
             .await;
         assert_eq!(
-            rt.overlay_tx_counts.get("mtTRANSACTION").copied().unwrap_or(0),
+            rt.overlay_tx_counts
+                .get("mtTRANSACTION")
+                .copied()
+                .unwrap_or(0),
             1,
             "already-seen tx must not be re-broadcast by ShareDisputedTx"
         );
@@ -4429,7 +4437,8 @@ mod tests {
         let (peer_pk, peer_sk) = Seed::from_passphrase("untrusted-peer-l2")
             .derive_node_keypair(KeyType::Secp256k1)
             .unwrap();
-        let mut peer_cfg = OverlayConfig::new(peer_pk, peer_sk.clone(), "127.0.0.1:0".parse().unwrap());
+        let mut peer_cfg =
+            OverlayConfig::new(peer_pk, peer_sk.clone(), "127.0.0.1:0".parse().unwrap());
         peer_cfg.shared_cookie = Some(Hash256(sha512_half(b"XRPL-PLAIN-TCP")));
         let (peer_overlay, mut peer_rx) = OverlayManager::start(peer_cfg).await.unwrap();
         peer_overlay.connect(rt.overlay.local_addr()).await.unwrap();

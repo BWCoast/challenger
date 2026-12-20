@@ -1271,8 +1271,13 @@ fn affected_accounts(meta: &STObject) -> impl Iterator<Item = AccountId> + '_ {
             let account = match value {
                 STValue::Account(Some(id)) => return Some(*id),
                 STValue::Amount(amount)
-                    if [sf::LOW_LIMIT, sf::HIGH_LIMIT, sf::TAKER_PAYS, sf::TAKER_GETS]
-                        .contains(field) =>
+                    if [
+                        sf::LOW_LIMIT,
+                        sf::HIGH_LIMIT,
+                        sf::TAKER_PAYS,
+                        sf::TAKER_GETS,
+                    ]
+                    .contains(field) =>
                 {
                     match amount {
                         STAmount::Iou { issuer, .. } => *issuer,
@@ -1470,7 +1475,9 @@ where
                         entry["close_time_iso"] = ripple_epoch_to_iso(header.close_time).into();
                         entry["tx_json"] = tx_json;
                     } else {
-                        if tx_json["TransactionType"] == "Payment" && tx_json.get("Amount").is_some() {
+                        if tx_json["TransactionType"] == "Payment"
+                            && tx_json.get("Amount").is_some()
+                        {
                             tx_json["DeliverMax"] = tx_json["Amount"].clone();
                         }
                         tx_json["hash"] = hash.into();
@@ -1683,7 +1690,10 @@ pub(crate) fn nft_history_from_store(
                 continue;
             };
             let meta = deserialize(meta_bytes).ok();
-            let idx = meta.as_ref().and_then(|m| m.get_u32(&sf::TRANSACTION_INDEX)).unwrap_or(0);
+            let idx = meta
+                .as_ref()
+                .and_then(|m| m.get_u32(&sf::TRANSACTION_INDEX))
+                .unwrap_or(0);
             matching.push((
                 idx,
                 Hash256(*tx_key),
@@ -2027,7 +2037,8 @@ pub(crate) fn tx_lookup(manager: &mut LedgerManager, params: &Value) -> Result<V
     }
     let scan_min = oldest.max(latest.saturating_sub(1023));
     for seq in (scan_min..=latest).rev() {
-        let Some((header, tx_map)) = manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)? else {
+        let Some((header, tx_map)) = manager.get_header_and_tx_map_by_seq(seq).map_err(syntax)?
+        else {
             continue;
         };
         if let Some(bytes) = tx_map.get(&tx_hash.0) {
@@ -2382,10 +2393,7 @@ pub(crate) fn format_ledger_tx_entry_versioned(
         );
         if api_version >= 2 {
             if let Some(mb) = meta_bytes_opt {
-                item.insert(
-                    "meta_blob".to_owned(),
-                    Value::String(hex::encode_upper(mb)),
-                );
+                item.insert("meta_blob".to_owned(), Value::String(hex::encode_upper(mb)));
             }
         } else {
             item.insert("ledger_index".to_owned(), json!(ledger_seq));
@@ -2836,11 +2844,19 @@ fn amount_to_f64(amt: &STAmount) -> f64 {
     match amt {
         STAmount::Xrp { drops, negative } => {
             let v = (*drops as f64) / 1_000_000.0;
-            if *negative { -v } else { v }
+            if *negative {
+                -v
+            } else {
+                v
+            }
         }
         STAmount::Iou { value, .. } => {
             let v = (value.mantissa as f64) * 10f64.powi(i32::from(value.exponent));
-            if value.negative { -v } else { v }
+            if value.negative {
+                -v
+            } else {
+                v
+            }
         }
         STAmount::Mpt { value, .. } => *value as f64,
     }
@@ -3011,8 +3027,11 @@ fn ripple_path_find_impl<S: StateRead>(state: &S, params: &Value) -> Result<Valu
     let dst_amt_val = params
         .get("destination_amount")
         .ok_or_else(|| ReadErr::Rpc(RpcError::invalid_params("Missing `destination_amount`")))?;
-    let dst_amt = xrpl_codec::amount_from_json(dst_amt_val)
-        .map_err(|e| ReadErr::Rpc(RpcError::invalid_params(format!("Invalid `destination_amount`: {e}"))))?;
+    let dst_amt = xrpl_codec::amount_from_json(dst_amt_val).map_err(|e| {
+        ReadErr::Rpc(RpcError::invalid_params(format!(
+            "Invalid `destination_amount`: {e}"
+        )))
+    })?;
 
     let src_root = state
         .get_sle(&Keylet::account(&src_acct).key.0)?
@@ -3161,10 +3180,17 @@ mod tests {
         let hash = Hash256(header.hash);
         save_ledger_header_and_tx_map(&store, &header, &map).unwrap();
         let read = |forward, binary| {
-            nft_history_from_store(&store, &cache, &[(10, hash)], &json!({
-                "nft_id": id.to_string(), "api_version": 2, "limit": 1,
-                "forward": forward, "binary": binary
-            })).unwrap()["transactions"].clone()
+            nft_history_from_store(
+                &store,
+                &cache,
+                &[(10, hash)],
+                &json!({
+                    "nft_id": id.to_string(), "api_version": 2, "limit": 1,
+                    "forward": forward, "binary": binary
+                }),
+            )
+            .unwrap()["transactions"]
+                .clone()
         };
         let newest = read(false, false);
         assert_eq!(newest.as_array().unwrap().len(), 1);
@@ -3173,7 +3199,10 @@ mod tests {
         assert_eq!(read(false, false), newest);
         let oldest = read(true, true);
         let blob = hex::decode(oldest[0]["meta_blob"].as_str().unwrap()).unwrap();
-        assert_eq!(deserialize(&blob).unwrap().get_u32(&sf::TRANSACTION_INDEX), Some(0));
+        assert_eq!(
+            deserialize(&blob).unwrap().get_u32(&sf::TRANSACTION_INDEX),
+            Some(0)
+        );
     }
 
     fn make_tx_with_meta(account: AccountId, tx_index: u32, seq: u32) -> ([u8; 32], Vec<u8>) {
@@ -3272,11 +3301,14 @@ mod tests {
             (sf::MODIFIED_NODE, sf::FINAL_FIELDS, sf::TAKER_PAYS),
         ] {
             let mut fields = STObject::new();
-            fields.set_amount(field, STAmount::mpt(1, false, id).unwrap()).unwrap();
+            fields
+                .set_amount(field, STAmount::mpt(1, false, id).unwrap())
+                .unwrap();
             let mut node = STObject::new();
             node.set_object(fields_key, fields).unwrap();
             let mut meta = STObject::new();
-            meta.set_array(sf::AFFECTED_NODES, STArray(vec![(kind, node)])).unwrap();
+            meta.set_array(sf::AFFECTED_NODES, STArray(vec![(kind, node)]))
+                .unwrap();
             assert_eq!(affected_accounts(&meta).collect::<Vec<_>>(), vec![issuer]);
         }
 
@@ -3338,7 +3370,10 @@ mod tests {
         assert_eq!(first["tx"]["inLedger"], 10);
         assert_eq!(first["tx"]["hash"], hex::encode_upper(k0));
         assert!(first.get("hash").is_none());
-        assert_eq!(cache.ledger_may_touch_account(&Hash256(header.hash), &acct), Some(true));
+        assert_eq!(
+            cache.ledger_may_touch_account(&Hash256(header.hash), &acct),
+            Some(true)
+        );
         for binary in [true, false] {
             let params = json!({
                 "account": acct.to_base58(), "api_version": 2, "binary": binary, "limit": 1
@@ -3569,7 +3604,8 @@ mod tests {
             .set_amount(sf::FEE, STAmount::xrp(2_000_000).unwrap())
             .unwrap();
         let p_del = encode_pair(&acct_del, &meta_ok);
-        let out_del = format_tx_entry(&post_seq_header, &Hash256([6u8; 32]), &p_del, false).unwrap();
+        let out_del =
+            format_tx_entry(&post_seq_header, &Hash256([6u8; 32]), &p_del, false).unwrap();
         assert_eq!(out_del["delivered_amount"], "unavailable");
 
         // 4. Failed Payment (tecPATH_PARTIAL = 101 != 0) -> delivered_amount MUST be absent!

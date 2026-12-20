@@ -2918,10 +2918,15 @@ mod h8_tests {
 
         let flat_lock = Mutex::new(flat);
         let metrics = StorageMetrics::default();
-        assert!(
-            commit_flat_locked(&flat_lock, &h2, Some(&parent_pruned), &child_full, &metrics, false)
-                .unwrap()
-        );
+        assert!(commit_flat_locked(
+            &flat_lock,
+            &h2,
+            Some(&parent_pruned),
+            &child_full,
+            &metrics,
+            false
+        )
+        .unwrap());
         let guard = flat_lock.lock().unwrap();
         assert_eq!(guard.latest_seq(), 2);
         assert_eq!(guard.root_hash(), child_full.root_hash());
@@ -2940,10 +2945,15 @@ mod h8_tests {
         h3.account_hash = parent.root_hash();
         h3.update_hash();
         drop(guard);
-        assert!(
-            commit_flat_locked(&flat_lock, &h3, Some(&child_full), &bad_pruned, &metrics, false)
-                .is_err()
-        );
+        assert!(commit_flat_locked(
+            &flat_lock,
+            &h3,
+            Some(&child_full),
+            &bad_pruned,
+            &metrics,
+            false
+        )
+        .is_err());
 
         drop(flat_lock);
         let _ = fs::remove_dir_all(&dir);

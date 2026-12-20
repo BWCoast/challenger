@@ -196,11 +196,7 @@ impl Slab {
 
     fn pop_from_chunk(&mut self, cid: u32) -> Option<u32> {
         let idx = self.free_by_chunk.get_mut(&cid)?.pop()?;
-        if self
-            .free_by_chunk
-            .get(&cid)
-            .is_some_and(Vec::is_empty)
-        {
+        if self.free_by_chunk.get(&cid).is_some_and(Vec::is_empty) {
             self.free_by_chunk.remove(&cid);
             if self.active_alloc_chunk == Some(cid) {
                 self.active_alloc_chunk = None;
@@ -272,11 +268,7 @@ impl Slab {
         }
         // 2. Pick a chunk that has accumulated enough free slots to amortize its CoW copy.
         while let Some(cid) = self.ready_chunks.pop() {
-            if self
-                .free_by_chunk
-                .get(&cid)
-                .is_some_and(|v| !v.is_empty())
-            {
+            if self.free_by_chunk.get(&cid).is_some_and(|v| !v.is_empty()) {
                 self.active_alloc_chunk = Some(cid);
                 if let Some(idx) = self.pop_from_chunk(cid) {
                     return idx;
