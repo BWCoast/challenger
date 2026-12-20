@@ -2333,6 +2333,7 @@ pub(crate) fn tx_lookup_from_store(
 /// Formats a single transaction entry for `ledger(transactions: true)` using `rippled`'s
 /// API v1 flat tx + `"metaData"` JSON schema (or hex hash / binary blob when requested).
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn format_ledger_tx_entry(
     key: &[u8; 32],
     payload: &[u8],
@@ -3656,7 +3657,7 @@ mod tests {
         let chk = xrpl_crypto::sha256(&xrpl_crypto::sha256(&raw));
         raw.extend_from_slice(&chk[..4]);
         let alpha = xrpl_crypto::XRPL_ALPHABET;
-        let mut digits = vec![0u8; 40];
+        let mut digits = [0u8; 40];
         let mut dlen = 0usize;
         for &b in &raw {
             let mut carry = u32::from(b);
@@ -3787,10 +3788,12 @@ mod tests {
         xrpl_codec::write_vl(&serialize(&tx).unwrap(), &mut payload).unwrap();
         xrpl_codec::write_vl(&serialize(&meta).unwrap(), &mut payload).unwrap();
 
-        let mut header = LedgerHeader::default();
-        header.ledger_seq = 100_000_000;
-        header.close_time = 86_400;
-        header.hash = [0xAA; 32];
+        let header = LedgerHeader {
+            ledger_seq: 100_000_000,
+            close_time: 86_400,
+            hash: [0xAA; 32],
+            ..LedgerHeader::default()
+        };
 
         // API v2 JSON `tx` response
         let v2_json =

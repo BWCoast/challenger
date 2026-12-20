@@ -19,10 +19,10 @@ pub const BLOOM_MASK: u32 = (BLOOM_BYTES as u32 * 8) - 1;
 pub fn bloom_hashes(acct_bytes: &[u8; 20]) -> [u32; 5] {
     let d = Sha256::digest(acct_bytes);
     let mut out = [0u32; 5];
-    for i in 0..5 {
+    for (i, slot) in out.iter_mut().enumerate() {
         let p = i * 4;
         let w = u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]);
-        out[i] = w & BLOOM_MASK;
+        *slot = w & BLOOM_MASK;
     }
     out
 }

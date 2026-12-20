@@ -4,8 +4,12 @@
 //! zstd-compressed `CHALPACK` files + account index shards, and uploads them to Cloudflare R2
 //! (or a local staging directory) for stateless byte-range reads by Cloudflare Workers & relays.
 
+// Tuple-heavy rayon/spawn_blocking pipelines; aliases would not make them clearer.
+#![allow(clippy::type_complexity)]
 mod blooms;
 mod checkpoints;
+// `pack` is public API via lib.rs (used by xrpl-formal); this binary's copy uses only part of it.
+#[allow(dead_code)]
 mod pack;
 mod r2;
 mod tx_global;
@@ -869,7 +873,7 @@ async fn main() -> Result<(), String> {
                 let _ = tokio::fs::rename(&tmp, pf).await;
             }
         }
-        if done % 10 == 0 || done == 1 {
+        if done.is_multiple_of(10) || done == 1 {
             let _ = store
                 .put("manifest.json", prog_json, "application/json")
                 .await;
@@ -1123,7 +1127,7 @@ async fn run_xrpla_bootstrap(
                             "repacked verified xrpla -> R2 CHALPACK v2"
                         );
 
-                        if pd % 5 == 0 || pd == 1 {
+                        if pd.is_multiple_of(5) || pd == 1 {
                             let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
                             let prog_json = serde_json::to_vec_pretty(&json!({
                                 "schema": if is_v3 { "challenger-archive-v3" } else { "challenger-archive-v2" },
@@ -1148,7 +1152,7 @@ async fn run_xrpla_bootstrap(
                                     let _ = tokio::fs::rename(&tmp, pf).await;
                                 }
                             }
-                            if pd % 20 == 0 || pd == 1 {
+                            if pd.is_multiple_of(20) || pd == 1 {
                                 let _ = store_c.put("manifest.json", prog_json, "application/json").await;
                             }
                         }
@@ -1365,7 +1369,7 @@ async fn run_live_tail(
             let _ = tokio::fs::write(&cursor_path, format!("{next_seq}\n")).await;
 
             // If we just completed a pack boundary [base .. base + pack_size - 1], flush to R2!
-            if (cur_seq + 1) % cfg.pack_size == 0 {
+            if (cur_seq + 1).is_multiple_of(cfg.pack_size) {
                 let base = (cur_seq / cfg.pack_size) * cfg.pack_size;
                 let mut bucket = Vec::with_capacity(cfg.pack_size as usize);
                 let mut complete = true;

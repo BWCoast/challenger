@@ -3169,7 +3169,7 @@ mod tests {
         let untrusted_pk = untrusted_sk.derive_public_key(KeyType::Ed25519).unwrap();
 
         let cfg = ConsensusConfig {
-            trusted_unl: vec![trusted_pk.clone()],
+            trusted_unl: vec![trusted_pk],
             require_trusted_proposals: true,
             ..ConsensusConfig::default()
         };

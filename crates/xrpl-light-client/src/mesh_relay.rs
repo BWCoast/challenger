@@ -1441,8 +1441,10 @@ mod tests {
 
     #[test]
     fn client_limiter_enforces_global_and_per_ip_limits_and_releases_on_drop() {
-        let mut cfg = MeshConfig::default();
-        cfg.enabled = true;
+        let cfg = MeshConfig {
+            enabled: true,
+            ..MeshConfig::default()
+        };
         let mut metrics = MeshMetrics::from_config(&cfg);
         metrics.max_clients = 3;
         let metrics = Arc::new(metrics);
@@ -1472,9 +1474,11 @@ mod tests {
 
     #[test]
     fn metrics_snapshot_tracks_latency_percentiles_and_registration() {
-        let mut cfg = MeshConfig::default();
-        cfg.public_url = Some("https://relay.example.com".to_owned());
-        cfg.region = Some("eu-central".to_owned());
+        let cfg = MeshConfig {
+            public_url: Some("https://relay.example.com".to_owned()),
+            region: Some("eu-central".to_owned()),
+            ..MeshConfig::default()
+        };
         let metrics = MeshMetrics::from_config(&cfg);
 
         for ms in [1u64, 2, 3, 4, 10, 20, 50, 100] {

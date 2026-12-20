@@ -699,6 +699,7 @@ struct ClientState {
     proposer: Mutex<stateless::StatelessProposer>,
     verify_stats: StatelessVerifyStats,
     pending_proofs: Mutex<HashMap<ProofKey, Vec<oneshot::Sender<TMProofPathResponse>>>>,
+    #[allow(clippy::type_complexity)]
     cookie_to_proof:
         std::sync::Mutex<HashMap<u32, (PeerId, ProofKey, oneshot::Sender<TMProofPathResponse>)>>,
     pending_raw_ledger_data: Arc<PendingRawLedgerData>,
@@ -2012,6 +2013,8 @@ fn is_allowed_origin(origin: &str, allowed_ip: IpAddr) -> bool {
     is_allowed_host_authority(authority, allowed_ip)
 }
 
+// Err is the HTTP `Response` sent straight back to the client; boxing it buys nothing.
+#[allow(clippy::result_large_err)]
 fn validate_http_request_headers(
     headers: &HeaderMap,
     rpc_listen: SocketAddr,
@@ -2467,6 +2470,8 @@ enum LedgerSelector {
     Hash([u8; 32]),
 }
 
+// Err is the HTTP `Response` sent straight back to the client; boxing it buys nothing.
+#[allow(clippy::result_large_err)]
 fn parse_ledger_selector(param: &Value) -> Result<LedgerSelector, Response> {
     if let Some(lh_val) = param.get("ledger_hash") {
         let Some(lh_hex) = lh_val.as_str() else {
@@ -2509,6 +2514,8 @@ fn parse_ledger_selector(param: &Value) -> Result<LedgerSelector, Response> {
     Ok(LedgerSelector::Tip)
 }
 
+// Err is the HTTP `Response` sent straight back to the client; boxing it buys nothing.
+#[allow(clippy::result_large_err)]
 fn resolve_state_target_ledger(
     v: &LightVerifier,
     selector: LedgerSelector,
@@ -2621,6 +2628,8 @@ const TX_SET_MAX_CONCURRENT: usize = 2;
 /// How long a `tx_set` request waits for a concurrency permit before returning `tooBusy`.
 const TX_SET_SEMAPHORE_WAIT: Duration = Duration::from_secs(2);
 
+// Err is the HTTP `Response` sent straight back to the client; boxing it buys nothing.
+#[allow(clippy::result_large_err)]
 async fn acquire_tx_set_permit(
     sem: &tokio::sync::Semaphore,
     wait: Duration,

@@ -6,6 +6,9 @@
 //! raw signed UNL JSON at `/unl` (so mobile browsers avoid CORS while still verifying the
 //! publisher's signature locally in WASM), and optionally serves the static Challenger Light PWA.
 
+// Nested Arc/Mutex/HashMap relay caches; aliases would obscure the lock hierarchy.
+#![allow(clippy::type_complexity)]
+
 mod lakehouse;
 mod peer_model;
 mod peers;
@@ -1746,7 +1749,7 @@ impl AppState {
                     .filter(|(k, _)| k.as_str() != FEE_SETTINGS_KEYLET_HEX)
                     .map(|(k, (_, c))| (k.clone(), *c))
                     .collect();
-                ranked.sort_by(|a, b| b.1.cmp(&a.1));
+                ranked.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
                 for (k, _) in ranked.into_iter().take(16) {
                     keys_to_warm.push(k);
                 }
@@ -1762,7 +1765,7 @@ impl AppState {
                         .values()
                         .map(|(_, c, cmd, req)| (*c, cmd.clone(), req.clone()))
                         .collect();
-                    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+                    ranked.sort_by_key(|&(count, _, _)| std::cmp::Reverse(count));
                     for (_, cmd, req) in ranked.into_iter().take(16) {
                         hub_rpcs_to_warm.push((cmd, req));
                     }
@@ -2334,6 +2337,8 @@ async fn main() {
     }
 }
 
+// `Response` is axum's standard error return type for middleware/guards.
+#[allow(clippy::result_large_err)]
 fn vpn_cors_origin_for_mutation(
     state: &AppState,
     headers: &HeaderMap,
@@ -2799,7 +2804,7 @@ fn ct_eq_hmac_key() -> &'static [u8; 32] {
                 .unwrap_or(0);
             k[..16].copy_from_slice(&nanos.to_le_bytes());
             let pid = std::process::id().to_le_bytes();
-            for chunk in k[16..].chunks_exact_mut(4) {
+            for chunk in k[16..].as_chunks_mut::<4>().0 {
                 chunk.copy_from_slice(&pid);
             }
         }

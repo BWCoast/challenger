@@ -1893,7 +1893,7 @@ mod tests {
         let (open_view, tx, acct) = make_setup();
         // Closed-ledger view (without ENFORCE_INVARIANTS so synthetic objects reach metadata VL
         // encoding directly) so `build_metadata` -> `write_vl` hits `VlLengthTooLarge`.
-        let mut view = OpenView::genesis(Rules::default(), open_view.fees().clone(), false);
+        let mut view = OpenView::genesis(Rules::default(), *open_view.fees(), false);
         let sle = create_account_root(acct, 100_000_000, 1).unwrap();
         view.raw_insert(Keylet::account(&acct).key, &sle).unwrap();
         view.header_mut().drops = 100_000_000;
@@ -1936,7 +1936,7 @@ mod tests {
             } else {
                 Rules::default()
             };
-            let mut v = OpenView::genesis(rules, open_view.fees().clone(), false);
+            let mut v = OpenView::genesis(rules, *open_view.fees(), false);
             let mut sle = create_account_root(acct, 100_000_000, 1).unwrap();
             sle.set_vl(sf::DOMAIN, vec![0x61u8; 256]).unwrap();
             sle.set_h128(sf::EMAIL_HASH, xrpl_codec::Hash128([0x42u8; 16]))
@@ -2020,7 +2020,7 @@ mod tests {
         let (open_view, tx, acct) = make_setup();
         let mut view = OpenView::genesis(
             Rules::from_ids([feature_ids::COMPACT_METADATA]),
-            open_view.fees().clone(),
+            *open_view.fees(),
             false,
         );
         let sle = create_account_root(acct, 100_000_000, 1).unwrap();

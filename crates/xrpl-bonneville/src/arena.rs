@@ -80,6 +80,9 @@ pub(crate) struct Slab {
     restore_valid: bool,
 }
 
+/// One chunk of a [`Slab`]: shared, copy-on-write slot buffers.
+type SlabChunk = Arc<Vec<Arc<Vec<u8>>>>;
+
 /// Immutable point-in-time view of a [`Slab`]'s 2-level chunk directory.
 #[derive(Clone)]
 pub(crate) struct SlabSnapshot {
@@ -87,7 +90,7 @@ pub(crate) struct SlabSnapshot {
     shift: u32,
     len: u32,
     chunk_count: usize,
-    dir: Arc<[Arc<Vec<Arc<Vec<u8>>>>]>,
+    dir: Arc<[SlabChunk]>,
 }
 
 impl SlabSnapshot {

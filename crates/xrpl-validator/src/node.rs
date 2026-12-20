@@ -375,10 +375,7 @@ impl ValidatorNode {
             store_tx: Some(store_tx),
             store_rx,
             validated_tip_slot: {
-                let slot: Arc<(
-                    std::sync::Mutex<(Option<(std::path::PathBuf, u32, Hash256)>, bool)>,
-                    std::sync::Condvar,
-                )> = Arc::new((
+                let slot: ValidatedTipSlot = Arc::new((
                     std::sync::Mutex::new((None, false)),
                     std::sync::Condvar::new(),
                 ));
@@ -466,6 +463,12 @@ impl ValidatorNode {
     }
 }
 
+/// Validated-tip handoff to the background thread: a mutex-guarded `(tip, flag)` pair plus its condvar.
+type ValidatedTipSlot = Arc<(
+    std::sync::Mutex<(Option<(std::path::PathBuf, u32, Hash256)>, bool)>,
+    std::sync::Condvar,
+)>;
+
 /// Result of an off-loop `CloseLedgerJob::execute` sent back to `NodeRuntime`.
 struct CompletedLedgerClose {
     started: Instant,
@@ -492,10 +495,7 @@ pub(crate) struct NodeRuntime {
         u32,
         Result<PersistedLedger, ValidatorError>,
     )>,
-    validated_tip_slot: Arc<(
-        std::sync::Mutex<(Option<(std::path::PathBuf, u32, Hash256)>, bool)>,
-        std::sync::Condvar,
-    )>,
+    validated_tip_slot: ValidatedTipSlot,
     store_thread: Option<std::thread::JoinHandle<()>>,
     pending_store_queue: VecDeque<(Hash256, u32, PreparedLedgerStore)>,
     pending_store_hashes: HashMap<Hash256, u32>,

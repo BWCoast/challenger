@@ -333,9 +333,7 @@ fn render_pfp_rows(node_id: &str) -> Vec<String> {
             let bit = (bits >> (row * 3 + mcol)) & 1;
             let alt = ((h1 >> (row * 3 + mcol)) & 1) == 1;
             if bit == 1 || (row == 2 && mcol == 2) {
-                let (r, g, b) = if row == 2 && mcol == 2 {
-                    c2
-                } else if alt {
+                let (r, g, b) = if (row == 2 && mcol == 2) || alt {
                     c2
                 } else {
                     c1
@@ -373,7 +371,7 @@ pub(crate) async fn https_json_request(
         MAX_LB_RESPONSE_BYTES,
     )
     .await?;
-    if status < 200 || status >= 300 {
+    if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
     serde_json::from_str(&resp_body).map_err(|e| format!("json: {e}"))

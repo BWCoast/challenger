@@ -222,22 +222,22 @@ impl LakehouseReader {
         let ledger_cap = std::env::var("LAKEHOUSE_LEDGER_CACHE_CAP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 64 && n <= 16384)
+            .filter(|&n| (64..=16384).contains(&n))
             .unwrap_or(MAX_CACHED_LEDGERS);
         let tx_cap = std::env::var("LAKEHOUSE_TX_CACHE_CAP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 256 && n <= 131072)
+            .filter(|&n| (256..=131072).contains(&n))
             .unwrap_or(MAX_CACHED_TXS);
         let acct_idx_cap = std::env::var("LAKEHOUSE_ACCT_IDX_CACHE_CAP")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 16 && n <= 4096)
+            .filter(|&n| (16..=4096).contains(&n))
             .unwrap_or(MAX_CACHED_ACCT_IDX_SHARDS);
         let max_ops = std::env::var("LAKEHOUSE_MAX_CONCURRENT_OPS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 4 && n <= 256)
+            .filter(|&n| (4..=256).contains(&n))
             .unwrap_or(DEFAULT_MAX_CONCURRENT_LAKEHOUSE_OPS);
 
         Some(Self {
@@ -834,7 +834,7 @@ impl LakehouseReader {
         let mut seqs = Vec::new();
         while lo < count {
             let off = lo * 12;
-            if &slice[off..off + 8] != &p8[..] {
+            if slice[off..off + 8] != p8[..] {
                 break;
             }
             seqs.push(u32::from_le_bytes(
@@ -1285,10 +1285,8 @@ impl LakehouseReader {
 
             // Collect candidate ledger seqs in requested order & fetch ledgers in parallel batches
             let mut cand_seqs: Vec<u32> = Vec::new();
-            for seqs_opt in shard_results {
-                if let Some(seqs) = seqs_opt {
-                    cand_seqs.extend(seqs);
-                }
+            for seqs in shard_results.into_iter().flatten() {
+                cand_seqs.extend(seqs);
             }
             for seq_chunk in cand_seqs.chunks(8) {
                 let l_futs = seq_chunk.iter().map(|&s| self.get_ledger(s));
@@ -1717,9 +1715,7 @@ impl LakehouseReader {
             return Ok((Vec::new(), None));
         }
         let mut blk_i = idx.partition_point(|(first_k, _, _)| *first_k <= lo_key);
-        if blk_i > 0 {
-            blk_i -= 1;
-        }
+        blk_i = blk_i.saturating_sub(1);
         let mut out: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         let mut next_marker: Option<[u8; 32]> = None;
         const MAX_BLOCKS_SCAN: usize = 8;
@@ -3074,7 +3070,7 @@ fn extract_account_root_from_ledger(bl: &BinaryLedger, account_str: &str) -> Acc
             .unwrap_or(idx as u64);
         decoded_metas.push((tx_idx, meta_val));
     }
-    decoded_metas.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    decoded_metas.sort_unstable_by_key(|m| std::cmp::Reverse(m.0));
 
     for (_tx_idx, meta_val) in decoded_metas {
         let Some(nodes) = meta_val.get("AffectedNodes").and_then(|v| v.as_array()) else {
@@ -3153,7 +3149,7 @@ fn collect_ripple_states_from_ledger(
             .unwrap_or(idx as u64);
         decoded_metas.push((tx_idx, meta_val));
     }
-    decoded_metas.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    decoded_metas.sort_unstable_by_key(|m| std::cmp::Reverse(m.0));
 
     for (_tx_idx, meta_val) in decoded_metas {
         let Some(nodes) = meta_val.get("AffectedNodes").and_then(|v| v.as_array()) else {
@@ -3641,10 +3637,10 @@ fn extract_account_txs_from_ledger(
         }
     }
     if forward {
-        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out.sort_unstable_by_key(|a| a.0);
     } else {
         // Standard XRPL descending order within a ledger (highest TransactionIndex first)
-        out.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        out.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
     }
     Ok(out)
 }
@@ -3715,7 +3711,7 @@ fn find_tx_prefix_in_shard(comp: &[u8], target_p8: [u8; 8]) -> Result<Vec<u32>, 
     let mut out = Vec::new();
     while lo < count {
         let off = 12 + lo * 12;
-        if &raw[off..off + 8] != &target_p8[..] {
+        if raw[off..off + 8] != target_p8[..] {
             break;
         }
         out.push(u32::from_le_bytes(

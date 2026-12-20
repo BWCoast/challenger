@@ -153,6 +153,7 @@ pub struct VpnSession {
     /// SHA-256 digest of the 256-bit Bearer management capability (never store plaintext).
     pub mgmt_token_hash: [u8; 32],
     pub status: SessionStatus,
+    #[allow(dead_code)]
     pub created_at: Instant,
     pub expires_at: Instant,
     pub expires_at_unix: u64,
@@ -285,10 +286,12 @@ pub struct CreateSessionRequest {
     #[serde(default = "default_true")]
     pub dns_adblock: bool,
     #[serde(default = "default_true")]
+    #[allow(dead_code)]
     pub full_tunnel_ipv6: bool,
     #[serde(default = "default_true")]
     pub pq_psk: bool,
     #[serde(default)]
+    #[allow(dead_code)]
     pub split_lan: bool,
 }
 
