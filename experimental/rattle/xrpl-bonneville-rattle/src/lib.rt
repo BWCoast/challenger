@@ -1,0 +1,25 @@
+#![targets("x86_64-linux")]
+
+//! Experimental verified Bonneville storage kernel (Rattle + AnTT).
+//!
+//! Mirrors the pure framing / retention / recovery-watermark cores of
+//! `crates/xrpl-bonneville/src/{journal,checkpoint,recover,store}.rs`.
+//! Research-only; see `STATUS.md`.
+
+pub mod checkpoint;
+pub mod retention;
+pub mod wal;
+
+/// Outcome of decoding one WAL frame at some offset of the journal bytes.
+#[derive(Copy, Clone)]
+pub enum Frame {
+    /// A complete frame whose checksum matches; the payload is the body length.
+    Valid(usize),
+    /// The bytes end before the frame does (torn tail after a crash).
+    Truncated,
+    /// Wrong magic, an impossible length, or a checksum mismatch.
+    Corrupt,
+}
+
+#[cfg(test)]
+mod tests;

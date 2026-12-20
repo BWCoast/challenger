@@ -1,0 +1,90 @@
+#![total]
+
+//! Experimental verified XRPL Base58 kernel (Rattle + AnTT). Research-only.
+//!
+//! Dual-compile layout: the code is in plain `.rs` files (`alphabet.rs`, `base58.rs`), which
+//! `rustc` also compiles for any target (see `rust/lib.rs`). This `.rt` root carries what a `.rs`
+//! file may not: the crate-wide `#![total]` mark and, as trait clauses, each function's contract.
+//! An impl in a `.rs` file owes its trait's clauses, so every function below is proved total (it
+//! returns, and no index, overflow or division check in it can ever fire) and proved to meet its
+//! `ensures`, for every input.
+//!
+//! There is no `#![targets(..)]` line, so every proof holds for a 32-bit `usize` as well as a 64-bit one.
+
+pub mod alphabet;
+pub mod base58;
+pub mod theorems;
+
+ghost { from native.List use replicate };
+
+/// Contracts of `alphabet.rs`: the two digit maps of the XRPL alphabet.
+pub trait AlphabetSpec {
+    /// The character of a digit; `0`, which is no character of the alphabet, for `digit >= 58`.
+    fn encode_digit(digit: u8) -> u8
+        ensures { result ≡ specs.enc digit };
+
+    /// The digit of a character; `None` for a byte that is not in the alphabet.
+    fn decode_digit(ch: u8) -> Option<u8>
+        ensures { result ≡ cond (ltb (specs.dig ch) 58) (Some (specs.dig ch)) None };
+}
+
+/// Contracts of `base58.rs`. `specs.val b` is a big-endian number in base `b`, `specs.lead c` the
+/// number of leading `c`s, and `specs.Encodes bytes text` says that `text` is the Base58 form of
+/// `bytes`: all its characters are in the alphabet, it has as many leading `r`s as `bytes` has
+/// leading zeros, and its digits and `bytes` are the same number.
+pub trait Base58Spec {
+    /// The number of leading elements that equal `value`.
+    fn leading(bytes: &[u8], value: u8) -> usize
+        ensures value { result ≡ specs.lead value bytes.now }
+        ensures bound { result ≤ length bytes.now };
+
+    /// Sets every element to 0.
+    fn clear(buf: &mut [u8])
+        ensures { buf.new ≡ replicate (length buf.old) 0 };
+
+    /// `digits = digits * 256 + add`, as a big-endian number in base 58. Returns what did not fit.
+    fn mul256_add(digits: &mut [u8], add: u8) -> u32
+        ensures len { length digits.new ≡ length digits.old }
+        ensures small { specs.all_lt 58 digits.new ≡ true }
+        ensures value { specs.val 58 digits.new + result * 58 ^ length digits.old ≡ 256 * specs.val 58 digits.old + add };
+
+    /// `bytes = bytes * 58 + add`, as a big-endian number in base 256. Returns what did not fit.
+    fn mul58_add(bytes: &mut [u8], add: u8) -> u32
+        ensures len { length bytes.new ≡ length bytes.old }
+        ensures value { specs.val 256 bytes.new + result * 256 ^ length bytes.old ≡ 58 * specs.val 256 bytes.old + add };
+
+    /// Writes the Base58 form of `bytes` to the front of `out` and returns its length. `digits`
+    /// is scratch space. `None` if `digits` or `out` is too short, which `specs.Roomy` rules out.
+    fn encode_into(bytes: &[u8], digits: &mut [u8], out: &mut [u8]) -> Option<usize>
+        ensures len { length out.new ≡ length out.old }
+        ensures fits { specs.Roomy (length bytes.now) (length digits.old) (length out.old) → result ≢ None }
+        ensures done { (n : ℕ) → result ≡ Some n → (n ≤ length out.old) × specs.Encodes bytes.now (take n out.new) };
+
+    /// Reads Base58 `text` into all of `out`. `true` exactly if `text` is the Base58 form of some
+    /// bytes of `out`'s length, which are then in `out`. Otherwise `out` holds no meaningful value.
+    fn decode_into(text: &[u8], out: &mut [u8]) -> bool
+        ensures len { length out.new ≡ length out.old }
+        ensures hit { result ≡ true → specs.Encodes out.new text.now }
+        ensures miss { result ≡ false → (b : List ℕ) → length b ≡ length out.old → specs.all_lt 256 b ≡ true → ¬ specs.Encodes b text.now };
+
+    /// The Base58 form of the 25 bytes of a classic address, at most 35 characters.
+    fn encode_address(bytes: &[u8; 25], out: &mut [u8; 35]) -> usize
+        ensures { (result ≤ 35) × specs.Encodes bytes.now (take result out.new) };
+
+    /// The 25 bytes that `text` is the Base58 form of, if there are any.
+    fn decode_address(text: &[u8]) -> Option<[u8; 25]>
+        ensures hit { (b : List ℕ) → result ≡ Some b → specs.Encodes b text.now }
+        ensures miss { result ≡ None → (b : List ℕ) → length b ≡ 25 → specs.all_lt 256 b ≡ true → ¬ specs.Encodes b text.now };
+
+    /// The Base58 form of the 23 bytes of an Ed25519 seed, at most 32 characters.
+    fn encode_seed(bytes: &[u8; 23], out: &mut [u8; 32]) -> usize
+        ensures { (result ≤ 32) × specs.Encodes bytes.now (take result out.new) };
+
+    /// The 23 bytes that `text` is the Base58 form of, if there are any.
+    fn decode_seed(text: &[u8]) -> Option<[u8; 23]>
+        ensures hit { (b : List ℕ) → result ≡ Some b → specs.Encodes b text.now }
+        ensures miss { result ≡ None → (b : List ℕ) → length b ≡ 23 → specs.all_lt 256 b ≡ true → ¬ specs.Encodes b text.now };
+}
+
+#[cfg(test)]
+mod tests;

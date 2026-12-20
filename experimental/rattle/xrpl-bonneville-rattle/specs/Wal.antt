@@ -1,0 +1,86 @@
+-- WAL frame layout: "XFJE" | body_len u32 LE | body | crc32c(body) u32 LE.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_bonneville.types use Corrupt, Frame, Truncated, Valid
+
+-- ---- CRC-32C (Castagnoli), reflected, polynomial 0x82F63B78
+
+abbrev pub crc_bit : ℕ → ℕ
+crc_bit c = cond (eqb (bit_and c 1) 1) (bit_xor (c / 2) 2197175160) (c / 2)
+
+abbrev pub crc_byte : ℕ → ℕ → ℕ
+crc_byte c b = crc_bit (crc_bit (crc_bit (crc_bit (crc_bit (crc_bit (crc_bit (crc_bit (bit_xor c b))))))))
+
+abbrev pub crc_fold : ℕ → List ℕ → ℕ
+crc_fold c [] = c
+crc_fold c (b ∷ rest) = crc_fold (crc_byte c b) rest
+
+abbrev pub crc32c : List ℕ → ℕ
+crc32c body = 4294967295 - crc_fold 4294967295 body
+
+-- ---- Little-endian u32
+
+abbrev pub le32 : ℕ → List ℕ
+le32 v = [ v % 256, (v / 256) % 256, (v / 65536) % 256, (v / 16777216) % 256 ]
+
+abbrev pub u32_at : List ℕ → ℕ → ℕ
+u32_at bs i =
+  get_or bs i 0 + 256 * get_or bs (i + 1) 0 + 65536 * get_or bs (i + 2) 0 + 16777216 * get_or bs (i + 3) 0
+
+-- ---- Frames
+
+-- "XFJE"
+abbrev pub magic : List ℕ
+magic = [ 88, 70, 74, 69 ]
+
+abbrev pub header : ℕ → List ℕ
+header len = magic ++ le32 len
+
+abbrev pub frame : List ℕ → List ℕ
+frame body = header (length body) ++ body ++ le32 (crc32c body)
+
+-- The encoder refuses bodies above the limit of 2^31 bytes.
+abbrev pub encode : List ℕ → Option (List ℕ)
+encode body = cond (leb (length body) 2147483648) (Some (frame body)) None
+
+abbrev pub magic_at : List ℕ → ℕ → Bool
+magic_at bs p =
+  eqb (get_or bs p 0) 88 && eqb (get_or bs (p + 1) 0) 70 && eqb (get_or bs (p + 2) 0) 74
+  && eqb (get_or bs (p + 3) 0) 69
+
+-- The body length that the header at `p` announces, if all 8 bytes are there and the magic is right.
+abbrev pub header_at : List ℕ → ℕ → Option ℕ
+header_at bs p = cond (leb (p + 8) (length bs) && magic_at bs p) (Some (u32_at bs (p + 4))) None
+
+-- The `len` body bytes of the frame at `p`.
+abbrev pub body_at : List ℕ → ℕ → ℕ → List ℕ
+body_at bs p len = drop (p + 8) (take (p + 8 + len) bs)
+
+-- What the decoder answers for the frame at offset `p`. Offsets past the end are `Truncated`.
+abbrev pub parse_at : List ℕ → ℕ → Frame
+parse_at bs p =
+  cond (ltb (length bs) (p + 12)) Truncated
+    (cond (magic_at bs p)
+      (cond (ltb 2147483648 (u32_at bs (p + 4))) Corrupt
+        (cond (ltb (length bs) (p + 12 + u32_at bs (p + 4))) Truncated
+          (cond (eqb (crc32c (body_at bs p (u32_at bs (p + 4)))) (u32_at bs (p + 8 + u32_at bs (p + 4))))
+            (Valid (u32_at bs (p + 4)))
+            Corrupt)))
+      Corrupt)
+
+-- `count` valid frames, back to back from offset 0, occupy exactly the first `end` bytes.
+abbrev pub Chain : List ℕ → ℕ → ℕ → Type 0
+Chain bs zero end = end ≡ 0
+Chain bs (suc n) end =
+  (p : ℕ) × (len : ℕ) × Chain bs n p × (parse_at bs p ≡ Valid len) × (end ≡ p + 12 + len)

@@ -1,0 +1,156 @@
+-- Theorems about the vault's conversions, stated on the definitions of `specs/Lib.antt`.
+-- `src/vault.rt` is proved equal to these definitions (the `priced` and `accepts` clauses),
+-- so each theorem is a fact about the code's results. Nothing here cites a goal.
+--   a : assets,  s : shares,  A : total assets,  S : total shares.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Nat use
+    div-eq_of_lt, div-le_of_le-mul, div-lt_iff_lt-mul, div-mul-le_self, le-div_iff_mul-le, lt-div-mul-add,
+    mul-le-mul_right
+from Rattle.xrpl_vault.specs use
+    deposit_shares, mint_assets, mul_div_down, mul_div_up, redeem_assets, withdraw_shares
+
+-- ---------------------------------------------------------------------------
+-- Rounding: floor and ceiling, as two-sided bounds.
+-- ---------------------------------------------------------------------------
+
+pub floor_le : (x n d : ℕ) → mul_div_down x n d * d ≤ x * n
+floor_le x n d = div-mul-le_self (x * n) d
+
+pub floor_tight : (x n d : ℕ) → 0 < d → x * n < (mul_div_down x n d + 1) * d
+floor_tight x n d live =
+  let near : x * n < x * n / d * d + d = lt-div-mul-add live in
+  omega
+
+pub ceil_ge : (x n d : ℕ) → 0 < d → x * n ≤ mul_div_up x n d * d
+ceil_ge x n d live =
+  let near : x * n + (d - 1) < (x * n + (d - 1)) / d * d + d = lt-div-mul-add live in
+  omega
+
+pub ceil_tight : (x n d : ℕ) → 0 < d → mul_div_up x n d * d < x * n + d
+ceil_tight x n d live =
+  let under : (x * n + (d - 1)) / d * d ≤ x * n + (d - 1) = div-mul-le_self (x * n + (d - 1)) d in
+  omega
+
+-- Deposit and redeem round DOWN: the user gets at most the exact amount, and loses less than one unit.
+pub deposit_rounds_down : (a A S : ℕ) → deposit_shares a A S * A ≤ a * S
+deposit_rounds_down a A S = floor_le a S A
+
+pub deposit_tight : (a A S : ℕ) → 0 < A → a * S < (deposit_shares a A S + 1) * A
+deposit_tight a A S = floor_tight a S A
+
+pub redeem_rounds_down : (s A S : ℕ) → redeem_assets s A S * S ≤ s * A
+redeem_rounds_down s A S = floor_le s A S
+
+pub redeem_tight : (s A S : ℕ) → 0 < S → s * A < (redeem_assets s A S + 1) * S
+redeem_tight s A S = floor_tight s A S
+
+-- Mint and withdraw round UP: the user pays at least the exact amount, and less than one unit more.
+pub mint_rounds_up : (s A S : ℕ) → 0 < S → s * A ≤ mint_assets s A S * S
+mint_rounds_up s A S = ceil_ge s A S
+
+pub mint_tight : (s A S : ℕ) → 0 < S → mint_assets s A S * S < s * A + S
+mint_tight s A S = ceil_tight s A S
+
+pub withdraw_rounds_up : (a A S : ℕ) → 0 < A → a * S ≤ withdraw_shares a A S * A
+withdraw_rounds_up a A S = ceil_ge a S A
+
+pub withdraw_tight : (a A S : ℕ) → 0 < A → withdraw_shares a A S * A < a * S + A
+withdraw_tight a A S = ceil_tight a S A
+
+-- Rounding up never undercuts rounding down.
+pub down_le_up : (x n d : ℕ) → 0 < d → mul_div_down x n d ≤ mul_div_up x n d
+down_le_up x n d live =
+  let fits : mul_div_down x n d * d ≤ x * n + (d - 1) = omega (floor_le x n d) in
+  (le-div_iff_mul-le live).1 fits
+
+-- ---------------------------------------------------------------------------
+-- No free shares: no round trip pays out more than was paid in.
+-- ---------------------------------------------------------------------------
+
+-- preview_redeem(preview_deposit(a)) ≤ a, at one price. Holds for every a, A and S.
+pub no_free_shares : (a A S : ℕ) → redeem_assets (deposit_shares a A S) A S ≤ a
+no_free_shares a A S =
+  let fits : deposit_shares a A S * A ≤ S * a = omega (deposit_rounds_down a A S) in
+  div-le_of_le-mul S fits
+
+-- The same against the vault as the deposit left it: A + a assets, S + shares outstanding.
+pub no_extraction :
+  (a A S : ℕ) → redeem_assets (deposit_shares a A S) (A + a) (S + deposit_shares a A S) ≤ a
+no_extraction a A S =
+  let fits : deposit_shares a A S * (A + a) ≤ (S + deposit_shares a A S) * a =
+    omega (deposit_rounds_down a A S) in
+  div-le_of_le-mul (S + deposit_shares a A S) fits
+
+-- Minting s shares and redeeming them at once returns at most what the mint cost.
+pub mint_then_redeem :
+  (s A S : ℕ) → 0 < S → redeem_assets s (A + mint_assets s A S) (S + s) ≤ mint_assets s A S
+mint_then_redeem s A S live =
+  let fits : s * (A + mint_assets s A S) ≤ (S + s) * mint_assets s A S = omega (mint_rounds_up s A S live) in
+  div-le_of_le-mul (S + s) fits
+
+-- A deposit is never a cheaper way to the same shares than a mint.
+pub deposit_never_beats_mint :
+  (a A S : ℕ) → 0 < S → mint_assets (deposit_shares a A S) A S ≤ a
+deposit_never_beats_mint a A S live =
+  let below : deposit_shares a A S * A + (S - 1) < (a + 1) * S = omega (deposit_rounds_down a A S) in
+  let strict : mint_assets (deposit_shares a A S) A S < a + 1 = (div-lt_iff_lt-mul live).1 below in
+  omega
+
+-- The shares burned by a withdrawal are worth at least the assets withdrawn.
+pub withdraw_burns_enough :
+  (a A S : ℕ) → 0 < A → 0 < S → a ≤ redeem_assets (withdraw_shares a A S) A S
+withdraw_burns_enough a A S pool live =
+  (le-div_iff_mul-le live).1 (withdraw_rounds_up a A S pool)
+
+-- A redemption is never a cheaper way to the same assets than a withdrawal.
+pub redeem_never_beats_withdraw :
+  (s A S : ℕ) → 0 < A → withdraw_shares (redeem_assets s A S) A S ≤ s
+redeem_never_beats_withdraw s A S pool =
+  let below : redeem_assets s A S * S + (A - 1) < (s + 1) * A = omega (redeem_rounds_down s A S) in
+  let strict : withdraw_shares (redeem_assets s A S) A S < s + 1 = (div-lt_iff_lt-mul pool).1 below in
+  omega
+
+-- ---------------------------------------------------------------------------
+-- The zero-share guard and solvency.
+-- ---------------------------------------------------------------------------
+
+-- A deposit mints no shares exactly when it is worth less than one share. That is the case
+-- an inflated price forces on a victim, and `preview_deposit` refuses it (`zero_share_guard`).
+pub dust_mints_nothing : (a A S : ℕ) → a * S < A → deposit_shares a A S ≡ 0
+dust_mints_nothing a A S dust = div-eq_of_lt dust
+
+pub nothing_minted_is_dust : (a A S : ℕ) → 0 < A → deposit_shares a A S ≡ 0 → a * S < A
+nothing_minted_is_dust a A S pool none =
+  let near : a * S < (0 + 1) * A = subst (λ q. a * S < (q + 1) * A) none (deposit_tight a A S pool) in
+  omega
+
+-- An accepted deposit loses less than the price of one share to rounding.
+pub deposit_loss_bound :
+  (a A S : ℕ) → 0 < A → a * S < deposit_shares a A S * A + A
+deposit_loss_bound a A S pool = omega (deposit_tight a A S pool)
+
+-- Solvency: redeeming at most the supply pays out at most the vault's assets.
+pub redeem_solvent : (s A S : ℕ) → s ≤ S → redeem_assets s A S ≤ A
+redeem_solvent s A S held =
+  let fits : s * A ≤ S * A = mul-le-mul_right A held in
+  div-le_of_le-mul S fits
+
+-- Withdrawing at most the vault's assets burns at most the supply.
+pub withdraw_bounded : (a A S : ℕ) → 0 < A → a ≤ A → withdraw_shares a A S ≤ S
+withdraw_bounded a A S pool held =
+  let fits : a * S ≤ A * S = mul-le-mul_right S held in
+  let below : a * S + (A - 1) < (S + 1) * A = omega in
+  let strict : withdraw_shares a A S < S + 1 = (div-lt_iff_lt-mul pool).1 below in
+  omega

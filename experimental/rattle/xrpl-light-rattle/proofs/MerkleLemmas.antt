@@ -1,0 +1,438 @@
+-- Facts about the Merkle specification and the windows of bytes that the decoders read, none of
+-- which cites the code.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Bits use bit_or-add-bit_and, le-bit_or_left, le-bit_or_right
+from native.List use
+    drop-drop, drop_of_length-le, ext_get_or, get_or-drop, get_or-take, length-append, length-drop,
+    length-replicate, length-take_of_le, take-add, take-append-drop, take-take, take_of_length-le
+from Rattle.core.specs.Lemmas.Lists use before_pushed
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, written_next
+from Rattle.xrpl_light.crate.proofs.Words use got, or_add
+from Rattle.xrpl_light.specs.Merkle use
+    all_zero, child, children_of, climb, compressed, decode_inner, decoded, entries, frame, frame_len, frame_ok,
+    framed, full, inner_prefix, linked, nibble, node, node_hash, put, rest, same_bytes
+from Rattle.xrpl_light.specs.Sha512 use sha512_half
+
+-- ---- booleans
+
+pub true_or_false : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+true_or_false true = inl refl
+true_or_false false = inr refl
+
+pub and_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and_true true true h = (refl, refl)
+and_true true false h = absurd (grind only h)
+and_true false b h = absurd (grind only h)
+
+pub and_both : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and_both true true ha hb = refl
+and_both true false ha hb = hb
+and_both false b ha hb = ha
+
+pub and_left : (a b : Bool) → a ≡ true → (a && b) ≡ b
+and_left true b h = refl
+and_left false b h = absurd (grind only h)
+
+pub cond_some : (b : Bool) (x : Option (List ℕ)) (y : List ℕ) → cond b x None ≡ Some y → (b ≡ true) × (x ≡ Some y)
+cond_some true x y h = (refl, h)
+cond_some false x y h = absurd (grind only h)
+
+-- Four tests in a row hold exactly if each does.
+pub all4 : (a b c d : Bool) → (a && b && c && d) ≡ true → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true)
+all4 true true true true h = (refl, refl, refl, refl)
+all4 true true true false h = absurd (grind only h)
+all4 true true false d h = absurd (grind only h)
+all4 true false c d h = absurd (grind only h)
+all4 false b c d h = absurd (grind only h)
+
+pub each4 : (a b c d : Bool) → a ≡ true → b ≡ true → c ≡ true → d ≡ true → (a && b && c && d) ≡ true
+each4 true true true true ha hb hc hd = refl
+each4 true true true false ha hb hc hd = hd
+each4 true true false d ha hb hc hd = hc
+each4 true false c d ha hb hc hd = hb
+each4 false b c d ha hb hc hd = ha
+
+pub not1 : (a b c d : Bool) → a ≡ false → (a && b && c && d) ≡ false
+not1 false b c d h = refl
+not1 true b c d h = absurd (grind only h)
+
+pub not2 : (a b c d : Bool) → b ≡ false → (a && b && c && d) ≡ false
+not2 false b c d h = refl
+not2 true false c d h = refl
+not2 true true c d h = absurd (grind only h)
+
+pub not3 : (a b c d : Bool) → c ≡ false → (a && b && c && d) ≡ false
+not3 false b c d h = refl
+not3 true false c d h = refl
+not3 true true false d h = refl
+not3 true true true d h = absurd (grind only h)
+
+pub not4 : (a b c d : Bool) → d ≡ false → (a && b && c && d) ≡ false
+not4 false b c d h = refl
+not4 true false c d h = refl
+not4 true true false d h = refl
+not4 true true true false h = refl
+not4 true true true true h = absurd (grind only h)
+
+-- ---- zero runs and equal bytes
+
+-- Element `k` of the window that starts at `s`.
+pub at_shift : (l : List ℕ) (s k : ℕ) → get_elem? (drop s l) k ≡ get_elem? l (s + k)
+at_shift l s k = grind (at_drop (drop s l) k, at_drop l (s + k), drop-drop k s l)
+
+-- One more byte of a window.
+pub window_step : (l : List ℕ) (s k x : ℕ) → get_elem? l (s + k) ≡ Some x
+  → take (k + 1) (drop s l) ≡ take k (drop s l) ++ [ x ]
+window_step l s k x h = take_next (drop s l) k (at_shift l s k ∙ h)
+
+pub all_zero_append : (xs ys : List ℕ) → all_zero (xs ++ ys) ≡ (all_zero xs && all_zero ys)
+all_zero_append [] ys = refl
+all_zero_append (x ∷ xs) ys = grind (all_zero_append xs ys)
+
+pub all_zero_snoc : (xs : List ℕ) (x : ℕ) → all_zero (xs ++ [ x ]) ≡ (all_zero xs && eqb x 0)
+all_zero_snoc xs x = grind (all_zero_append xs [ x ])
+
+-- A list with a non-zero element isn't all zero.
+pub all_zero_nonzero : (xs : List ℕ) (k x : ℕ) → get_elem? xs k ≡ Some x → x ≢ 0 → all_zero xs ≡ false
+all_zero_nonzero xs k x h nz =
+  let split : xs ≡ take k xs ++ (x ∷ drop (k + 1) xs) = grind (take-append-drop k xs, drop_next xs k h) in
+  let parts : all_zero (take k xs ++ (x ∷ drop (k + 1) xs)) ≡ false =
+    grind (all_zero_append (take k xs) (x ∷ drop (k + 1) xs)) in
+  ap all_zero split ∙ parts
+
+-- One more zero byte.
+pub all_zero_next : (xs : List ℕ) (i x : ℕ) → get_elem? xs i ≡ Some x → x ≡ 0 → all_zero (take i xs) ≡ true
+  → all_zero (take (i + 1) xs) ≡ true
+all_zero_next xs i x h z before = grind (take_next xs i h, all_zero_snoc (take i xs) x, z, before)
+
+pub same_bytes_refl : (xs : List ℕ) → same_bytes xs xs ≡ true
+same_bytes_refl [] = refl
+same_bytes_refl (x ∷ xs) = grind (same_bytes_refl xs)
+
+pub same_bytes_eq : (xs ys : List ℕ) → same_bytes xs ys ≡ true → xs ≡ ys
+same_bytes_eq [] [] h = refl
+same_bytes_eq [] (y ∷ ys) h = absurd (grind only h)
+same_bytes_eq (x ∷ xs) [] h = absurd (grind only h)
+same_bytes_eq (x ∷ xs) (y ∷ ys) h =
+  let both = and_true (eqb x y) (same_bytes xs ys) h in
+  let heads : x ≡ y = grind (both.0) in
+  let tails : xs ≡ ys = same_bytes_eq xs ys both.1 in
+  grind only (heads, tails)
+
+pub same_bytes_ne : (xs ys : List ℕ) → xs ≢ ys → same_bytes xs ys ≡ false
+same_bytes_ne xs ys ne =
+  elim (true_or_false (same_bytes xs ys))
+    [ inl holds ↦ absurd (ne (same_bytes_eq xs ys holds))
+    | inr fails ↦ fails
+    ]
+
+-- Lists that differ at an index differ.
+pub differ_at : (xs ys : List ℕ) (i x y : ℕ) → get_elem? xs i ≡ Some x → get_elem? ys i ≡ Some y → x ≢ y → xs ≢ ys
+differ_at xs ys i x y hx hy ne same =
+  let e : Some x ≡ Some y = sym hx ∙ ap (λ l. get_elem? l i) same ∙ hy in
+  ne (grind only e)
+
+-- `any` is the bitwise OR of the bytes so far.
+pub any_or : (any x : ℕ) (zs : List ℕ) → eqb any 0 ≡ all_zero zs → eqb (bit_or any x) 0 ≡ all_zero (zs ++ [ x ])
+any_or any x zs h =
+  grind (all_zero_snoc zs x, h, le-bit_or_left any x, le-bit_or_right any x, bit_or-add-bit_and any x)
+
+-- ---- child slots
+
+pub put_start : (c : List ℕ) (b : ℕ) → c ≡ (take b c ++ []) ++ drop (b + 0) c
+put_start c b =
+  let e : b + 0 ≡ b = omega in
+  grind only (take-append-drop b c, append-nil (take b c), e)
+
+-- One more byte written into a slot.
+pub put_next : (c0 w : List ℕ) (b k x : ℕ) → b + k < length c0 → length w ≡ k
+  → set ((take b c0 ++ w) ++ drop (b + k) c0) (b + k) x ≡ (take b c0 ++ (w ++ [ x ])) ++ drop (b + (k + 1)) c0
+put_next c0 w b k x inside lw =
+  ext_get_or 0 _ _ (omega (lengths, inside, lw)) (λ j lt. grind (elements, lengths, inside, lw))
+
+-- A slot written after a prefix that was already copied extends the prefix.
+pub put_prefix : (c w : List ℕ) (b : ℕ) → b + 32 ≤ length c → b + 32 ≤ length w → take b c ≡ take b w
+  → take (b + 32) (put c b (take 32 (drop b w))) ≡ take (b + 32) w
+put_prefix c w b ic iw h =
+  let hash : List ℕ = take 32 (drop b w) in
+  let lh : length hash ≡ 32 = length-take_of_le 32 (drop b w) (omega (length-drop b w, iw)) in
+  let lt : length (take b c) ≡ b = length-take_of_le b c (omega ic) in
+  let fl : b + 32 ≡ length (take b c ++ hash) = omega (length-append (take b c) hash, lh, lt) in
+  before_pushed (take b c ++ hash) (drop (b + 32) c) (b + 32) fl
+  ∙ ap (λ t. t ++ hash) h ∙ sym (take-add b 32 w)
+
+-- Whether any of the bytes so far isn't zero, after one more child.
+pub any_next : (w : List ℕ) (b : ℕ) (any hit new : Bool) → any ≡ not (all_zero (take b w))
+  → hit ≡ not (all_zero (take 32 (drop b w)))
+  → ((hit ≡ true) × (new ≡ true)) ⊎ ((hit ≡ false) × (new ≡ any))
+  → new ≡ not (all_zero (take (b + 32) w))
+any_next w b any hit new ha hh way =
+  let sp : all_zero (take (b + 32) w) ≡ (all_zero (take b w) && all_zero (take 32 (drop b w))) =
+    ap all_zero (take-add b 32 w) ∙ all_zero_append (take b w) (take 32 (drop b w)) in
+  elim way
+    [ inl holds ↦ grind (sp, ha, hh, holds.0, holds.1)
+    | inr fails ↦ grind (sp, ha, hh, fails.0, fails.1)
+    ]
+
+-- ---- inner nodes
+
+pub full_hit : (body : List ℕ) → length body ≡ 512 → all_zero body ≡ false → full body ≡ Some body
+full_hit body len nz = grind
+
+pub full_miss : (body : List ℕ) → all_zero body ≡ true → full body ≡ None
+full_miss body z = grind
+
+pub full_wrong_length : (body : List ℕ) → length body ≢ 512 → full body ≡ None
+full_wrong_length body wrong = grind
+
+pub entries_zero : (body : List ℕ) (next : ℕ) (children : List ℕ) → entries 0 body next children ≡ Some children
+unfolding entries
+entries_zero body next children = refl
+
+pub entries_next : (n : ℕ) (body : List ℕ) (next : ℕ) (children : List ℕ)
+  → entries (n + 1) body next children ≡
+    cond (ltb (get_or body 32 0) 16 && leb next (get_or body 32 0) && not (all_zero (take 32 body)))
+      (entries n (drop 33 body) (get_or body 32 0 + 1) (put children (get_or body 32 0 * 32) (take 32 body)))
+      None
+unfolding entries
+entries_next n body next children =
+  let e : suc n ≡ n + 1 = omega in
+  subst (λ k. entries k body next children ≡
+    cond (ltb (get_or body 32 0) 16 && leb next (get_or body 32 0) && not (all_zero (take 32 body)))
+      (entries n (drop 33 body) (get_or body 32 0 + 1) (put children (get_or body 32 0 * 32) (take 32 body)))
+      None) e refl
+
+-- An entry that is in order and not zero is added.
+pub entries_step : (n : ℕ) (body : List ℕ) (next : ℕ) (children : List ℕ)
+  → get_or body 32 0 < 16 → next ≤ get_or body 32 0 → all_zero (take 32 body) ≡ false
+  → entries (n + 1) body next children ≡
+    entries n (drop 33 body) (get_or body 32 0 + 1) (put children (get_or body 32 0 * 32) (take 32 body))
+entries_step n body next children small ascending nz = entries_next n body next children ∙ grind
+
+pub entries_bad_branch : (n : ℕ) (body : List ℕ) (next : ℕ) (children : List ℕ)
+  → (16 ≤ get_or body 32 0) ⊎ (get_or body 32 0 < next) → entries (n + 1) body next children ≡ None
+entries_bad_branch n body next children bad =
+  entries_next n body next children
+  ∙ elim bad
+      [ inl big ↦ grind
+      | inr low ↦ grind
+      ]
+
+pub entries_zero_hash : (n : ℕ) (body : List ℕ) (next : ℕ) (children : List ℕ)
+  → all_zero (take 32 body) ≡ true → entries (n + 1) body next children ≡ None
+entries_zero_hash n body next children z = entries_next n body next children ∙ grind
+
+-- The parts of entry `e` of a compressed body, as the code reads them from `l`.
+pub entry_parts : (l : List ℕ) (from bl e : ℕ) → from + bl ≤ length l → e * 33 + 33 ≤ bl
+  → (get_or (drop (e * 33) (take bl (drop from l))) 32 0 ≡ get_or l (from + e * 33 + 32) 0)
+    × (take 32 (drop (e * 33) (take bl (drop from l))) ≡ take 32 (drop (from + e * 33) l))
+    × (drop 33 (drop (e * 33) (take bl (drop from l))) ≡ drop ((e + 1) * 33) (take bl (drop from l)))
+entry_parts l from bl e inside fits =
+  let next : e * 33 + 33 ≡ (e + 1) * 33 = omega in
+  (grind (lengths, elements, inside, fits),
+   ext_get_or 0 _ _ (omega (lengths, inside, fits)) (λ i p. grind (lengths, elements, inside, fits)),
+   drop-drop 33 (e * 33) (take bl (drop from l)) ∙ ap (λ k. drop k (take bl (drop from l))) next)
+
+pub compressed_is : (body : List ℕ) (len count : ℕ) → length body ≡ len → 1 ≤ len → len % 33 ≡ 0 → len ≤ 528
+  → count ≡ len / 33 → compressed body ≡ entries count body 0 (replicate 512 0)
+compressed_is body len count same some whole fits counted = grind
+
+-- The parts of the wire node `l[from .. from + len]`: its length, its type byte and its body.
+pub node_parts : (l : List ℕ) (from len t : ℕ) → 1 ≤ len → from + len ≤ length l
+  → get_elem? l (from + (len - 1)) ≡ Some t
+  → (length (take len (drop from l)) ≡ len) × (get_or (take len (drop from l)) (len - 1) 0 ≡ t)
+    × (take (len - 1) (take len (drop from l)) ≡ take (len - 1) (drop from l))
+node_parts l from len t some inside h =
+  let m : min (len - 1) len ≡ len - 1 = omega in
+  (length-take_of_le len (drop from l) (omega (length-drop from l, inside)),
+   get_or-take len (drop from l) (len - 1) 0 (omega some) ∙ get_or-drop from l (len - 1) 0
+   ∙ got l (from + (len - 1)) t h,
+   take-take (len - 1) len (drop from l) ∙ ap (λ k. take k (drop from l)) m)
+
+pub decode_other : (n : List ℕ) (len t : ℕ) → length n ≡ len → get_or n (len - 1) 0 ≡ t → t ≢ 2 → t ≢ 3
+  → decode_inner n ≡ None
+decode_other n len t same kind two three = grind
+
+pub decode_is_full : (n : List ℕ) (len : ℕ) → length n ≡ len → 1 ≤ len → get_or n (len - 1) 0 ≡ 2
+  → decode_inner n ≡ full (take (len - 1) n)
+decode_is_full n len same some kind = grind
+
+pub decode_is_compressed : (n : List ℕ) (len : ℕ) → length n ≡ len → 1 ≤ len → get_or n (len - 1) 0 ≡ 3
+  → decode_inner n ≡ compressed (take (len - 1) n)
+decode_is_compressed n len same some kind = grind
+
+-- ---- framing
+
+pub framed_zero : (p : List ℕ) → framed 0 p ≡ eqb (length p) 0
+unfolding framed
+framed_zero p = refl
+
+pub framed_next : (n : ℕ) (p : List ℕ) → framed (n + 1) p ≡ (frame_ok p && framed n (rest p))
+unfolding framed
+framed_next n p =
+  let e : suc n ≡ n + 1 = omega in
+  subst (λ k. framed k p ≡ (frame_ok p && framed n (rest p))) e refl
+
+-- Bytes that don't start with a whole frame aren't any number of frames.
+pub framed_bad : (n : ℕ) (p : List ℕ) → 1 ≤ length p → frame_ok p ≡ false → framed n p ≡ false
+unfolding framed
+framed_bad zero p some bad = grind
+framed_bad (suc n) p some bad = ap (λ b. b && framed n (rest p)) bad
+
+pub frame_needs_two : (p : List ℕ) → frame_ok p ≡ true → 2 ≤ length p
+frame_needs_two p ok = grind
+
+pub empty_is_short : (p : List ℕ) → eqb (length p) 0 ≡ true → length p ≡ 0
+empty_is_short p e = grind
+
+-- A proof is at most one number of frames.
+pub framed_unique : (a b : ℕ) (p : List ℕ) → framed a p ≡ true → framed b p ≡ true → a ≡ b
+unfolding framed
+framed_unique zero zero p ha hb = refl
+framed_unique zero (suc b) p ha hb =
+  absurd (omega (empty_is_short p ha, frame_needs_two p (and_true (frame_ok p) (framed b (rest p)) hb).0))
+framed_unique (suc a) zero p ha hb =
+  absurd (omega (empty_is_short p hb, frame_needs_two p (and_true (frame_ok p) (framed a (rest p)) ha).0))
+framed_unique (suc a) (suc b) p ha hb =
+  ap suc
+    (framed_unique a b (rest p) (and_true (frame_ok p) (framed a (rest p)) ha).1
+      (and_true (frame_ok p) (framed b (rest p)) hb).1)
+
+-- The frame at `at` of `l`, as the code reads it.
+pub frame_short : (l : List ℕ) (at : ℕ) → length l - at < 2 → frame_ok (drop at l) ≡ false
+frame_short l at short = grind (length-drop at l)
+
+pub frame_len_at : (l : List ℕ) (at a b : ℕ) → get_elem? l at ≡ Some a → get_elem? l (at + 1) ≡ Some b
+  → frame_len (drop at l) ≡ a * 256 + b
+frame_len_at l at a b ha hb =
+  let e : at + 0 ≡ at = omega in
+  let ga : get_or (drop at l) 0 0 ≡ a =
+    get_or-drop at l 0 0 ∙ ap (λ k. get_or l k 0) e ∙ got l at a ha in
+  let gb : get_or (drop at l) 1 0 ≡ b = get_or-drop at l 1 0 ∙ got l (at + 1) b hb in
+  grind only (ga, gb)
+
+pub frame_long : (l : List ℕ) (at len : ℕ) → frame_len (drop at l) ≡ len → length l - (at + 2) < len
+  → frame_ok (drop at l) ≡ false
+frame_long l at len same long = grind (length-drop at l)
+
+pub frame_fits : (l : List ℕ) (at len : ℕ) → frame_len (drop at l) ≡ len → at + 2 + len ≤ length l
+  → frame_ok (drop at l) ≡ true
+frame_fits l at len same fits = grind (length-drop at l)
+
+pub frame_is : (l : List ℕ) (at len : ℕ) → frame_len (drop at l) ≡ len
+  → frame (drop at l) ≡ take len (drop (at + 2) l)
+frame_is l at len same = ap (λ k. take k (drop 2 (drop at l))) same ∙ ap (take len) (drop-drop 2 at l)
+
+pub rest_is : (l : List ℕ) (at len : ℕ) → frame_len (drop at l) ≡ len
+  → rest (drop at l) ≡ drop (at + 2 + len) l
+rest_is l at len same =
+  let e : at + (2 + len) ≡ at + 2 + len = omega in
+  ap (λ k. drop (2 + k) (drop at l)) same ∙ drop-drop (2 + len) at l ∙ ap (λ k. drop k l) e
+
+-- ---- climbing
+
+pub climb_zero : (key hash p : List ℕ) → climb 0 key hash p ≡ cond (eqb (length p) 0) (Some hash) None
+unfolding climb
+climb_zero key hash p = refl
+
+pub climb_next : (n : ℕ) (key hash p : List ℕ)
+  → climb (n + 1) key hash p ≡ cond (linked key n hash p) (climb n key (node_hash p) (rest p)) None
+unfolding climb
+climb_next n key hash p =
+  let e : suc n ≡ n + 1 = omega in
+  subst (λ k. climb k key hash p ≡ cond (linked key n hash p) (climb n key (node_hash p) (rest p)) None) e refl
+
+pub climb_stop : (n : ℕ) (key hash p : List ℕ) → linked key n hash p ≡ false → climb (n + 1) key hash p ≡ None
+climb_stop n key hash p fails =
+  climb_next n key hash p ∙ ap (λ b. cond b (climb n key (node_hash p) (rest p)) None) fails
+
+pub climb_go : (n : ℕ) (key hash p : List ℕ) → linked key n hash p ≡ true
+  → climb (n + 1) key hash p ≡ climb n key (node_hash p) (rest p)
+climb_go n key hash p holds =
+  climb_next n key hash p ∙ ap (λ b. cond b (climb n key (node_hash p) (rest p)) None) holds
+
+pub climb_done : (key hash p : List ℕ) → length p ≡ 0 → climb 0 key hash p ≡ Some hash
+climb_done key hash p empty = climb_zero key hash p ∙ grind
+
+pub climb_extra : (key hash p : List ℕ) → 1 ≤ length p → climb 0 key hash p ≡ None
+climb_extra key hash p more = climb_zero key hash p ∙ grind
+
+pub unlinked_frame : (key : List ℕ) (n : ℕ) (hash p : List ℕ) → frame_ok p ≡ false → linked key n hash p ≡ false
+unlinked_frame key n hash p h =
+  not1 (frame_ok p) (not (all_zero hash)) (decoded (node p))
+    (same_bytes (child (children_of (node p)) (nibble key n)) hash) h
+
+pub unlinked_zero : (key : List ℕ) (n : ℕ) (hash p : List ℕ) → all_zero hash ≡ true → linked key n hash p ≡ false
+unlinked_zero key n hash p h =
+  not2 (frame_ok p) (not (all_zero hash)) (decoded (node p))
+    (same_bytes (child (children_of (node p)) (nibble key n)) hash) (ap not h)
+
+pub unlinked_node : (key : List ℕ) (n : ℕ) (hash p : List ℕ) → node p ≡ None → linked key n hash p ≡ false
+unlinked_node key n hash p h =
+  not3 (frame_ok p) (not (all_zero hash)) (decoded (node p))
+    (same_bytes (child (children_of (node p)) (nibble key n)) hash) (ap decoded h)
+
+pub unlinked_child : (key : List ℕ) (n : ℕ) (hash p c : List ℕ) → node p ≡ Some c
+  → child c (nibble key n) ≢ hash → linked key n hash p ≡ false
+unlinked_child key n hash p c h ne =
+  not4 (frame_ok p) (not (all_zero hash)) (decoded (node p))
+    (same_bytes (child (children_of (node p)) (nibble key n)) hash)
+    (ap (λ o. same_bytes (child (children_of o) (nibble key n)) hash) h
+     ∙ same_bytes_ne (child c (nibble key n)) hash ne)
+
+pub linked_all : (key : List ℕ) (n : ℕ) (hash p c : List ℕ) → frame_ok p ≡ true → all_zero hash ≡ false
+  → node p ≡ Some c → child c (nibble key n) ≡ hash → linked key n hash p ≡ true
+linked_all key n hash p c fo nz h ch =
+  each4 (frame_ok p) (not (all_zero hash)) (decoded (node p))
+    (same_bytes (child (children_of (node p)) (nibble key n)) hash)
+    fo (ap not nz) (ap decoded h)
+    (ap (λ o. same_bytes (child (children_of o) (nibble key n)) hash) h
+     ∙ ap (λ t. same_bytes t hash) ch ∙ same_bytes_refl hash)
+
+pub node_hash_is : (p c : List ℕ) → node p ≡ Some c → node_hash p ≡ sha512_half (inner_prefix ++ c)
+node_hash_is p c h = ap (λ o. sha512_half (inner_prefix ++ children_of o)) h
+
+-- Only a proof of exactly `n` frames climbs to a hash.
+pub climb_framed : (n : ℕ) (key hash p up : List ℕ) → climb n key hash p ≡ Some up → framed n p ≡ true
+unfolding climb framed
+climb_framed zero key hash p up h = (cond_some (eqb (length p) 0) (Some hash) up h).0
+climb_framed (suc n) key hash p up h =
+  let c = cond_some (linked key n hash p) (climb n key (node_hash p) (rest p)) up h in
+  let parts = all4 (frame_ok p) (not (all_zero hash)) (decoded (node p))
+    (same_bytes (child (children_of (node p)) (nibble key n)) hash) c.0 in
+  and_both (frame_ok p) (framed n (rest p)) parts.0 (climb_framed n key (node_hash p) (rest p) up c.1)
+
+-- ---- big-endian numbers
+
+pub be32_word : (b0 b1 b2 b3 : ℕ) → b0 < 2 ^ 8 → b1 < 2 ^ 8 → b2 < 2 ^ 8 → b3 < 2 ^ 8
+  → bit_or (bit_or (bit_or (b0 * 2 ^ 24 % 2 ^ 32) (b1 * 2 ^ 16 % 2 ^ 32)) (b2 * 2 ^ 8 % 2 ^ 32)) b3
+    ≡ b0 * 2 ^ 24 + b1 * 2 ^ 16 + b2 * 2 ^ 8 + b3
+be32_word b0 b1 b2 b3 r0 r1 r2 r3 =
+  let e0 : b0 * 2 ^ 24 % 2 ^ 32 ≡ b0 * 2 ^ 24 = omega in
+  let e1 : b1 * 2 ^ 16 % 2 ^ 32 ≡ b1 * 2 ^ 16 = omega in
+  let e2 : b2 * 2 ^ 8 % 2 ^ 32 ≡ b2 * 2 ^ 8 = omega in
+  let o1 : bit_or (b0 * 2 ^ 24) (b1 * 2 ^ 16) ≡ b0 * 2 ^ 24 + b1 * 2 ^ 16 =
+    or_add 24 (b0 * 2 ^ 24) (b1 * 2 ^ 16) omega omega in
+  let o2 : bit_or (b0 * 2 ^ 24 + b1 * 2 ^ 16) (b2 * 2 ^ 8) ≡ b0 * 2 ^ 24 + b1 * 2 ^ 16 + b2 * 2 ^ 8 =
+    or_add 16 (b0 * 2 ^ 24 + b1 * 2 ^ 16) (b2 * 2 ^ 8) omega omega in
+  let o3 : bit_or (b0 * 2 ^ 24 + b1 * 2 ^ 16 + b2 * 2 ^ 8) b3 ≡ b0 * 2 ^ 24 + b1 * 2 ^ 16 + b2 * 2 ^ 8 + b3 =
+    or_add 8 (b0 * 2 ^ 24 + b1 * 2 ^ 16 + b2 * 2 ^ 8) b3 omega omega in
+  rw (e0, e1, e2, o1, o2, o3) refl
+
+pub drops_word : (hi lo : ℕ) → hi < 2 ^ 32 → lo < 2 ^ 32 → bit_or (hi * 2 ^ 32 % 2 ^ 64) lo ≡ hi * 2 ^ 32 + lo
+drops_word hi lo rh rl =
+  let e : hi * 2 ^ 32 % 2 ^ 64 ≡ hi * 2 ^ 32 = omega in
+  let o : bit_or (hi * 2 ^ 32) lo ≡ hi * 2 ^ 32 + lo = or_add 32 (hi * 2 ^ 32) lo omega omega in
+  rw (e, o) refl

@@ -1,0 +1,93 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.xrpl_base58.crate.given use
+    base58-impl-Base58Spec-for-Base58-leading-given, base58-impl-Base58Spec-for-Base58-clear-given, base58-impl-Base58Spec-for-Base58-mul256_add-given, base58-impl-Base58Spec-for-Base58-mul58_add-given,
+    base58-impl-Base58Spec-for-Base58-encode_into-given, base58-impl-Base58Spec-for-Base58-decode_into-given
+from Rattle.xrpl_base58.specs use all_lt, chars, digs, lead, val
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub base58-impl-Base58Spec-for-Base58-leading {𝓁} : base58-impl-Base58Spec-for-Base58-leading-given {𝓁, _}
+base58-impl-Base58Spec-for-Base58-leading = record {
+  loop-i = λ now.
+    (now.i ≤ length now.bytes.now)
+    × (lead now.value now.bytes.now ≡ now.i + lead now.value (drop now.i now.bytes.now));
+  loop-i-measure = λ now. length now.bytes - now.i;
+}
+
+abbrev pub base58-impl-Base58Spec-for-Base58-clear {𝓁} : base58-impl-Base58Spec-for-Base58-clear-given {𝓁, _}
+base58-impl-Base58Spec-for-Base58-clear = record {
+  loop-i = λ now.
+    (now.i ≤ length now.buf.old)
+    × (length now.buf.old ≡ length now.args.buf.old)
+    × (take now.i now.buf.old ≡ replicate now.i 0);
+  loop-i-measure = λ now. length now.buf - now.i;
+}
+
+abbrev pub base58-impl-Base58Spec-for-Base58-mul256_add {𝓁} : base58-impl-Base58Spec-for-Base58-mul256_add-given {𝓁, _}
+base58-impl-Base58Spec-for-Base58-mul256_add = record {
+  loop-j = λ now.
+    (now.j ≤ length now.digits.old)
+    × (length now.digits.old ≡ length now.args.digits.old)
+    × (now.carry < 65536)
+    × ((k : ℕ) → k < now.j → get_elem? now.digits.old k ≡ get_elem? now.args.digits.old k)
+    × (all_lt 58 (drop now.j now.digits.old) ≡ true)
+    × (val 58 (drop now.j now.digits.old) + now.carry * 58 ^ (length now.args.digits.old - now.j)
+        ≡ 256 * val 58 (drop now.j now.args.digits.old) + now.add);
+  loop-j-measure = λ now. now.j;
+}
+
+abbrev pub base58-impl-Base58Spec-for-Base58-mul58_add {𝓁} : base58-impl-Base58Spec-for-Base58-mul58_add-given {𝓁, _}
+base58-impl-Base58Spec-for-Base58-mul58_add = record {
+  loop-j = λ now.
+    (now.j ≤ length now.bytes.old)
+    × (length now.bytes.old ≡ length now.args.bytes.old)
+    × (now.carry < 65536)
+    × ((k : ℕ) → k < now.j → get_elem? now.bytes.old k ≡ get_elem? now.args.bytes.old k)
+    × (val 256 (drop now.j now.bytes.old) + now.carry * 256 ^ (length now.args.bytes.old - now.j)
+        ≡ 58 * val 256 (drop now.j now.args.bytes.old) + now.add);
+  loop-j-measure = λ now. now.j;
+}
+
+abbrev pub base58-impl-Base58Spec-for-Base58-encode_into {𝓁} : base58-impl-Base58Spec-for-Base58-encode_into-given {𝓁, _}
+base58-impl-Base58Spec-for-Base58-encode_into = record {
+  loop-i = λ now.
+    (now.i ≤ length now.bytes.now)
+    × (length now.digits.old ≡ length now.args.digits.old)
+    × (all_lt 58 now.digits.old ≡ true)
+    × (val 58 now.digits.old ≡ val 256 (take now.i now.bytes.now));
+  loop-i-measure = λ now. length now.bytes - now.i;
+  loop-r = λ now.
+    (now.r ≤ now.zeros)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (take now.r now.out.old ≡ replicate now.r 114);
+  loop-r-measure = λ now. now.zeros - now.r;
+  loop-k = λ now.
+    (now.k ≤ now.count)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (take (now.zeros + now.k) now.out.old
+        ≡ replicate now.zeros 114 ++ chars (take now.k (drop now.first now.digits.old)));
+  loop-k-measure = λ now. now.count - now.k;
+}
+
+abbrev pub base58-impl-Base58Spec-for-Base58-decode_into {𝓁} : base58-impl-Base58Spec-for-Base58-decode_into-given {𝓁, _}
+base58-impl-Base58Spec-for-Base58-decode_into = record {
+  loop-i = λ now.
+    (now.i ≤ length now.text.now)
+    × (length now.out.old ≡ length now.args.out.old)
+    × (all_lt 58 (digs (take now.i now.text.now)) ≡ true)
+    × (val 256 now.out.old ≡ val 58 (digs (take now.i now.text.now)));
+  loop-i-measure = λ now. length now.text - now.i;
+}

@@ -1,0 +1,77 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod EscrowTheorems
+pub mod Math
+pub mod VaultTheorems
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.xrpl_vault.crate.proofs.Math use redeem_price, trip_price
+from Rattle.xrpl_vault.crate.needs use
+    vault-apply_redeem-returns-clause-price_never_falls-goal,
+    vault-round_trip-returns-clause-price_never_falls-goal
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+-- The price after a redemption: the floor of `preview_redeem` leaves the vault no poorer per share.
+pub vault-apply_redeem-returns-clause-price_never_falls {𝓁} :
+  vault-apply_redeem-returns-clause-price_never_falls-goal {𝓁}
+vault-apply_redeem-returns-clause-price_never_falls known na ns out is =
+  elim known.match-preview_redeem.branch
+    [ inl way ↦ absurd (grind_qf only (way.value-is, is))
+    | inr way ↦
+        let paid : ℕ = way.in-Some.field-0 in
+        let valid : (0 < known.args.shares) × (known.args.shares ≤ known.args.total_shares) =
+          known.preview_redeem.ensures.valid paid way.in-Some.is in
+        let floor : paid * known.args.total_shares ≤ known.args.shares * known.args.total_assets =
+          known.preview_redeem.ensures.rounds_down paid way.in-Some.is in
+        let solvent : paid ≤ known.args.total_assets =
+          known.preview_redeem.ensures.solvent paid way.in-Some.is in
+        let whole : na + paid ≡ known.args.total_assets = grind_qf only (way.value-is, is, solvent) in
+        let supply : ns + known.args.shares ≡ known.args.total_shares = grind_qf only (way.value-is, is, valid) in
+        redeem_price known.args.total_assets known.args.total_shares known.args.shares paid na ns whole supply floor
+    ]
+
+-- The price after a deposit and the redemption of its shares.
+pub vault-round_trip-returns-clause-price_never_falls {𝓁} :
+  vault-round_trip-returns-clause-price_never_falls-goal {𝓁}
+vault-round_trip-returns-clause-price_never_falls known na ns out is =
+  elim known.match-apply_deposit.branch
+    [ inl way ↦ absurd (grind_qf only (way.value-is, is))
+    | inr way ↦
+        let funded : ℕ = way.in-Some.field-0.0 in
+        let supply : ℕ = way.in-Some.field-0.1 in
+        let shares : ℕ = way.in-Some.field-0.2 in
+        let put : (funded ≡ known.args.total_assets + known.args.assets) ×
+                  (supply ≡ known.args.total_shares + shares) × (0 < shares) × (0 < known.args.assets) =
+          known.apply_deposit.ensures.some funded supply shares way.in-Some.is in
+        let up : known.args.total_assets * supply ≤ funded * known.args.total_shares =
+          known.apply_deposit.ensures.price_never_falls funded supply shares way.in-Some.is in
+        let back : way.apply_redeem.result ≡ Some (na, ns, out) = sym way.value-is ∙ is in
+        let took : (na + out ≡ funded) × (ns + shares ≡ supply) × (0 < shares) =
+          way.apply_redeem.ensures.some na ns out back in
+        let down : funded * ns ≤ na * supply = way.apply_redeem.ensures.price_never_falls na ns out back in
+        let same : ns ≡ known.args.total_shares = omega (put.1, took.1) in
+        let up' : known.args.total_assets * (known.args.total_shares + shares) ≤
+                  (known.args.total_assets + known.args.assets) * known.args.total_shares =
+          grind only (up, put.0, put.1) in
+        let down' : (known.args.total_assets + known.args.assets) * known.args.total_shares ≤
+                    na * (known.args.total_shares + shares) =
+          grind only (down, put.0, put.1, same) in
+        let kept : known.args.total_assets * known.args.total_shares ≤ na * known.args.total_shares =
+          trip_price known.args.total_assets known.args.total_shares known.args.assets shares na put.2 up' down' in
+        grind only (kept, same)
+    ]

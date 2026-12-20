@@ -1,0 +1,162 @@
+-- SHA-512 as FIPS 180-4 defines it, over lists of bytes. A word is a natural number below 2^64,
+-- and a hash state is a list of 8 words.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Addition of words, modulo 2^64.
+abbrev pub add64 : ℕ → ℕ → ℕ
+add64 a b = (a + b) % 2 ^ 64
+
+-- ROTR^n(x), for 0 < n < 64 (FIPS 180-4, 3.2).
+abbrev pub rotr : ℕ → ℕ → ℕ
+rotr n x = (x * 2 ^ (64 - n) + x / 2 ^ n) % 2 ^ 64
+
+-- The bitwise complement of a word.
+abbrev pub not64 : ℕ → ℕ
+not64 x = 2 ^ 64 - 1 - x
+
+-- The six functions of FIPS 180-4, 4.1.3.
+abbrev pub ch : ℕ → ℕ → ℕ → ℕ
+ch x y z = bit_xor (bit_and x y) (bit_and (not64 x) z)
+
+abbrev pub maj : ℕ → ℕ → ℕ → ℕ
+maj x y z = bit_xor (bit_xor (bit_and x y) (bit_and x z)) (bit_and y z)
+
+abbrev pub big_sigma0 : ℕ → ℕ
+big_sigma0 x = bit_xor (bit_xor (rotr 28 x) (rotr 34 x)) (rotr 39 x)
+
+abbrev pub big_sigma1 : ℕ → ℕ
+big_sigma1 x = bit_xor (bit_xor (rotr 14 x) (rotr 18 x)) (rotr 41 x)
+
+abbrev pub small_sigma0 : ℕ → ℕ
+small_sigma0 x = bit_xor (bit_xor (rotr 1 x) (rotr 8 x)) (x / 2 ^ 7)
+
+abbrev pub small_sigma1 : ℕ → ℕ
+small_sigma1 x = bit_xor (bit_xor (rotr 19 x) (rotr 61 x)) (x / 2 ^ 6)
+
+-- The round constants K_0 .. K_79 (FIPS 180-4, 4.2.3).
+abbrev pub k_table : List ℕ
+k_table = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817 ]
+
+-- The initial hash value H(0) (FIPS 180-4, 5.3.5).
+abbrev pub initial : List ℕ
+initial = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179 ]
+
+-- The big-endian 64-bit word at bytes `8 t .. 8 t + 8` of a block: M_t.
+abbrev pub word_at : List ℕ → ℕ → ℕ
+word_at block t =
+  get_or block (t * 8) 0 * 2 ^ 56 + get_or block (t * 8 + 1) 0 * 2 ^ 48
+  + get_or block (t * 8 + 2) 0 * 2 ^ 40 + get_or block (t * 8 + 3) 0 * 2 ^ 32
+  + get_or block (t * 8 + 4) 0 * 2 ^ 24 + get_or block (t * 8 + 5) 0 * 2 ^ 16
+  + get_or block (t * 8 + 6) 0 * 2 ^ 8 + get_or block (t * 8 + 7) 0
+
+-- The 8 bytes of a word, the highest first.
+abbrev pub be64 : ℕ → List ℕ
+be64 x =
+  [ x / 2 ^ 56 % 256, x / 2 ^ 48 % 256, x / 2 ^ 40 % 256, x / 2 ^ 32 % 256,
+    x / 2 ^ 24 % 256, x / 2 ^ 16 % 256, x / 2 ^ 8 % 256, x % 256 ]
+
+-- Word t of the message schedule, from the words before it (FIPS 180-4, 6.4.2 step 1).
+abbrev pub schedule_word : List ℕ → List ℕ → ℕ → ℕ
+schedule_word block before t =
+  cond (ltb t 16)
+    (word_at block t)
+    (add64
+      (add64 (add64 (get_or before (t - 16) 0) (small_sigma0 (get_or before (t - 15) 0))) (get_or before (t - 7) 0))
+      (small_sigma1 (get_or before (t - 2) 0)))
+
+-- The first `n` words of the message schedule of a block: W_0 .. W_(n-1).
+unfoldable pub schedule : ℕ → List ℕ → List ℕ
+schedule zero block = []
+schedule (suc t) block = schedule t block ++ [ schedule_word block (schedule t block) t ]
+
+-- One round on the working variables a, b, c, d, e, f, g, h (FIPS 180-4, 6.4.2 step 3).
+abbrev pub round : ℕ → ℕ → List ℕ → List ℕ
+round k w (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) =
+  [ add64 (add64 (add64 (add64 (add64 h (big_sigma1 e)) (ch e f g)) k) w) (add64 (big_sigma0 a) (maj a b c)),
+    a, b, c,
+    add64 d (add64 (add64 (add64 (add64 h (big_sigma1 e)) (ch e f g)) k) w),
+    e, f, g ]
+round k w _ = []
+
+-- The working variables after the first `n` rounds.
+unfoldable pub rounds : ℕ → List ℕ → List ℕ → List ℕ
+rounds zero words state = state
+rounds (suc t) words state = round (get_or k_table t 0) (get_or words t 0) (rounds t words state)
+
+-- Word by word addition of two states.
+abbrev pub add_words : List ℕ → List ℕ → List ℕ
+add_words (x ∷ xs) (y ∷ ys) = add64 x y ∷ add_words xs ys
+add_words _ _ = []
+
+-- The compression of one 128-byte block into a state: H(i) from H(i-1) and M(i).
+unfoldable pub compress : List ℕ → List ℕ → List ℕ
+compress state block = add_words state (rounds 80 (schedule 80 block) state)
+
+-- The state after the first `n` blocks of a message.
+unfoldable pub blocks : ℕ → List ℕ → List ℕ
+blocks zero message = initial
+blocks (suc n) message = compress (blocks n message) (take 128 (drop (128 * n) message))
+
+-- The padding of a message of `n` bytes (FIPS 180-4, 5.1.2): the byte 0x80, the fewest zero bytes
+-- that make the total a multiple of 128, and the message's length in bits as a 128-bit number.
+abbrev pub padding : ℕ → List ℕ
+padding n = [ 128 ] ++ replicate ((239 - n % 128) % 128) 0 ++ be64 (8 * n / 2 ^ 64) ++ be64 (8 * n % 2 ^ 64)
+
+-- The bytes of a list of words.
+abbrev pub be_words : List ℕ → List ℕ
+be_words [] = []
+be_words (w ∷ ws) = be64 w ++ be_words ws
+
+-- The final state of a message: its padded form, hashed block by block.
+abbrev pub final_state : List ℕ → List ℕ
+final_state message = blocks ((length message + 17 + (239 - length message % 128) % 128) / 128) (message ++ padding (length message))
+
+-- SHA-512: the 64 bytes of the final state.
+abbrev pub sha512 : List ℕ → List ℕ
+sha512 message = be_words (final_state message)
+
+-- SHA-512-Half, XRPL's hash: the first 32 bytes of SHA-512, which are the first 4 words.
+abbrev pub sha512_half : List ℕ → List ℕ
+sha512_half message = be_words (take 4 (final_state message))
+
+-- What a streaming hasher holds after it was fed `message`: the state after its whole blocks,
+-- and its last, partial block as the first `used` bytes of a buffer.
+abbrev pub Absorbed : List ℕ → List ℕ → List ℕ → ℕ → Type 0
+Absorbed message state buffer used =
+  (used ≡ length message % 128)
+  × (state ≡ blocks (length message / 128) message)
+  × (take used buffer ≡ drop (length message - used) message)

@@ -1,0 +1,187 @@
+//! Bonneville WAL (ledger journal) framing. Mirrors `Entry::frame` and `parse_entries` of
+//! `crates/xrpl-bonneville/src/journal.rs`:
+//!
+//! ```text
+//! frame : "XFJE" | body_len u32 LE | body | crc32c(body) u32 LE
+//! ```
+
+use crate::Frame;
+
+/// Sanity bound on one frame body (`journal.rs::MAX_ENTRY_BODY`, `1 << 31`).
+pub const MAX_ENTRY_BODY: usize = 2147483648;
+/// Bytes a frame adds around its body: magic (4) + length (4) + checksum (4).
+pub const FRAME_OVERHEAD: usize = 12;
+
+/// One bit of the reflected CRC-32C (Castagnoli) division.
+#[total]
+fn crc_bit(c: u32) -> u32
+    ensures { result ≡ specs.wal.crc_bit c }
+{
+    if c & 1 == 1 { (c >> 1) ^ 0x82F63B78 } else { c >> 1 }
+}
+
+/// Folds one byte into the running (pre-inverted) CRC-32C register.
+#[total]
+fn crc_byte(crc: u32, b: u8) -> u32
+    ensures { result ≡ specs.wal.crc_byte crc b }
+{
+    let c0 = crc ^ (b as u32);
+    let c1 = crc_bit(c0);
+    let c2 = crc_bit(c1);
+    let c3 = crc_bit(c2);
+    let c4 = crc_bit(c3);
+    let c5 = crc_bit(c4);
+    let c6 = crc_bit(c5);
+    let c7 = crc_bit(c6);
+    crc_bit(c7)
+}
+
+/// CRC-32C of `body` (the checksum the `crc32c` crate computes for journal entries).
+#[total]
+pub fn crc32c(body: &[u8]) -> u32
+    ensures { result ≡ specs.wal.crc32c body.now }
+{
+    let mut c: u32 = 0xFFFFFFFF;
+    for &b in body {
+        c = crc_byte(c, b);
+    }
+    !c
+}
+
+/// Appends `v` in little-endian order.
+#[total]
+pub fn put_u32_le(out: &mut Vec<u8>, v: u32)
+    ensures { out.new ≡ out.old ++ specs.wal.le32 v }
+{
+    out.push((v % 256) as u8);
+    out.push(((v / 256) % 256) as u8);
+    out.push(((v / 65536) % 256) as u8);
+    out.push(((v / 16777216) % 256) as u8);
+}
+
+/// Reads the little-endian `u32` at `bytes[pos..pos + 4]`.
+#[total]
+pub fn get_u32_le(bytes: &[u8], pos: usize) -> u32
+    requires { pos + 4 ≤ length bytes.now }
+    ensures { result ≡ specs.wal.u32_at bytes.now pos }
+{
+    let b0 = bytes[pos] as u32;
+    let b1 = bytes[pos + 1] as u32;
+    let b2 = bytes[pos + 2] as u32;
+    let b3 = bytes[pos + 3] as u32;
+    b0 + 256 * b1 + 65536 * b2 + 16777216 * b3
+}
+
+/// Appends the 8-byte frame header: magic and body length.
+#[total]
+pub fn encode_header(out: &mut Vec<u8>, body_len: u32)
+    ensures { out.new ≡ out.old ++ specs.wal.header body_len }
+{
+    out.push(0x58);
+    out.push(0x46);
+    out.push(0x4A);
+    out.push(0x45);
+    put_u32_le(out, body_len);
+}
+
+/// Decodes the 8-byte frame header at `bytes[pos..]`: the body length, or `None` if the header is
+/// cut short or its magic is wrong. Never reads outside `bytes`, for any `pos`.
+#[total]
+pub fn decode_header(bytes: &[u8], pos: usize) -> Option<u32>
+    ensures { result ≡ specs.wal.header_at bytes.now pos }
+{
+    if pos > bytes.len() {
+        return None;
+    }
+    if bytes.len() - pos < 8 {
+        return None;
+    }
+    if bytes[pos] != 0x58 {
+        return None;
+    }
+    if bytes[pos + 1] != 0x46 {
+        return None;
+    }
+    if bytes[pos + 2] != 0x4A {
+        return None;
+    }
+    if bytes[pos + 3] != 0x45 {
+        return None;
+    }
+    Some(get_u32_le(bytes, pos + 4))
+}
+
+/// Frames `body`: `"XFJE" | len | body | crc32c(body)`. `None` if the body exceeds
+/// `MAX_ENTRY_BODY` (`Entry::frame`'s `FlatStateError::Limit`).
+#[total]
+pub fn encode_frame(body: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.wal.encode body.now }
+{
+    if body.len() > MAX_ENTRY_BODY {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    encode_header(&mut out, body.len() as u32);
+    for &b in body {
+        out.push(b);
+    }
+    put_u32_le(&mut out, crc32c(body));
+    Some(out)
+}
+
+/// Decodes the frame at `bytes[pos..]`. Total for every `bytes` and `pos`: a tail cut short by a
+/// crash is `Truncated`, anything else that is not a well-formed frame is `Corrupt`.
+#[total]
+pub fn decode_frame(bytes: &[u8], pos: usize) -> Frame
+    ensures { result ≡ specs.wal.parse_at bytes.now pos }
+{
+    if pos > bytes.len() {
+        return Frame::Truncated;
+    }
+    let avail = bytes.len() - pos;
+    if avail < 12 {
+        return Frame::Truncated;
+    }
+    let len = match decode_header(bytes, pos) {
+        Some(n) => n as usize,
+        None => {
+            return Frame::Corrupt;
+        }
+    };
+    if len > MAX_ENTRY_BODY {
+        return Frame::Corrupt;
+    }
+    if avail - 12 < len {
+        return Frame::Truncated;
+    }
+    let stored = get_u32_le(bytes, pos + 8 + len);
+    if crc32c(&bytes[pos + 8..pos + 8 + len]) != stored {
+        return Frame::Corrupt;
+    }
+    Frame::Valid(len)
+}
+
+/// Walks the valid frames at the front of `bytes` (`journal.rs::parse_entries`): returns how many
+/// there are and the number of bytes they occupy. Stops at the first torn or corrupt frame.
+#[total]
+pub fn scan(bytes: &[u8]) -> (usize, usize)
+    ensures chain { specs.wal.Chain bytes.now result.0 result.1 }
+    ensures stops { (len : ℕ) → specs.wal.parse_at bytes.now result.1 ≢ types.Valid len }
+{
+    let mut count = 0;
+    let mut pos = 0;
+    loop {
+        match decode_frame(bytes, pos) {
+            Frame::Valid(len) => {
+                pos += 12 + len;
+                count += 1;
+            }
+            Frame::Truncated => {
+                return (count, pos);
+            }
+            Frame::Corrupt => {
+                return (count, pos);
+            }
+        }
+    }
+}

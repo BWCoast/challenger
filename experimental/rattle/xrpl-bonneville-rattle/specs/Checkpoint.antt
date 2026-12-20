@@ -1,0 +1,26 @@
+-- Durable-ledger watermark across checkpoint load and journal replay.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A checkpoint at `ckpt` makes every ledger up to `ckpt` durable.
+abbrev pub apply : ℕ → ℕ → ℕ
+apply durable ckpt = max durable ckpt
+
+-- One journal entry `(prev_seq, seq)`: covered already (skip), the next link (apply), or a gap (stop).
+abbrev pub replay : ℕ → List (ℕ × ℕ) → ℕ
+replay d [] = d
+replay d (e ∷ rest) = cond (ltb d e.1) (cond (eqb e.0 d) (replay e.1 rest) d) (replay d rest)
+
+abbrev pub recover : ℕ → ℕ → List (ℕ × ℕ) → ℕ
+recover durable ckpt entries = replay (apply durable ckpt) entries

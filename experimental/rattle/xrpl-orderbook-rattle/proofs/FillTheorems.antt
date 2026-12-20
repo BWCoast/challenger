@@ -1,0 +1,305 @@
+-- Theorems about the fill (`specs/Fill.antt`): `compute_fill` is proved equal to `(out, inp)`,
+-- and `cross_fill` to `(cross_out, cross_inp)`.
+-- `tg`, `tp` are the taker's `gets` and `pays`; `mg`, `mp` the maker's funded `gets` and `pays`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Nat use
+    div-mul-le_self, le_of_mul-le-mul_right, lt-div-mul-add, lt_of_mul-lt-mul_right, mul-le-mul_right, mul-pos
+from Rattle.xrpl_orderbook.crate.proofs.CrossingTheorems use cross_live, cross_weak, equal_rate_passive
+from Rattle.xrpl_orderbook.crate.proofs.FillLemmas use
+    ceil_le, ceil_pos, ceil_tight, ceil_upper, cost_le_asked, cost_of_all, fill_cases, limited_lt
+from Rattle.xrpl_orderbook.specs.Crossing use cross
+from Rattle.xrpl_orderbook.specs.Fill use ceil_div, cross_inp, cross_out, inp, out
+from Rattle.xrpl_orderbook.specs.Quality use Le, Lt, Same
+
+-- Funded clamping: the maker never delivers more than its funded `gets`.
+pub fill_funded : (tg tp mg mp : ℕ) → out tg tp mg mp ≤ mg
+fill_funded tg tp mg mp =
+  elim (fill_cases tg tp mg mp)
+    [ inl none ↦ omega none.1
+    | inr some ↦
+        elim some
+          [ inl full ↦ grind only full.2
+          | inr part ↦ grind only (part.2, limited_lt tg (min tp mg) mg mp part.0 part.1 part.4)
+          ]
+    ]
+
+-- The taker never receives more than it asked for.
+pub fill_wanted : (tg tp mg mp : ℕ) → out tg tp mg mp ≤ tp
+fill_wanted tg tp mg mp =
+  elim (fill_cases tg tp mg mp)
+    [ inl none ↦ omega none.1
+    | inr some ↦
+        elim some
+          [ inl full ↦ grind only full.2
+          | inr part ↦ grind only (part.2, limited_lt tg (min tp mg) mg mp part.0 part.1 part.4)
+          ]
+    ]
+
+-- The taker never pays more than it offered.
+pub fill_budget : (tg tp mg mp : ℕ) → inp tg tp mg mp ≤ tg
+fill_budget tg tp mg mp =
+  elim (fill_cases tg tp mg mp)
+    [ inl none ↦ omega none.2
+    | inr some ↦
+        elim some
+          [ inl full ↦ omega (full.3, full.4)
+          | inr part ↦
+              omega (part.3, ceil_le (tg * mg / mp * mp) mg tg part.0 (div-mul-le_self (tg * mg) mp))
+          ]
+    ]
+
+-- The maker never receives more than its funded `pays`.
+pub fill_asked : (tg tp mg mp : ℕ) → inp tg tp mg mp ≤ mp
+fill_asked tg tp mg mp =
+  elim (fill_cases tg tp mg mp)
+    [ inl none ↦ omega none.2
+    | inr some ↦
+        elim some
+          [ inl full ↦ omega (full.3, cost_le_asked (min tp mg) mg mp full.0 (grind only))
+          | inr part ↦
+              let small : tg * mg / mp ≤ mg =
+                grind only (limited_lt tg (min tp mg) mg mp part.0 part.1 part.4) in
+              omega (part.3, cost_le_asked (tg * mg / mp) mg mp part.0 small)
+          ]
+    ]
+
+-- No value is created: the taker pays at least the maker's rate for what it receives.
+-- As rates: `inp / out ≥ mp / mg`, so the maker is never short-changed by rounding.
+pub fill_no_value_created : (tg tp mg mp : ℕ) → out tg tp mg mp * mp ≤ inp tg tp mg mp * mg
+fill_no_value_created tg tp mg mp =
+  elim (fill_cases tg tp mg mp)
+    [ inl none ↦
+        let flat : out tg tp mg mp * mp ≡ 0 * mp = ap (λ o. o * mp) none.1 in
+        omega flat
+    | inr some ↦
+        elim some
+          [ inl full ↦
+              let paid : inp tg tp mg mp * mg ≡ ceil_div (min tp mg * mp) mg * mg = ap (λ i. i * mg) full.3 in
+              let got : out tg tp mg mp * mp ≡ min tp mg * mp = ap (λ o. o * mp) full.2 in
+              omega (paid, got, ceil_upper (min tp mg * mp) mg full.0)
+          | inr part ↦
+              let paid : inp tg tp mg mp * mg ≡ ceil_div (tg * mg / mp * mp) mg * mg = ap (λ i. i * mg) part.3 in
+              let got : out tg tp mg mp * mp ≡ tg * mg / mp * mp = ap (λ o. o * mp) part.2 in
+              omega (paid, got, ceil_upper (tg * mg / mp * mp) mg part.0)
+          ]
+    ]
+
+-- Exact conservative rounding: the taker overpays by less than one unit of the maker's `pays` asset.
+pub fill_rounding_tight : (tg tp mg mp : ℕ) → 0 < mg → inp tg tp mg mp * mg < out tg tp mg mp * mp + mg
+fill_rounding_tight tg tp mg mp live =
+  elim (fill_cases tg tp mg mp)
+    [ inl none ↦
+        let flat : inp tg tp mg mp * mg ≡ 0 * mg = ap (λ i. i * mg) none.2 in
+        omega (flat, live)
+    | inr some ↦
+        elim some
+          [ inl full ↦
+              let paid : inp tg tp mg mp * mg ≡ ceil_div (min tp mg * mp) mg * mg = ap (λ i. i * mg) full.3 in
+              let got : out tg tp mg mp * mp ≡ min tp mg * mp = ap (λ o. o * mp) full.2 in
+              omega (paid, got, ceil_tight (min tp mg * mp) mg full.0)
+          | inr part ↦
+              let paid : inp tg tp mg mp * mg ≡ ceil_div (tg * mg / mp * mp) mg * mg = ap (λ i. i * mg) part.3 in
+              let got : out tg tp mg mp * mp ≡ tg * mg / mp * mp = ap (λ o. o * mp) part.2 in
+              omega (paid, got, ceil_tight (tg * mg / mp * mp) mg part.0)
+          ]
+    ]
+
+-- So the payment is the least one that covers the output at the maker's rate.
+pub fill_inp_least : (tg tp mg mp k : ℕ) → 0 < mg → 0 < mp → out tg tp mg mp * mp ≤ k * mg → inp tg tp mg mp ≤ k
+fill_inp_least tg tp mg mp k live_g live_p covers =
+  let dead : ((mg ≡ 0) ⊎ (mp ≡ 0)) → ⊥ = λ gone. elim gone [ inl g ↦ absurd (omega (g, live_g)) | inr p ↦ absurd (omega (p, live_p)) ] in
+  elim (fill_cases tg tp mg mp)
+    [ inl none ↦ absurd (dead none.0)
+    | inr some ↦
+        elim some
+          [ inl full ↦
+              let got : out tg tp mg mp * mp ≡ min tp mg * mp = ap (λ o. o * mp) full.2 in
+              omega (full.3, ceil_le (min tp mg * mp) mg k live_g (omega (got, covers)))
+          | inr part ↦
+              let got : out tg tp mg mp * mp ≡ tg * mg / mp * mp = ap (λ o. o * mp) part.2 in
+              omega (part.3, ceil_le (tg * mg / mp * mp) mg k live_g (omega (got, covers)))
+          ]
+    ]
+
+-- Nothing is paid for nothing, and nothing is delivered for nothing.
+pub fill_no_payment_for_nothing : (tg tp mg mp : ℕ) → out tg tp mg mp ≡ 0 → inp tg tp mg mp ≡ 0
+fill_no_payment_for_nothing tg tp mg mp none =
+  let cases : (mg ≡ 0) ⊎ (0 < mg) = omega in
+  elim cases
+    [ inl gone ↦ grind only gone
+    | inr live ↦
+        let flat : out tg tp mg mp * mp ≡ 0 * mp = ap (λ o. o * mp) none in
+        let cover : inp tg tp mg mp * mg < 0 * mp + mg = omega (flat, fill_rounding_tight tg tp mg mp live) in
+        let bound : inp tg tp mg mp * mg < 1 * mg = omega cover in
+        omega (lt_of_mul-lt-mul_right mg bound)
+    ]
+
+pub fill_no_output_for_nothing : (tg tp mg mp : ℕ) → inp tg tp mg mp ≡ 0 → out tg tp mg mp ≡ 0
+fill_no_output_for_nothing tg tp mg mp none =
+  let cases : (mp ≡ 0) ⊎ (0 < mp) = omega in
+  elim cases
+    [ inl gone ↦ grind only gone
+    | inr live ↦
+        let flat : inp tg tp mg mp * mg ≡ 0 * mg = ap (λ i. i * mg) none in
+        let cover : out tg tp mg mp * mp ≤ 0 * mp = omega (flat, fill_no_value_created tg tp mg mp) in
+        omega (le_of_mul-le-mul_right cover live)
+    ]
+
+-- An empty side on either offer fills nothing.
+pub fill_zero_maker_gets : (tg tp mp : ℕ) → (out tg tp 0 mp ≡ 0) × (inp tg tp 0 mp ≡ 0)
+fill_zero_maker_gets tg tp mp = (grind only, grind only)
+
+pub fill_zero_maker_pays : (tg tp mg : ℕ) → (out tg tp mg 0 ≡ 0) × (inp tg tp mg 0 ≡ 0)
+fill_zero_maker_pays tg tp mg = (grind only, grind only)
+
+pub fill_zero_taker_pays : (tg mg mp : ℕ) → (out tg 0 mg mp ≡ 0) × (inp tg 0 mg mp ≡ 0)
+fill_zero_taker_pays tg mg mp =
+  let none : out tg 0 mg mp ≡ 0 = omega (fill_wanted tg 0 mg mp) in
+  (none, fill_no_payment_for_nothing tg 0 mg mp none)
+
+pub fill_zero_taker_gets : (tp mg mp : ℕ) → (out 0 tp mg mp ≡ 0) × (inp 0 tp mg mp ≡ 0)
+fill_zero_taker_gets tp mg mp =
+  let none : inp 0 tp mg mp ≡ 0 = omega (fill_budget 0 tp mg mp) in
+  (fill_no_output_for_nothing 0 tp mg mp none, none)
+
+-- The fill is as large as it can be: all that is wanted and funded, or one more unit would cost
+-- more than the taker has.
+pub fill_maximal : (tg tp mg mp : ℕ) → 0 < mg → 0 < mp
+    → (out tg tp mg mp ≡ min tp mg) ⊎ (tg * mg < (out tg tp mg mp + 1) * mp)
+fill_maximal tg tp mg mp live_g live_p =
+  elim (fill_cases tg tp mg mp)
+    [ inl none ↦ elim none.0 [ inl g ↦ absurd (omega (g, live_g)) | inr p ↦ absurd (omega (p, live_p)) ]
+    | inr some ↦
+        elim some
+          [ inl full ↦ inl full.2
+          | inr part ↦
+              let next : (out tg tp mg mp + 1) * mp ≡ (tg * mg / mp + 1) * mp = ap (λ o. (o + 1) * mp) part.2 in
+              inr (omega (next, lt-div-mul-add {a = tg * mg} live_p))
+          ]
+    ]
+
+-- What is left of the maker's offer is at least as good as the offer was (`Le` on rates),
+-- so rounding never degrades the book.
+pub fill_remainder_quality : (tg tp mg mp left_g left_p : ℕ)
+    → left_g + out tg tp mg mp ≡ mg → left_p + inp tg tp mg mp ≡ mp → Le left_p left_g mp mg
+fill_remainder_quality tg tp mg mp left_g left_p rest_g rest_p =
+  let whole_p : left_p * mg + inp tg tp mg mp * mg ≡ mp * mg =
+    omega (ap (λ p. p * mg) rest_p) in
+  let whole_g : mp * left_g + out tg tp mg mp * mp ≡ mp * mg =
+    omega (ap (λ g. mp * g) rest_g) in
+  omega (whole_p, whole_g, fill_no_value_created tg tp mg mp)
+
+-- When the offers cross, the taker is never the limit: the fill is all that is wanted and funded,
+-- and something moves both ways.
+pub fill_cross_full : (tg tp mg mp : ℕ) (passive : Bool) → cross tg tp mg mp passive ≡ true
+    → (out tg tp mg mp ≡ min tp mg) × (inp tg tp mg mp ≡ ceil_div (min tp mg * mp) mg)
+      × (0 < out tg tp mg mp) × (0 < inp tg tp mg mp)
+fill_cross_full tg tp mg mp passive crosses =
+  let live : (0 < tg) × (0 < tp) × (0 < mg) × (0 < mp) = cross_live tg tp mg mp passive crosses in
+  let within : mp * tp ≤ tg * mg = cross_weak tg tp mg mp passive crosses in
+  let small : min tp mg ≤ tp = grind only in
+  let fits : min tp mg * mp ≤ tg * mg = omega (mul-le-mul_right mp small, within) in
+  let cost : ceil_div (min tp mg * mp) mg ≤ tg = ceil_le (min tp mg * mp) mg tg live.2 fits in
+  let some : 0 < min tp mg = grind only (live.1, live.2) in
+  let paid : 0 < ceil_div (min tp mg * mp) mg = ceil_pos (min tp mg * mp) mg live.2 (mul-pos some live.3) in
+  elim (fill_cases tg tp mg mp)
+    [ inl none ↦ elim none.0 [ inl g ↦ absurd (omega (g, live.2)) | inr p ↦ absurd (omega (p, live.3)) ]
+    | inr rest ↦
+        elim rest
+          [ inl full ↦ (full.2, full.3, omega (full.2, some), omega (full.3, paid))
+          | inr part ↦ absurd (omega (part.4, cost))
+          ]
+    ]
+
+-- When the offers cross, the taker pays no more than its own limit rate: `inp / out ≤ tg / tp`.
+pub fill_cross_limit : (tg tp mg mp : ℕ) (passive : Bool) → cross tg tp mg mp passive ≡ true
+    → Le (inp tg tp mg mp) (out tg tp mg mp) tg tp
+fill_cross_limit tg tp mg mp passive crosses =
+  let live : (0 < tg) × (0 < tp) × (0 < mg) × (0 < mp) = cross_live tg tp mg mp passive crosses in
+  let within : mp * tp ≤ tg * mg = cross_weak tg tp mg mp passive crosses in
+  let full : (out tg tp mg mp ≡ min tp mg) × (inp tg tp mg mp ≡ ceil_div (min tp mg * mp) mg)
+      × (0 < out tg tp mg mp) × (0 < inp tg tp mg mp) = fill_cross_full tg tp mg mp passive crosses in
+  let cases : (tp ≤ mg) ⊎ (mg < tp) = omega in
+  elim cases
+    [ inl taker ↦
+        let all : out tg tp mg mp ≡ tp = grind only (full.0, taker) in
+        let paid : inp tg tp mg mp * tp ≤ tg * tp = mul-le-mul_right tp (fill_budget tg tp mg mp) in
+        let same : tg * out tg tp mg mp ≡ tg * tp = ap (λ o. tg * o) all in
+        omega (paid, same)
+    | inr maker ↦
+        let all : out tg tp mg mp ≡ mg = grind only (full.0, maker) in
+        let paid : inp tg tp mg mp * tp ≤ mp * tp = mul-le-mul_right tp (fill_asked tg tp mg mp) in
+        let same : tg * out tg tp mg mp ≡ tg * mg = ap (λ o. tg * o) all in
+        omega (paid, same, within)
+    ]
+
+-- When the offers cross, one side is used up: the taker gets all it wanted, or the maker's funded
+-- offer is consumed whole at exactly its own amounts.
+pub fill_cross_exhausts : (tg tp mg mp : ℕ) (passive : Bool) → cross tg tp mg mp passive ≡ true
+    → (out tg tp mg mp ≡ tp) ⊎ ((out tg tp mg mp ≡ mg) × (inp tg tp mg mp ≡ mp))
+fill_cross_exhausts tg tp mg mp passive crosses =
+  let live : (0 < tg) × (0 < tp) × (0 < mg) × (0 < mp) = cross_live tg tp mg mp passive crosses in
+  let full : (out tg tp mg mp ≡ min tp mg) × (inp tg tp mg mp ≡ ceil_div (min tp mg * mp) mg)
+      × (0 < out tg tp mg mp) × (0 < inp tg tp mg mp) = fill_cross_full tg tp mg mp passive crosses in
+  let cases : (tp ≤ mg) ⊎ (mg < tp) = omega in
+  elim cases
+    [ inl taker ↦ inl (grind only (full.0, taker))
+    | inr maker ↦
+        let whole : min tp mg ≡ mg = grind only maker in
+        let cost : ceil_div (min tp mg * mp) mg ≡ ceil_div (mg * mp) mg = ap (λ w. ceil_div (w * mp) mg) whole in
+        inr (full.0 ∙ whole, full.1 ∙ cost ∙ cost_of_all mg mp live.2)
+    ]
+
+-- `cross_fill`: nothing moves unless the offers cross.
+pub cross_fill_rests : (tg tp mg mp : ℕ) (passive : Bool) → cross tg tp mg mp passive ≡ false
+    → (cross_out tg tp mg mp passive ≡ 0) × (cross_inp tg tp mg mp passive ≡ 0)
+cross_fill_rests tg tp mg mp passive rests = (grind only rests, grind only rests)
+
+-- A passive offer takes nothing from a maker at exactly its own rate.
+pub cross_fill_passive_equal : (tg tp mg mp : ℕ) → Same mp mg tg tp
+    → (cross_out tg tp mg mp true ≡ 0) × (cross_inp tg tp mg mp true ≡ 0)
+cross_fill_passive_equal tg tp mg mp eq = cross_fill_rests tg tp mg mp true (equal_rate_passive tg tp mg mp eq)
+
+-- When they cross, `cross_fill` is the fill, with all of its guarantees.
+pub cross_fill_trades : (tg tp mg mp : ℕ) (passive : Bool) → cross tg tp mg mp passive ≡ true
+    → (cross_out tg tp mg mp passive ≡ out tg tp mg mp) × (cross_inp tg tp mg mp passive ≡ inp tg tp mg mp)
+cross_fill_trades tg tp mg mp passive crosses = (grind only crosses, grind only crosses)
+
+-- Whatever `cross_fill` returns is funded, wanted, affordable, and creates no value.
+pub cross_fill_safe : (tg tp mg mp : ℕ) (passive : Bool)
+    → (cross_out tg tp mg mp passive ≤ mg) × (cross_out tg tp mg mp passive ≤ tp)
+      × (cross_inp tg tp mg mp passive ≤ tg) × (cross_inp tg tp mg mp passive ≤ mp)
+      × (cross_out tg tp mg mp passive * mp ≤ cross_inp tg tp mg mp passive * mg)
+      × Le (cross_inp tg tp mg mp passive) (cross_out tg tp mg mp passive) tg tp
+cross_fill_safe tg tp mg mp passive = go (cross tg tp mg mp passive) refl
+  where
+    go : (c : Bool) → cross tg tp mg mp passive ≡ c
+      → (cross_out tg tp mg mp passive ≤ mg) × (cross_out tg tp mg mp passive ≤ tp)
+        × (cross_inp tg tp mg mp passive ≤ tg) × (cross_inp tg tp mg mp passive ≤ mp)
+        × (cross_out tg tp mg mp passive * mp ≤ cross_inp tg tp mg mp passive * mg)
+        × Le (cross_inp tg tp mg mp passive) (cross_out tg tp mg mp passive) tg tp
+    go true crosses =
+      let same : (cross_out tg tp mg mp passive ≡ out tg tp mg mp) × (cross_inp tg tp mg mp passive ≡ inp tg tp mg mp) =
+        cross_fill_trades tg tp mg mp passive crosses in
+      ( omega (same.0, fill_funded tg tp mg mp)
+      , omega (same.0, fill_wanted tg tp mg mp)
+      , omega (same.1, fill_budget tg tp mg mp)
+      , omega (same.1, fill_asked tg tp mg mp)
+      , omega (ap (λ o. o * mp) same.0, ap (λ i. i * mg) same.1, fill_no_value_created tg tp mg mp)
+      , omega (ap (λ i. i * tp) same.1, ap (λ o. tg * o) same.0, fill_cross_limit tg tp mg mp passive crosses)
+      )
+    go false rests =
+      let none : (cross_out tg tp mg mp passive ≡ 0) × (cross_inp tg tp mg mp passive ≡ 0) =
+        cross_fill_rests tg tp mg mp passive rests in
+      ( omega none.0
+      , omega none.0
+      , omega none.1
+      , omega none.1
+      , omega (ap (λ o. o * mp) none.0, ap (λ i. i * mg) none.1)
+      , omega (ap (λ i. i * tp) none.1, ap (λ o. tg * o) none.0)
+      )

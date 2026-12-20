@@ -1,0 +1,29 @@
+-- Offer quality as an exact rational order. An offer is `(pays, gets)`; its rate is `pays / gets`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Offer `a` is at least as good as offer `b`: `a_pays / a_gets ≤ b_pays / b_gets`, cross-multiplied.
+abbrev pub le : ℕ → ℕ → ℕ → ℕ → Bool
+le a_pays a_gets b_pays b_gets = leb (a_pays * b_gets) (b_pays * a_gets)
+
+-- Offer `a` is strictly better than offer `b`.
+abbrev pub lt : ℕ → ℕ → ℕ → ℕ → Bool
+lt a_pays a_gets b_pays b_gets = ltb (a_pays * b_gets) (b_pays * a_gets)
+
+-- The two offers have the same rate.
+abbrev pub same : ℕ → ℕ → ℕ → ℕ → Bool
+same a_pays a_gets b_pays b_gets = eqb (a_pays * b_gets) (b_pays * a_gets)
+
+-- The same three relations as propositions.
+abbrev pub Le : ℕ → ℕ → ℕ → ℕ → Type 0
+Le a_pays a_gets b_pays b_gets = a_pays * b_gets ≤ b_pays * a_gets
+
+abbrev pub Lt : ℕ → ℕ → ℕ → ℕ → Type 0
+Lt a_pays a_gets b_pays b_gets = a_pays * b_gets < b_pays * a_gets
+
+abbrev pub Same : ℕ → ℕ → ℕ → ℕ → Type 0
+Same a_pays a_gets b_pays b_gets = a_pays * b_gets ≡ b_pays * a_gets

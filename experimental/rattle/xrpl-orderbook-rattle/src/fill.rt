@@ -1,0 +1,79 @@
+//! How much of a resting offer an incoming offer consumes. An exact integer model of
+//! `Quality::ceil_out` / `Quality::ceil_in` in `crates/xrpl-tx-engine/src/tx/flow/mod.rs`:
+//! the output is clamped to what the taker wants and the maker has funded, then to what the taker
+//! can pay, and the input is always rounded up, in the maker's favour.
+
+use crate::crossing::offers_cross;
+use crate::quality::wide_mul;
+
+/// The least `k` with `n <= k * d`: `n / d` rounded up.
+#[total]
+pub fn ceil_div(n: u128, d: u128) -> u128
+    requires { 0 < d }
+    ensures { result ≡ specs.fill.ceil_div n d }
+{
+    let q = n / d;
+    if n % d == 0 { q } else { q + 1 }
+}
+
+/// Fills the taker's offer `(taker_gets, taker_pays)` against the funded part
+/// `(maker_funded_gets, maker_funded_pays)` of a maker's offer.
+///
+/// Returns `(filled_maker_gets, filled_taker_pays)`: the maker delivers `filled_maker_gets` of its
+/// `gets` asset to the taker, and the taker pays `filled_taker_pays` of the maker's `pays` asset.
+/// Nothing is filled if the maker's funded offer has a zero side.
+#[total]
+pub fn compute_fill(taker_gets: u64, taker_pays: u64, maker_funded_gets: u64, maker_funded_pays: u64) -> (u64, u64)
+    ensures out { result.0 ≡ specs.fill.out taker_gets taker_pays maker_funded_gets maker_funded_pays }
+    ensures inp { result.1 ≡ specs.fill.inp taker_gets taker_pays maker_funded_gets maker_funded_pays }
+    ensures funded { result.0 ≤ maker_funded_gets }
+    ensures wanted { result.0 ≤ taker_pays }
+    ensures budget { result.1 ≤ taker_gets }
+    ensures asked { result.1 ≤ maker_funded_pays }
+    ensures no_value_created { result.0 * maker_funded_pays ≤ result.1 * maker_funded_gets }
+{
+    if maker_funded_gets == 0 || maker_funded_pays == 0 {
+        return (0, 0);
+    }
+    let want = if taker_pays < maker_funded_gets { taker_pays } else { maker_funded_gets };
+    let cost = ceil_div(wide_mul(want, maker_funded_pays), maker_funded_gets as u128);
+    let out = if cost <= (taker_gets as u128) {
+        want
+    } else {
+        (wide_mul(taker_gets, maker_funded_gets) / (maker_funded_pays as u128)) as u64
+    };
+    prove! { out ≤ maker_funded_gets };
+    let inp = ceil_div(wide_mul(out, maker_funded_pays), maker_funded_gets as u128) as u64;
+    (out, inp)
+}
+
+/// Crosses and fills in one step: nothing unless the offers cross, else `compute_fill`.
+#[total]
+pub fn cross_fill(taker_gets: u64, taker_pays: u64, maker_gets: u64, maker_pays: u64, is_passive: bool) -> (u64, u64)
+    ensures out { result.0 ≡ specs.fill.cross_out taker_gets taker_pays maker_gets maker_pays is_passive }
+    ensures inp { result.1 ≡ specs.fill.cross_inp taker_gets taker_pays maker_gets maker_pays is_passive }
+{
+    if offers_cross(taker_gets, taker_pays, maker_gets, maker_pays, is_passive) {
+        compute_fill(taker_gets, taker_pays, maker_gets, maker_pays)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Moves a fill between the two parties' balances. `x` is the asset the taker pays and `y` the
+/// asset the maker delivers. Returns `(taker_x, taker_y, maker_x, maker_y)` after the trade.
+#[total]
+pub fn settle(taker_x: u64, taker_y: u64, maker_x: u64, maker_y: u64, out: u64, inp: u64) -> (u64, u64, u64, u64)
+    requires taker_funded { inp ≤ taker_x }
+    requires maker_funded { out ≤ maker_y }
+    requires supply_x { taker_x + maker_x < 18446744073709551616 }
+    requires supply_y { taker_y + maker_y < 18446744073709551616 }
+    ensures conserves_x { result.0 + result.2 ≡ taker_x + maker_x }
+    ensures conserves_y { result.1 + result.3 ≡ taker_y + maker_y }
+    ensures taker_paid { result.0 + inp ≡ taker_x }
+    ensures taker_got { result.1 ≡ taker_y + out }
+    ensures maker_got { result.2 ≡ maker_x + inp }
+    ensures maker_paid { result.3 + out ≡ maker_y }
+{
+    (taker_x - inp, taker_y + out, maker_x + inp, maker_y - out)
+}

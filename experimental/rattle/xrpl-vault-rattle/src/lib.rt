@@ -1,0 +1,24 @@
+#![targets("x86_64-linux")]
+
+//! Experimental verified XRPL Vault and Escrow kernel (Rattle + AnTT).
+//!
+//! `vault` models the integral share/asset accounting of XLS-65 vaults
+//! (`crates/xrpl-tx-engine/src/tx/vault/deposit_withdraw.rs`), and `escrow` the time locks of
+//! `crates/xrpl-tx-engine/src/tx/escrow.rs`. Research-only; not part of the Cargo workspace.
+
+pub mod escrow;
+pub mod vault;
+
+/// What the time locks allow for an escrow at one close time.
+#[derive(Copy, Clone)]
+pub enum Phase {
+    /// Neither `EscrowFinish` nor `EscrowCancel` passes its time check.
+    Locked,
+    /// Only `EscrowFinish` passes.
+    Finishable,
+    /// Only `EscrowCancel` passes.
+    Cancellable,
+}
+
+#[cfg(test)]
+mod tests;

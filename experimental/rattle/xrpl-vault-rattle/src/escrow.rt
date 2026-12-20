@@ -1,0 +1,128 @@
+//! Escrow time locks (`EscrowCreate`, `EscrowFinish`, `EscrowCancel` in `rippled`'s `Escrow.cpp`).
+//!
+//! `now` is the parent ledger's close time, and `None` is an absent `FinishAfter` or
+//! `CancelAfter` field. All comparisons are strict, as in `rippled`'s `after(now, mark)`.
+
+use crate::Phase;
+
+/// `after(now, mark)`: the close time is strictly later than the mark.
+#[total]
+pub fn is_after(now: u32, mark: u32) -> bool
+    ensures value { result ≡ specs.after now mark }
+    ensures strict { result ≡ true → mark < now }
+    ensures not_yet { result ≡ false → now ≤ mark }
+{
+    now > mark
+}
+
+/// `EscrowCreate`'s preflight on the two times: at least one of them is present, and if both
+/// are, `FinishAfter` is strictly before `CancelAfter`.
+#[total]
+pub fn times_ordered(finish_after: Option<u32>, cancel_after: Option<u32>) -> bool
+    ensures value { result ≡ specs.ordered finish_after cancel_after }
+    ensures some_lock { result ≡ true → finish_after ≡ None → cancel_after ≢ None }
+    ensures window {
+        (fa ca : ℕ) → finish_after ≡ Some fa → cancel_after ≡ Some ca → result ≡ true → fa < ca
+    }
+{
+    match finish_after {
+        None => match cancel_after {
+            None => false,
+            Some(_) => true,
+        },
+        Some(fa) => match cancel_after {
+            None => true,
+            Some(ca) => ca > fa,
+        },
+    }
+}
+
+/// `EscrowCreate`'s apply-time check: neither time has passed yet.
+#[total]
+pub fn create_open(now: u32, finish_after: Option<u32>, cancel_after: Option<u32>) -> bool
+    ensures finish_ahead { (fa : ℕ) → finish_after ≡ Some fa → result ≡ true → now ≤ fa }
+    ensures cancel_ahead { (ca : ℕ) → cancel_after ≡ Some ca → result ≡ true → now ≤ ca }
+    ensures not_finishable {
+        (fa : ℕ) → finish_after ≡ Some fa → result ≡ true →
+        specs.can_finish now finish_after cancel_after ≡ false
+    }
+    ensures not_cancellable { result ≡ true → specs.can_cancel now cancel_after ≡ false }
+{
+    let cancel_passed = match cancel_after {
+        None => false,
+        Some(ca) => is_after(now, ca),
+    };
+    let finish_passed = match finish_after {
+        None => false,
+        Some(fa) => is_after(now, fa),
+    };
+    !cancel_passed && !finish_passed
+}
+
+/// `EscrowFinish`'s time check: `FinishAfter` has passed, and `CancelAfter` has not.
+#[total]
+pub fn can_finish(now: u32, finish_after: Option<u32>, cancel_after: Option<u32>) -> bool
+    ensures value { result ≡ specs.can_finish now finish_after cancel_after }
+    ensures not_early { (fa : ℕ) → finish_after ≡ Some fa → result ≡ true → fa < now }
+    ensures not_expired { (ca : ℕ) → cancel_after ≡ Some ca → result ≡ true → now ≤ ca }
+    ensures too_early { (fa : ℕ) → finish_after ≡ Some fa → now ≤ fa → result ≡ false }
+    ensures too_late { (ca : ℕ) → cancel_after ≡ Some ca → ca < now → result ≡ false }
+    ensures complete {
+        ((fa : ℕ) → finish_after ≡ Some fa → fa < now) →
+        ((ca : ℕ) → cancel_after ≡ Some ca → now ≤ ca) →
+        result ≡ true
+    }
+{
+    let open = match finish_after {
+        None => true,
+        Some(fa) => is_after(now, fa),
+    };
+    let lapsed = match cancel_after {
+        None => false,
+        Some(ca) => is_after(now, ca),
+    };
+    open && !lapsed
+}
+
+/// `EscrowCancel`'s time check: there is a `CancelAfter`, and it has passed.
+#[total]
+pub fn can_cancel(now: u32, cancel_after: Option<u32>) -> bool
+    ensures value { result ≡ specs.can_cancel now cancel_after }
+    ensures not_early { (ca : ℕ) → cancel_after ≡ Some ca → result ≡ true → ca < now }
+    ensures needs_expiry { cancel_after ≡ None → result ≡ false }
+    ensures too_early { (ca : ℕ) → cancel_after ≡ Some ca → now ≤ ca → result ≡ false }
+    ensures complete { (ca : ℕ) → cancel_after ≡ Some ca → ca < now → result ≡ true }
+{
+    match cancel_after {
+        None => false,
+        Some(ca) => is_after(now, ca),
+    }
+}
+
+/// What the time locks allow at `now`. Finishing and cancelling are never both allowed.
+#[total]
+pub fn phase(now: u32, finish_after: Option<u32>, cancel_after: Option<u32>) -> Phase
+    ensures finishable {
+        result ≡ types.Finishable ↔
+        ((specs.can_finish now finish_after cancel_after ≡ true) ×
+         (specs.can_cancel now cancel_after ≡ false))
+    }
+    ensures cancellable {
+        result ≡ types.Cancellable ↔
+        ((specs.can_cancel now cancel_after ≡ true) ×
+         (specs.can_finish now finish_after cancel_after ≡ false))
+    }
+    ensures locked {
+        result ≡ types.Locked ↔
+        ((specs.can_finish now finish_after cancel_after ≡ false) ×
+         (specs.can_cancel now cancel_after ≡ false))
+    }
+{
+    if can_cancel(now, cancel_after) {
+        Phase::Cancellable
+    } else if can_finish(now, finish_after, cancel_after) {
+        Phase::Finishable
+    } else {
+        Phase::Locked
+    }
+}

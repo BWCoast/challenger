@@ -1,0 +1,75 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The XRPL Base58 alphabet, `rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz`, as bytes.
+abbrev pub alphabet : List ℕ
+alphabet =
+  [ 114, 112, 115, 104, 110, 97, 102, 51, 57, 119, 66, 85, 68, 78, 69, 71, 72, 74, 75, 76, 77, 52, 80, 81, 82, 83,
+    84, 55, 86, 87, 88, 89, 90, 50, 98, 99, 100, 101, 67, 103, 54, 53, 106, 107, 109, 56, 111, 70, 113, 105, 49,
+    116, 117, 118, 65, 120, 121, 122 ]
+
+-- The character of digit `d`; 0, which is no character of the alphabet, for `d ≥ 58`.
+abbrev pub enc : ℕ → ℕ
+enc d = get_or alphabet d 0
+
+-- The position of the first `c` in a list, or the list's length if there is none.
+abbrev pub index_of : ℕ → List ℕ → ℕ
+index_of c [] = 0
+index_of c (x ∷ xs) = cond (eqb x c) 0 (suc (index_of c xs))
+
+-- The digit of character `c`; 58 if `c` is not in the alphabet.
+abbrev pub dig : ℕ → ℕ
+dig c = index_of c alphabet
+
+-- The number that a list of digits stands for in base `b`, most significant digit first.
+abbrev pub val : ℕ → List ℕ → ℕ
+val b [] = 0
+val b (x ∷ xs) = x * b ^ length xs + val b xs
+
+-- The number of leading elements that equal `c`.
+abbrev pub lead : ℕ → List ℕ → ℕ
+lead c [] = 0
+lead c (x ∷ xs) = cond (eqb x c) (suc (lead c xs)) 0
+
+-- Whether every element is below `b`: a list of base-`b` digits.
+abbrev pub all_lt : ℕ → List ℕ → Bool
+all_lt b [] = true
+all_lt b (x ∷ xs) = ltb x b && all_lt b xs
+
+-- The digits of a text, character by character.
+abbrev pub digs : List ℕ → List ℕ
+digs [] = []
+digs (c ∷ s) = dig c ∷ digs s
+
+-- The characters of a list of digits.
+abbrev pub chars : List ℕ → List ℕ
+chars [] = []
+chars (d ∷ ds) = enc d ∷ chars ds
+
+-- `text` is the XRPL Base58 form of `bytes`: every character is in the alphabet, there are as
+-- many leading `r`s (114, the character of digit 0) as leading zero bytes, and the digits in
+-- base 58 are the same number as the bytes in base 256.
+abbrev pub Encodes : List ℕ → List ℕ → Type 0
+Encodes bytes text =
+  (all_lt 58 (digs text) ≡ true)
+  × (lead 114 text ≡ lead 0 bytes)
+  × (val 58 (digs text) ≡ val 256 bytes)
+
+-- Buffers that are long enough to encode `nb` bytes: `nd` digits hold any `nb`-byte number, and
+-- `nc` characters hold its form, whatever the number `z` of leading zeros.
+abbrev pub Roomy : ℕ → ℕ → ℕ → Type 0
+Roomy nb nd nc =
+  (256 ^ nb ≤ 58 ^ nd)
+  × (nb ≤ nc)
+  × ((z : ℕ) → z ≤ nb → 256 ^ (nb - z) ≤ 58 ^ (nc - z))

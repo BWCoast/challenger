@@ -1,0 +1,18 @@
+#![targets("x86_64-linux")]
+
+//! Experimental verified XRPL order-book kernel (Rattle + AnTT).
+//!
+//! Exact integer models of the offer-crossing decisions in `crates/xrpl-tx-engine/src/tx/offer.rs`
+//! and `crates/xrpl-tx-engine/src/tx/flow/` (`Quality`, the `tfPassive` threshold, `ceil_in` / `ceil_out`).
+//! Research-only; see `STATUS.md`.
+//!
+//! Naming follows the ledger's offer fields. An offer `(pays, gets)` is `(TakerPays, TakerGets)`:
+//! its owner receives `pays` and delivers `gets`. Its quality is the rate `pays / gets`
+//! (input per unit of output), and a smaller rate is better for whoever takes the offer.
+
+pub mod crossing;
+pub mod fill;
+pub mod quality;
+
+#[cfg(test)]
+mod tests;

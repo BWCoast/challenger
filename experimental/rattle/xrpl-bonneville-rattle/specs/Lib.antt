@@ -1,0 +1,7 @@
+-- Specification vocabulary for xrpl-bonneville-rattle contracts.
+pub mod Checkpoint
+pub mod Retention
+pub mod Wal
+pub use Rattle.xrpl_bonneville.specs.Checkpoint as checkpoint
+pub use Rattle.xrpl_bonneville.specs.Retention as retention
+pub use Rattle.xrpl_bonneville.specs.Wal as wal

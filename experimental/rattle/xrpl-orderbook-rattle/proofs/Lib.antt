@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod CrossingTheorems
+pub mod FillLemmas
+pub mod FillTheorems
+pub mod QualityTheorems
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_orderbook.crate.needs use fill-compute_fill-returns-clause-asked-goal
+from Rattle.xrpl_orderbook.crate.proofs.FillLemmas use cost_le_asked
+
+pub ruleset default_tactic = (auto)
+
+-- The fill is at most the funded offer (`prove!` in the body), so it costs at most what the maker asks.
+pub fill-compute_fill-returns-clause-asked {𝓁} : fill-compute_fill-returns-clause-asked-goal {𝓁}
+fill-compute_fill-returns-clause-asked known =
+  grind only (known.inp.is, known.ceil_div.ensures.value, known.wide_mul-2.ensures.value,
+    cost_le_asked known.if-cost-taker_gets.out known.args.maker_funded_gets known.args.maker_funded_pays
+      (omega known.if-maker_funded_gets-eq0.is) known.prove)

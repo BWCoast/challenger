@@ -1,0 +1,23 @@
+//! Whether an incoming offer crosses a resting one. Mirrors the threshold of `OfferCreate`
+//! in `crates/xrpl-tx-engine/src/tx/offer.rs`: the taker's own rate, stepped to the next better
+//! quality under `tfPassive` (`Quality::next_better`), so that a passive offer never consumes
+//! an offer at exactly its own rate.
+
+use crate::quality::wide_mul;
+
+/// The taker delivers up to `taker_gets` and wants `taker_pays` for it. The maker delivers
+/// `maker_gets` (the asset of `taker_pays`) and wants `maker_pays` (the asset of `taker_gets`).
+///
+/// They cross iff every amount is non-zero and the maker's rate `maker_pays / maker_gets` is no
+/// worse than the taker's limit `taker_gets / taker_pays`. A passive taker needs a strictly better rate.
+#[total]
+pub fn offers_cross(taker_gets: u64, taker_pays: u64, maker_gets: u64, maker_pays: u64, is_passive: bool) -> bool
+    ensures { result ≡ specs.crossing.cross taker_gets taker_pays maker_gets maker_pays is_passive }
+{
+    if taker_gets == 0 || taker_pays == 0 || maker_gets == 0 || maker_pays == 0 {
+        return false;
+    }
+    let ask = wide_mul(maker_pays, taker_pays);
+    let bid = wide_mul(taker_gets, maker_gets);
+    if is_passive { ask < bid } else { ask <= bid }
+}

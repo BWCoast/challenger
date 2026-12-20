@@ -1,0 +1,84 @@
+-- Theorems about the recovery watermark (`specs/Checkpoint.antt`).
+-- `src/checkpoint.rt` is proved equal to `apply`, `replay` and `recover`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_bonneville.specs.Checkpoint use apply, recover, replay
+
+-- ---- apply_checkpoint
+
+-- Monotonic durable progression: a checkpoint never moves the watermark backwards.
+pub apply_ge : (d c : ℕ) → d ≤ apply d c
+apply_ge d c = omega
+
+pub apply_covers : (d c : ℕ) → c ≤ apply d c
+apply_covers d c = omega
+
+-- Idempotent: loading the same checkpoint twice changes nothing.
+pub apply_idem : (d c : ℕ) → apply (apply d c) c ≡ apply d c
+apply_idem d c = omega
+
+-- Order of two checkpoints does not matter.
+pub apply_comm : (d a b : ℕ) → apply (apply d a) b ≡ apply (apply d b) a
+apply_comm d a b = omega
+
+pub apply_mono : (d e c : ℕ) → d ≤ e → apply d c ≤ apply e c
+apply_mono d e c le = omega
+
+-- A stale checkpoint is a no-op.
+pub apply_stale : (d c : ℕ) → c ≤ d → apply d c ≡ d
+apply_stale d c le = omega
+
+-- ---- replay
+
+-- Monotonic durable progression: replay never moves the watermark backwards.
+pub replay_ge : (es : List (ℕ × ℕ)) (d : ℕ) → d ≤ replay d es
+replay_ge [] d = omega
+replay_ge (e ∷ rest) d = grind (replay_ge rest d, replay_ge rest e.1)
+
+-- A crash in the middle of replay, then a restart over the whole journal, ends where an
+-- uninterrupted replay ends.
+pub replay_resume : (xs ys : List (ℕ × ℕ)) (d : ℕ) → replay (replay d xs) (xs ++ ys) ≡ replay d (xs ++ ys)
+replay_resume [] ys d = refl
+replay_resume (e ∷ rest) ys d =
+  grind (replay_ge rest d, replay_ge rest e.1, replay_resume rest ys d, replay_resume rest ys e.1)
+
+-- Idempotent replay: replaying the same journal again changes nothing.
+pub replay_idem : (es : List (ℕ × ℕ)) (d : ℕ) → replay (replay d es) es ≡ replay d es
+replay_idem es d = grind (replay_resume es [] d, append-nil)
+
+-- Entries the watermark already covers are skipped.
+pub replay_skip : (d : ℕ) (e : ℕ × ℕ) (rest : List (ℕ × ℕ)) → e.1 ≤ d → replay d (e ∷ rest) ≡ replay d rest
+replay_skip d e rest le = grind
+
+-- The highest sequence that the journal mentions.
+abbrev pub top : List (ℕ × ℕ) → ℕ
+top [] = 0
+top (e ∷ rest) = max e.1 (top rest)
+
+-- No invented progress: replay never claims a ledger beyond what the journal holds.
+pub replay_le : (es : List (ℕ × ℕ)) (d : ℕ) → replay d es ≤ max d (top es)
+replay_le [] d = omega
+replay_le (e ∷ rest) d = grind (replay_le rest d, replay_le rest e.1)
+
+-- ---- recover
+
+pub recover_ge : (d c : ℕ) (es : List (ℕ × ℕ)) → (d ≤ recover d c es) × (c ≤ recover d c es)
+recover_ge d c es = (omega (replay_ge es (apply d c)), omega (replay_ge es (apply d c)))
+
+-- Recovering twice (a crash during or right after recovery) is the same as recovering once.
+pub recover_idem : (d c : ℕ) (es : List (ℕ × ℕ)) → recover (recover d c es) c es ≡ recover d c es
+recover_idem d c es =
+  let up : apply d c ≤ replay (apply d c) es = replay_ge es (apply d c) in
+  let same : apply (replay (apply d c) es) c ≡ replay (apply d c) es = omega in
+  ap (λ x. replay x es) same ∙ replay_idem es (apply d c)

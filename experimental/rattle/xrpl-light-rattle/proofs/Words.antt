@@ -1,0 +1,143 @@
+-- Words and bytes: what the code's shifts, masks and single writes come to.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Bits use bit_and-eq-zero, bit_or-eq-add
+from native.List use
+    drop_of_length-le, ext_get_or, get_or-take, length-append, length-drop, length-replicate, length-take_of_le,
+    replicate-append-replicate, take_of_length-le
+from Rattle.core.specs.Lemmas.Lists use before_pushed
+from Rattle.core.specs.Lemmas.Unsafe.Elements use is_nil
+from Rattle.xrpl_light.specs.Sha512 use be64, be_words
+from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
+
+-- An index's fact, as `get_or` states it.
+pub got : (l : List ℕ) (i x : ℕ) → get_elem? l i ≡ Some x → get_or l i 0 ≡ x
+got l i x h = cc (h, get_elem?-eq-get_or l 0 (at_bound l i h))
+
+-- What was read from a list, as its prefix has it.
+pub from_prefix : (w p : List ℕ) (j i x : ℕ) → take j w ≡ p → i < j → get_elem? w i ≡ Some x → get_or p i 0 ≡ x
+from_prefix w p j i x e lt h = subst (λ q. get_or q i 0 ≡ x) e (get_or-take j w i 0 lt ∙ got w i x h)
+
+pub or_add : (k a b : ℕ) → a % 2 ^ k ≡ 0 → b < 2 ^ k → bit_or a b ≡ a + b
+or_add k a b low small = bit_or-eq-add a b (bit_and-eq-zero k a b low small)
+
+-- Eight bytes, shifted into place and joined by `|`, are their big-endian sum.
+pub be_word : (b0 b1 b2 b3 b4 b5 b6 b7 : ℕ) → b0 < 2 ^ 8 → b1 < 2 ^ 8 → b2 < 2 ^ 8 → b3 < 2 ^ 8 → b4 < 2 ^ 8 → b5 < 2 ^ 8 → b6 < 2 ^ 8 → b7 < 2 ^ 8
+  → bit_or (bit_or (bit_or (bit_or (bit_or (bit_or (bit_or (b0 * 2 ^ 56 % 2 ^ 64) (b1 * 2 ^ 48 % 2 ^ 64)) (b2 * 2 ^ 40 % 2 ^ 64)) (b3 * 2 ^ 32 % 2 ^ 64)) (b4 * 2 ^ 24 % 2 ^ 64)) (b5 * 2 ^ 16 % 2 ^ 64)) (b6 * 2 ^ 8 % 2 ^ 64)) b7 ≡ b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24 + b5 * 2 ^ 16 + b6 * 2 ^ 8 + b7
+be_word b0 b1 b2 b3 b4 b5 b6 b7 r0 r1 r2 r3 r4 r5 r6 r7 =
+  let e0 : b0 * 2 ^ 56 % 2 ^ 64 ≡ b0 * 2 ^ 56 = omega in
+  let e1 : b1 * 2 ^ 48 % 2 ^ 64 ≡ b1 * 2 ^ 48 = omega in
+  let e2 : b2 * 2 ^ 40 % 2 ^ 64 ≡ b2 * 2 ^ 40 = omega in
+  let e3 : b3 * 2 ^ 32 % 2 ^ 64 ≡ b3 * 2 ^ 32 = omega in
+  let e4 : b4 * 2 ^ 24 % 2 ^ 64 ≡ b4 * 2 ^ 24 = omega in
+  let e5 : b5 * 2 ^ 16 % 2 ^ 64 ≡ b5 * 2 ^ 16 = omega in
+  let e6 : b6 * 2 ^ 8 % 2 ^ 64 ≡ b6 * 2 ^ 8 = omega in
+  let o1 : bit_or (b0 * 2 ^ 56) (b1 * 2 ^ 48) ≡ b0 * 2 ^ 56 + b1 * 2 ^ 48 = or_add 56 (b0 * 2 ^ 56) (b1 * 2 ^ 48) omega omega in
+  let o2 : bit_or (b0 * 2 ^ 56 + b1 * 2 ^ 48) (b2 * 2 ^ 40) ≡ b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 = or_add 48 (b0 * 2 ^ 56 + b1 * 2 ^ 48) (b2 * 2 ^ 40) omega omega in
+  let o3 : bit_or (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40) (b3 * 2 ^ 32) ≡ b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 = or_add 40 (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40) (b3 * 2 ^ 32) omega omega in
+  let o4 : bit_or (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32) (b4 * 2 ^ 24) ≡ b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24 = or_add 32 (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32) (b4 * 2 ^ 24) omega omega in
+  let o5 : bit_or (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24) (b5 * 2 ^ 16) ≡ b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24 + b5 * 2 ^ 16 = or_add 24 (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24) (b5 * 2 ^ 16) omega omega in
+  let o6 : bit_or (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24 + b5 * 2 ^ 16) (b6 * 2 ^ 8) ≡ b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24 + b5 * 2 ^ 16 + b6 * 2 ^ 8 = or_add 16 (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24 + b5 * 2 ^ 16) (b6 * 2 ^ 8) omega omega in
+  let o7 : bit_or (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24 + b5 * 2 ^ 16 + b6 * 2 ^ 8) (b7) ≡ b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24 + b5 * 2 ^ 16 + b6 * 2 ^ 8 + b7 = or_add 8 (b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 + b4 * 2 ^ 24 + b5 * 2 ^ 16 + b6 * 2 ^ 8) (b7) omega omega in
+  rw (e0, e1, e2, e3, e4, e5, e6, o1, o2, o3, o4, o5, o6, o7) refl
+
+-- Eight writes in a row replace eight elements.
+pub set8 : (l : List ℕ) (i v0 v1 v2 v3 v4 v5 v6 v7 : ℕ) → i + 8 ≤ length l
+  → set (set (set (set (set (set (set (set (l) i v0) (i + 1) v1) (i + 2) v2) (i + 3) v3) (i + 4) v4) (i + 5) v5) (i + 6) v6) (i + 7) v7 ≡ take i l ++ [ v0, v1, v2, v3, v4, v5, v6, v7 ] ++ drop (i + 8) l
+set8 l i v0 v1 v2 v3 v4 v5 v6 v7 inside =
+  ext_get_or 0 _ _ (grind (lengths)) (λ j lt. grind (elements, lengths))
+
+-- A list of 8, element by element.
+pub eight : (l : List ℕ) (v0 v1 v2 v3 v4 v5 v6 v7 : ℕ) → length l ≡ 8
+  → get_elem? l 0 ≡ Some v0 → get_elem? l 1 ≡ Some v1 → get_elem? l 2 ≡ Some v2 → get_elem? l 3 ≡ Some v3 → get_elem? l 4 ≡ Some v4 → get_elem? l 5 ≡ Some v5 → get_elem? l 6 ≡ Some v6 → get_elem? l 7 ≡ Some v7
+  → l ≡ [ v0, v1, v2, v3, v4, v5, v6, v7 ]
+eight l v0 v1 v2 v3 v4 v5 v6 v7 len h0 h1 h2 h3 h4 h5 h6 h7 =
+  let t1 : take 1 l ≡ [ v0 ] = take_next l 0 h0 in
+  let t2 : take 2 l ≡ [ v0, v1 ] = take_next l 1 h1 ∙ ap (λ p. p ++ [ v1 ]) t1 in
+  let t3 : take 3 l ≡ [ v0, v1, v2 ] = take_next l 2 h2 ∙ ap (λ p. p ++ [ v2 ]) t2 in
+  let t4 : take 4 l ≡ [ v0, v1, v2, v3 ] = take_next l 3 h3 ∙ ap (λ p. p ++ [ v3 ]) t3 in
+  let t5 : take 5 l ≡ [ v0, v1, v2, v3, v4 ] = take_next l 4 h4 ∙ ap (λ p. p ++ [ v4 ]) t4 in
+  let t6 : take 6 l ≡ [ v0, v1, v2, v3, v4, v5 ] = take_next l 5 h5 ∙ ap (λ p. p ++ [ v5 ]) t5 in
+  let t7 : take 7 l ≡ [ v0, v1, v2, v3, v4, v5, v6 ] = take_next l 6 h6 ∙ ap (λ p. p ++ [ v6 ]) t6 in
+  let t8 : take 8 l ≡ [ v0, v1, v2, v3, v4, v5, v6, v7 ] = take_next l 7 h7 ∙ ap (λ p. p ++ [ v7 ]) t7 in
+  sym (take_of_length-le l {i = 8} (omega len)) ∙ t8
+
+-- The first of those eight writes and what is before them.
+pub set8_prefix : (l : List ℕ) (i v0 v1 v2 v3 v4 v5 v6 v7 : ℕ) → i + 8 ≤ length l
+  → take (i + 8) (set (set (set (set (set (set (set (set (l) i v0) (i + 1) v1) (i + 2) v2) (i + 3) v3) (i + 4) v4) (i + 5) v5) (i + 6) v6) (i + 7) v7) ≡ take i l ++ [ v0, v1, v2, v3, v4, v5, v6, v7 ]
+set8_prefix l i v0 v1 v2 v3 v4 v5 v6 v7 inside =
+  let front : List ℕ = take i l ++ [ v0, v1, v2, v3, v4, v5, v6, v7 ] in
+  let lt : length (take i l) ≡ i = length-take_of_le i l (omega inside) in
+  let fl : i + 8 ≡ length front = omega (length-append (take i l) [ v0, v1, v2, v3, v4, v5, v6, v7 ], lt) in
+  ap (take (i + 8)) (set8 l i v0 v1 v2 v3 v4 v5 v6 v7 inside) ∙ before_pushed front (drop (i + 8) l) (i + 8) fl
+
+-- `n` zero bytes.
+abbrev pub zeros : ℕ → List ℕ
+zeros n = replicate n 0
+
+pub zeros_length : (n : ℕ) → length (zeros n) ≡ n
+zeros_length n = length-replicate n 0
+
+pub replicate_zero : zeros 0 ≡ []
+replicate_zero = is_nil (zeros 0) (length-replicate 0 0)
+
+pub replicate_one : zeros 1 ≡ [ 0 ]
+replicate_one = ext_get_or 0 (zeros 1) [ 0 ] (length-replicate 1 0) (λ j lt. grind (elements, lengths))
+
+pub replicate_next : (n : ℕ) → zeros (n + 1) ≡ zeros n ++ [ 0 ]
+replicate_next n = sym (replicate-append-replicate n 1 0) ∙ ap (λ t. zeros n ++ t) replicate_one
+
+-- The byte 0x80 after the buffer's bytes.
+pub fill_start : (blk : List ℕ) (u : ℕ) → u < length blk
+  → take (u + 1) (set blk u 128) ≡ (take u blk ++ [ 128 ]) ++ zeros 0
+fill_start blk u inside =
+  written_next blk u 128 inside ∙ sym (append-nil (take u blk ++ [ 128 ]))
+  ∙ ap (λ t. (take u blk ++ [ 128 ]) ++ t) (sym replicate_zero)
+
+-- One more zero byte.
+pub fill_next : (blk p : List ℕ) (used k : ℕ) → used < length blk → take used blk ≡ p ++ zeros k
+  → take (used + 1) (set blk used 0) ≡ p ++ zeros (k + 1)
+fill_next blk p used k inside h =
+  written_next blk used 0 inside ∙ ap (λ f. f ++ [ 0 ]) h ∙ append_assoc p (zeros k) [ 0 ]
+  ∙ ap (λ t. p ++ t) (sym (replicate_next k))
+
+-- The last block after its two length words were stored.
+pub len_block : (blk b1 b2 h l : List ℕ) → length blk ≡ 128 → length h ≡ 8 → length l ≡ 8
+  → b1 ≡ (take 112 blk ++ h) ++ drop 120 blk → b2 ≡ (take 120 b1 ++ l) ++ drop 128 b1
+  → b2 ≡ (take 112 blk ++ h) ++ l
+len_block blk b1 b2 h l len lh ll e1 e2 =
+  let front : List ℕ = take 112 blk ++ h in
+  let lt : length (take 112 blk) ≡ 112 = length-take_of_le 112 blk (omega len) in
+  let fl : 120 ≡ length front = omega (length-append (take 112 blk) h, lt, lh) in
+  let t120 : take 120 b1 ≡ front = ap (take 120) e1 ∙ before_pushed front (drop 120 blk) 120 fl in
+  let l1 : length b1 ≡ 128 =
+    omega (ap length e1, length-append front (drop 120 blk), length-drop 120 blk, fl, len) in
+  let d128 : drop 128 b1 ≡ [] = drop_of_length-le b1 {i = 128} (omega l1) in
+  e2 ∙ ap (λ t. (t ++ l) ++ drop 128 b1) t120 ∙ ap (λ t. (front ++ l) ++ t) d128 ∙ append-nil (front ++ l)
+
+pub be_words_snoc : (ws : List ℕ) (x : ℕ) → be_words (ws ++ [ x ]) ≡ be_words ws ++ be64 x
+be_words_snoc [] x = refl
+be_words_snoc (w ∷ ws) x = ap (λ t. be64 w ++ t) (be_words_snoc ws x)
+
+pub reassoc4 : (t r h l : List ℕ) → t ++ (((128 ∷ r) ++ h) ++ l) ≡ (((t ++ [ 128 ]) ++ r) ++ h) ++ l
+reassoc4 t r h l =
+  ap (λ x. t ++ x) (append_assoc (128 ∷ r) h l)
+  ∙ sym (append_assoc ((t ++ [ 128 ]) ++ r) h l ∙ append_assoc (t ++ [ 128 ]) r (h ++ l)
+    ∙ append_assoc t [ 128 ] (r ++ (h ++ l)))
+
+pub reassoc5 : (m r1 r2 h l : List ℕ)
+  → m ++ (((128 ∷ (r1 ++ r2)) ++ h) ++ l) ≡ (m ++ (128 ∷ r1)) ++ ((r2 ++ h) ++ l)
+reassoc5 m r1 r2 h l =
+  ap (λ x. m ++ x) (append_assoc (128 ∷ (r1 ++ r2)) h l ∙ ap (λ y. 128 ∷ y) (append_assoc r1 r2 (h ++ l)))
+  ∙ sym (append_assoc m (128 ∷ r1) ((r2 ++ h) ++ l) ∙ ap (λ x. m ++ (128 ∷ (r1 ++ x))) (append_assoc r2 h l))

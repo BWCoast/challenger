@@ -1,0 +1,182 @@
+#![dialect(Rust)]
+
+//! Run-time tests. Rust dialect: indices and arithmetic are checked as they run, and each test is
+//! `#[partial]`, since an `assert!` may fail. `rust/gen.py` copies this file to `rust/tests.rs`,
+//! so `rustc --test` runs the same vectors natively.
+
+use crate::alphabet::Alphabet;
+use crate::base58::Base58;
+use crate::{AlphabetSpec, Base58Spec};
+
+/// `ACCOUNT_ZERO`, `rrrrrrrrrrrrrrrrrrrrrhoLvTp`: version 0, twenty zero bytes and their checksum.
+const ACCOUNT_ZERO: [u8; 25] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 148, 160, 9, 17];
+
+/// `ACCOUNT_ONE`, `rrrrrrrrrrrrrrrrrrrrBZbvji`.
+const ACCOUNT_ONE: [u8; 25] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 157, 53, 181, 185];
+
+/// The genesis account, `rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh`.
+const GENESIS: [u8; 25] = [
+    0, 181, 247, 98, 121, 138, 83, 213, 67, 160, 20, 202, 248, 178, 151, 207, 248, 242, 249, 55, 232, 191, 50, 186,
+    159,
+];
+
+/// The Ed25519 seed `sEdTM1uX8pu2do5XvTnutH6HsouMaM2`: version `01 E1 4B`, 16 bytes, checksum.
+const ED_SEED: [u8; 23] =
+    [1, 225, 75, 76, 58, 29, 33, 63, 189, 251, 20, 199, 194, 141, 96, 148, 105, 179, 65, 72, 33, 227, 253];
+
+#[partial]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+fn address_is(bytes: &[u8; 25], text: &[u8]) -> bool {
+    let mut out = [0u8; 35];
+    let count = Base58::encode_address(bytes, &mut out);
+    if !same(&out[..count], text) {
+        return false;
+    }
+    match Base58::decode_address(text) {
+        Some(back) => same(&back, bytes),
+        None => false,
+    }
+}
+
+#[partial]
+fn seed_is(bytes: &[u8; 23], text: &[u8]) -> bool {
+    let mut out = [0u8; 32];
+    let count = Base58::encode_seed(bytes, &mut out);
+    if !same(&out[..count], text) {
+        return false;
+    }
+    match Base58::decode_seed(text) {
+        Some(back) => same(&back, bytes),
+        None => false,
+    }
+}
+
+#[test]
+#[partial]
+fn digits_and_characters_are_inverse() {
+    let alphabet = b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
+    let mut digit: u8 = 0;
+    while digit < 58 {
+        let ch = Alphabet::encode_digit(digit);
+        assert!(ch == alphabet[digit as usize]);
+        assert!(matches!(Alphabet::decode_digit(ch), Some(d) if d == digit));
+        digit += 1;
+    }
+    assert!(Alphabet::encode_digit(58) == 0);
+    assert!(Alphabet::encode_digit(255) == 0);
+}
+
+#[test]
+#[partial]
+fn exactly_the_alphabet_decodes() {
+    let mut accepted: u32 = 0;
+    let mut ch: u32 = 0;
+    while ch < 256 {
+        match Alphabet::decode_digit(ch as u8) {
+            Some(digit) => {
+                assert!(digit < 58);
+                assert!(Alphabet::encode_digit(digit) == ch as u8);
+                accepted += 1;
+            }
+            None => {}
+        }
+        ch += 1;
+    }
+    assert!(accepted == 58);
+    assert!(matches!(Alphabet::decode_digit(b'0'), None));
+    assert!(matches!(Alphabet::decode_digit(b'O'), None));
+    assert!(matches!(Alphabet::decode_digit(b'I'), None));
+    assert!(matches!(Alphabet::decode_digit(b'l'), None));
+    assert!(matches!(Alphabet::decode_digit(b'r'), Some(0)));
+    assert!(matches!(Alphabet::decode_digit(b'z'), Some(57)));
+}
+
+#[test]
+#[partial]
+fn known_addresses_encode_and_decode() {
+    assert!(address_is(&ACCOUNT_ZERO, b"rrrrrrrrrrrrrrrrrrrrrhoLvTp"));
+    assert!(address_is(&ACCOUNT_ONE, b"rrrrrrrrrrrrrrrrrrrrBZbvji"));
+    assert!(address_is(&GENESIS, b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"));
+}
+
+#[test]
+#[partial]
+fn known_seed_encodes_and_decodes() {
+    assert!(seed_is(&ED_SEED, b"sEdTM1uX8pu2do5XvTnutH6HsouMaM2"));
+}
+
+#[test]
+#[partial]
+fn extremes_fill_and_empty_the_buffers() {
+    assert!(address_is(&[0u8; 25], b"rrrrrrrrrrrrrrrrrrrrrrrrr"));
+    assert!(address_is(&[255u8; 25], b"p8rXRhoJkmBdJMx6BGQGb9agQ33x7zxLEyG"));
+    assert!(seed_is(&[0u8; 23], b"rrrrrrrrrrrrrrrrrrrrrrr"));
+    assert!(seed_is(&[255u8; 23], b"aHgU3KRBN6XYbEhi5JyJELSHtspXB8Gv"));
+}
+
+#[test]
+#[partial]
+fn leading_zeros_are_leading_rs() {
+    let mut out = [0u8; 35];
+    let count = Base58::encode_address(&ACCOUNT_ONE, &mut out);
+    assert!(Base58::leading(&ACCOUNT_ONE, 0) == 20);
+    assert!(Base58::leading(&out[..count], b'r') == 20);
+    let count = Base58::encode_address(&GENESIS, &mut out);
+    assert!(Base58::leading(&GENESIS, 0) == 1);
+    assert!(Base58::leading(&out[..count], b'r') == 1);
+    assert!(Base58::leading(&[], 0) == 0);
+}
+
+#[test]
+#[partial]
+fn decoding_rejects_what_is_no_form() {
+    // No text at all, and a byte outside the alphabet.
+    assert!(matches!(Base58::decode_address(b""), None));
+    assert!(matches!(Base58::decode_address(b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyT0"), None));
+    assert!(matches!(Base58::decode_address(b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyT "), None));
+    assert!(matches!(Base58::decode_address(&[0u8; 25]), None));
+    // One `r` too many or too few: the leading zeros would differ.
+    assert!(matches!(Base58::decode_address(b"rrHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"), None));
+    assert!(matches!(Base58::decode_address(b"Hb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"), None));
+    assert!(matches!(Base58::decode_address(b"rrrrrrrrrrrrrrrrrrrrrrrr"), None));
+    assert!(matches!(Base58::decode_address(b"rrrrrrrrrrrrrrrrrrrrrrrrrr"), None));
+    // A number that 25 bytes can't hold, and a text past the longest form.
+    assert!(matches!(Base58::decode_address(b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None));
+    assert!(matches!(Base58::decode_address(b"p8rXRhoJkmBdJMx6BGQGb9agQ33x7zxLEyH"), None));
+    assert!(matches!(Base58::decode_address(b"rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"), None));
+    // The other size's texts.
+    assert!(matches!(Base58::decode_address(b"sEdTM1uX8pu2do5XvTnutH6HsouMaM2"), None));
+    assert!(matches!(Base58::decode_seed(b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"), None));
+    assert!(matches!(Base58::decode_seed(b"aHgU3KRBN6XYbEhi5JyJELSHtspXB8GA"), None));
+}
+
+#[test]
+#[partial]
+fn short_buffers_are_refused() {
+    let mut digits = [0u8; 34];
+    let mut out = [0u8; 35];
+    assert!(matches!(Base58::encode_into(&[255u8; 25], &mut digits, &mut out), None));
+    let mut digits = [0u8; 35];
+    let mut out = [0u8; 34];
+    assert!(matches!(Base58::encode_into(&[255u8; 25], &mut digits, &mut out), None));
+    assert!(matches!(Base58::encode_into(&GENESIS, &mut digits, &mut out), Some(34)));
+    let mut short = [0u8; 24];
+    assert!(!Base58::decode_into(b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", &mut short));
+    let mut exact = [0u8; 25];
+    assert!(Base58::decode_into(b"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh", &mut exact));
+    assert!(same(&exact, &GENESIS));
+}

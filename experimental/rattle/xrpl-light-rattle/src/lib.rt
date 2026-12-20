@@ -3,69 +3,232 @@
 
 //! Experimental verified XRPL light-client proof verifier (Rattle + AnTT).
 //!
-//! The code is `kernel.rs`: plain `no_std` Rust that `rustc` compiles as well. This root marks
-//! the whole crate `#![total]`, so every function of `kernel.rs` is proved to return, without a
-//! panic, an overflow or an out-of-bounds index, on every input. The wrappers below are the
-//! crate's interface, and state what a caller may rely on.
+//! The code is `kernel.rs`: plain `no_std` Rust that `rustc` compiles as well (`rust/lib.rs`, which
+//! `rust/gen.py` writes from this file). This root carries what a `.rs` file may not:
+//!
+//! * `#![total]`: every function of `kernel.rs` is proved to return, without a panic, an overflow
+//!   or an out-of-bounds index, on every input;
+//! * the trait `KernelSpec`, whose clauses are the contracts of the kernel's functions. The impl
+//!   in `kernel.rs` owes them, so each body is proved against the specifications in `specs/`:
+//!   SHA-512 (FIPS 180-4), SHAMap inclusion and the ledger header.
 
 pub mod kernel;
 
-pub use kernel::{LedgerHeader, ProofError};
+pub use kernel::{Kernel, LedgerHeader, ProofError};
 
-/// Verifies an account-state Merkle proof on untrusted bytes. See `kernel::verify_state_proof`.
+/// The contracts of `kernel.rs`. The impl there, `Kernel`, owes each clause, so Rattle proves the
+/// shipping `.rs` code against the specifications in `specs/`.
+pub trait KernelSpec {
+    /// Big-endian word `index` (taken modulo 16) of a block.
+    fn load_be64(block: &[u8; 128], index: usize) -> u64
+        ensures { result ≡ specs.sha.word_at block.now (index % 16) };
+
+    /// Writes `value` big-endian at word `index` (taken modulo 16) of a block.
+    fn store_be64(block: &mut [u8; 128], index: usize, value: u64)
+        ensures { block.new ≡ take (index % 16 * 8) block.old ++ specs.sha.be64 value ++ drop (index % 16 * 8 + 8) block.old };
+
+    /// The message schedule of a block.
+    fn schedule(block: &[u8; 128]) -> [u64; 80]
+        ensures { result ≡ specs.sha.schedule 80 block.now };
+
+    /// The SHA-512 compression function.
+    fn compress(state: &mut [u64; 8], block: &[u8; 128])
+        ensures { state.new ≡ specs.sha.compress state.old block.now };
+
+    /// Feeds `data[from..from + count]` into the hash. `filled` is how much of `block` is in use,
+    /// and the result is the new value of that. A range outside `data` feeds nothing.
+    fn absorb(state: &mut [u64; 8], block: &mut [u8; 128], filled: usize, data: &[u8], from: usize, count: usize) -> usize
+        ensures small { result < 128 }
+        ensures fed {
+            (m : List ℕ) → specs.sha.Absorbed m state.old block.old filled → from + count ≤ length data.now
+            → specs.sha.Absorbed (m ++ take count (drop from data.now)) state.new block.new result
+        };
+
+    /// Pads, and returns the first 32 bytes of the digest. `total` is the message's length in bytes.
+    fn finish_half(state: &mut [u64; 8], block: &mut [u8; 128], filled: usize, total: u64) -> [u8; 32]
+        ensures {
+            (m : List ℕ) → specs.sha.Absorbed m state.old block.old filled → total ≡ length m
+            → result ≡ specs.sha.sha512_half m
+        };
+
+    /// `SHA512(prefix || first || second)[0..32]`.
+    fn sha512_half(prefix: &[u8; 4], first: &[u8], second: &[u8]) -> [u8; 32]
+        ensures {
+            4 + length first.now + length second.now < 2 ^ 64
+            → result ≡ specs.sha.sha512_half (prefix.now ++ first.now ++ second.now)
+        };
+
+    /// `SHA512(data)[0..32]`, with no prefix.
+    fn sha512_half_plain(data: &[u8]) -> [u8; 32]
+        ensures { result ≡ specs.sha.sha512_half data.now };
+
+    /// Whether a hash is all zero, which marks an empty branch.
+    fn is_zero_hash(hash: &[u8; 32]) -> bool
+        ensures { result ≡ specs.merkle.all_zero hash.now };
+
+    /// Whether two hashes are the same.
+    fn same_hash(a: &[u8; 32], b: &[u8; 32]) -> bool
+        ensures same { result ≡ true → a.now ≡ b.now }
+        ensures other { result ≡ false → a.now ≢ b.now };
+
+    /// The branch (0 to 15) that `key` takes at `depth`: its `depth`th nibble.
+    fn select_branch(depth: usize, key: &[u8; 32]) -> usize
+        ensures bound { result < 16 }
+        ensures value { depth < 64 → result ≡ specs.merkle.nibble key.now depth };
+
+    /// Whether child `branch` (taken modulo 16) of an inner node is `hash`.
+    fn child_is(children: &[u8; 512], branch: usize, hash: &[u8; 32]) -> bool
+        ensures same { result ≡ true → specs.merkle.child children.now (branch % 16) ≡ hash.now }
+        ensures other { result ≡ false → specs.merkle.child children.now (branch % 16) ≢ hash.now };
+
+    /// Copies the hash `data[at..at + 32]` into `children[base..base + 32]`, and says whether it
+    /// has a byte that isn't zero.
+    fn copy_hash(data: &[u8], at: usize, children: &mut [u8; 512], base: usize) -> bool
+        ensures copied {
+            at + 32 ≤ length data.now → base ≤ 480
+            → children.new ≡ specs.merkle.put children.old base (take 32 (drop at data.now))
+        }
+        ensures nonzero {
+            at + 32 ≤ length data.now → base ≤ 480
+            → result ≡ not (specs.merkle.all_zero (take 32 (drop at data.now)))
+        };
+
+    /// Decodes the body of a full inner node, the 512 bytes at `data[from..]`.
+    fn decode_full(data: &[u8], from: usize, children: &mut [u8; 512]) -> bool
+        ensures hit {
+            from + 512 ≤ length data.now → result ≡ true
+            → specs.merkle.full (take 512 (drop from data.now)) ≡ Some children.new
+        }
+        ensures miss {
+            from + 512 ≤ length data.now → result ≡ false
+            → specs.merkle.full (take 512 (drop from data.now)) ≡ None
+        };
+
+    /// Decodes the body of a compressed inner node, `data[from..from + body_len]`.
+    fn decode_compressed(data: &[u8], from: usize, body_len: usize, children: &mut [u8; 512]) -> bool
+        ensures hit {
+            from + body_len ≤ length data.now → result ≡ true
+            → specs.merkle.compressed (take body_len (drop from data.now)) ≡ Some children.new
+        }
+        ensures miss {
+            from + body_len ≤ length data.now → result ≡ false
+            → specs.merkle.compressed (take body_len (drop from data.now)) ≡ None
+        };
+
+    /// Decodes the wire inner node `data[from..from + len]` (body, then type byte) into its 16
+    /// child hashes. `false` if it is not a well-formed inner node.
+    fn decode_inner(data: &[u8], from: usize, len: usize, children: &mut [u8; 512]) -> bool
+        ensures hit {
+            from + len ≤ length data.now → result ≡ true
+            → specs.merkle.decode_inner (take len (drop from data.now)) ≡ Some children.new
+        }
+        ensures miss {
+            from + len ≤ length data.now → result ≡ false
+            → specs.merkle.decode_inner (take len (drop from data.now)) ≡ None
+        };
+
+    /// Reads the framing of `nodes`: each node is a 2-byte big-endian length, then that many bytes.
+    /// Returns how many nodes there are, or `None` if the framing is broken or they are more than 64.
+    fn count_nodes(nodes: &[u8]) -> Option<usize>
+        ensures some { (c : ℕ) → result ≡ Some c → (specs.merkle.framed c nodes.now ≡ true) × (c ≤ 64) }
+        ensures none { result ≡ None → (c : ℕ) → c ≤ 64 → specs.merkle.framed c nodes.now ≡ false };
+
+    /// Climbs from the hash `leaf_hash` through `count` inner nodes, which have to be all of
+    /// `proof_nodes`, and returns the hash of the topmost one.
+    fn climb(key: &[u8; 32], leaf_hash: &[u8; 32], proof_nodes: &[u8], count: usize) -> Result<[u8; 32], ProofError>
+        ensures top {
+            (h : List ℕ) → result ≡ Ok h → count ≤ 64
+            → specs.merkle.climb count key.now leaf_hash.now proof_nodes.now ≡ Some h
+        }
+        ensures fail {
+            (e : types.kernel-ProofError) → result ≡ Err e → count ≤ 64
+            → specs.merkle.climb count key.now leaf_hash.now proof_nodes.now ≡ None
+        };
+
+    /// Verifies that a leaf with hash `SHA512Half(leaf_prefix || leaf || key)` lies under `root` at
+    /// `key`. It accepts exactly the commitments of `specs.merkle.Included`, and returns the number
+    /// of inner nodes.
+    fn verify_inclusion(root: &[u8; 32], key: &[u8; 32], leaf_prefix: &[u8; 4], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>
+        ensures accept { (d : ℕ) → result ≡ Ok d → specs.merkle.Included root.now key.now leaf_prefix.now leaf.now proof_nodes.now d }
+        ensures refuse { (e : types.kernel-ProofError) → result ≡ Err e → (d : ℕ) → ¬ specs.merkle.Included root.now key.now leaf_prefix.now leaf.now proof_nodes.now d };
+
+    /// Whether `nodes` is a sequence of length-prefixed nodes, however many. It only picks an error.
+    fn framing_is_sound(nodes: &[u8]) -> bool;
+
+    /// Verifies an account-state proof (leaf prefix `MLN\0`).
+    fn verify_state_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>
+        ensures accept { (d : ℕ) → result ≡ Ok d → specs.merkle.Included root.now key.now specs.merkle.leaf_prefix leaf.now proof_nodes.now d }
+        ensures refuse { (e : types.kernel-ProofError) → result ≡ Err e → (d : ℕ) → ¬ specs.merkle.Included root.now key.now specs.merkle.leaf_prefix leaf.now proof_nodes.now d };
+
+    /// Verifies a transaction proof (leaf prefix `SND\0`).
+    fn verify_tx_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>
+        ensures accept { (d : ℕ) → result ≡ Ok d → specs.merkle.Included root.now key.now specs.merkle.tx_prefix leaf.now proof_nodes.now d }
+        ensures refuse { (e : types.kernel-ProofError) → result ≡ Err e → (d : ℕ) → ¬ specs.merkle.Included root.now key.now specs.merkle.tx_prefix leaf.now proof_nodes.now d };
+
+    /// Big-endian `u32` at `data[at..at + 4]`, or 0 if that is out of range.
+    fn be32(data: &[u8], at: usize) -> u32
+        ensures { at + 4 ≤ length data.now → result ≡ specs.header.be32 data.now at };
+
+    /// The 32 bytes at `data[at..at + 32]`, or zeros if that is out of range.
+    fn hash_at(data: &[u8], at: usize) -> [u8; 32]
+        ensures { at + 32 ≤ length data.now → result ≡ take 32 (drop at data.now) };
+
+    /// Decodes a 118-byte ledger header and computes its hash, `SHA512Half(LWR\0 || header)`.
+    fn decode_ledger_header(bytes: &[u8]) -> Result<LedgerHeader, ProofError>
+        ensures ok {
+            (h : types.kernel-LedgerHeader) → result ≡ Ok h
+            → (length bytes.now ≡ 118) × specs.header.Decodes bytes.now h
+        }
+        ensures err { (e : types.kernel-ProofError) → result ≡ Err e → length bytes.now ≢ 118 };
+
+    /// Decodes a 118-byte ledger header and checks that it hashes to `trusted_hash`. It accepts
+    /// exactly `specs.header.Trusted`, and what it returns is what the bytes decode to.
+    fn verify_ledger_header(bytes: &[u8], trusted_hash: &[u8; 32]) -> Result<LedgerHeader, ProofError>
+        ensures ok {
+            (h : types.kernel-LedgerHeader) → result ≡ Ok h
+            → specs.header.Trusted bytes.now trusted_hash.now × specs.header.Decodes bytes.now h
+        }
+        ensures err {
+            (e : types.kernel-ProofError) → result ≡ Err e → ¬ specs.header.Trusted bytes.now trusted_hash.now
+        };
+}
+
+// rattle-only:begin
+// The crate's interface under Rattle: the kernel's entry points, with their contracts restated so
+// that a caller sees them. `rustc` gets `kernel`'s functions of the same names instead.
+
+/// Verifies an account-state Merkle proof on untrusted bytes: `Ok(depth)` exactly if the leaf is
+/// committed under `root` at `key` (`specs.merkle.Included`, with the leaf prefix `MLN\0`).
 #[total]
 pub fn verify_state_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>
-    ensures depth { (d : ℕ) → result ≡ Ok d → (1 ≤ d) × (d ≤ 64) }
-    ensures shape { (d : ℕ) → result ≡ Ok d → (1 ≤ length leaf.now) × (36 * d ≤ length proof_nodes.now) }
+    ensures accept { (d : ℕ) → result ≡ Ok d → specs.merkle.Included root.now key.now specs.merkle.leaf_prefix leaf.now proof_nodes.now d }
+    ensures refuse { (e : types.kernel-ProofError) → result ≡ Err e → (d : ℕ) → ¬ specs.merkle.Included root.now key.now specs.merkle.leaf_prefix leaf.now proof_nodes.now d }
 {
-    if leaf.len() == 0 {
-        return Err(ProofError::EmptyLeaf);
-    }
-    match kernel::verify_state_proof(root, key, leaf, proof_nodes) {
-        Ok(depth) => checked_depth(depth, proof_nodes.len()),
-        Err(e) => Err(e),
-    }
+    Kernel::verify_state_proof(root, key, leaf, proof_nodes)
 }
 
-/// Verifies a transaction Merkle proof on untrusted bytes. See `kernel::verify_tx_proof`.
+/// Verifies a transaction Merkle proof on untrusted bytes: `Ok(depth)` exactly if the leaf is
+/// committed under `root` at `key` (`specs.merkle.Included`, with the leaf prefix `SND\0`).
 #[total]
 pub fn verify_tx_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>
-    ensures depth { (d : ℕ) → result ≡ Ok d → (1 ≤ d) × (d ≤ 64) }
-    ensures shape { (d : ℕ) → result ≡ Ok d → (1 ≤ length leaf.now) × (36 * d ≤ length proof_nodes.now) }
+    ensures accept { (d : ℕ) → result ≡ Ok d → specs.merkle.Included root.now key.now specs.merkle.tx_prefix leaf.now proof_nodes.now d }
+    ensures refuse { (e : types.kernel-ProofError) → result ≡ Err e → (d : ℕ) → ¬ specs.merkle.Included root.now key.now specs.merkle.tx_prefix leaf.now proof_nodes.now d }
 {
-    if leaf.len() == 0 {
-        return Err(ProofError::EmptyLeaf);
-    }
-    match kernel::verify_tx_proof(root, key, leaf, proof_nodes) {
-        Ok(depth) => checked_depth(depth, proof_nodes.len()),
-        Err(e) => Err(e),
-    }
+    Kernel::verify_tx_proof(root, key, leaf, proof_nodes)
 }
 
-/// The kernel's answer is the number of inner nodes. A `.rs` file has no contract to say so, so
-/// the bound is checked here once more, which is what lets the wrappers promise it: 1 to 64
-/// nodes, each of at least 36 bytes (2 of length, a 33-byte entry, 1 of type).
-#[total]
-fn checked_depth(depth: usize, proof_len: usize) -> Result<usize, ProofError>
-    ensures { (d : ℕ) → result ≡ Ok d → (d ≡ depth) × (1 ≤ d) × (d ≤ 64) × (36 * d ≤ proof_len) }
-{
-    if depth < 1 || depth > 64 {
-        return Err(ProofError::TooDeep);
-    }
-    if depth * 36 > proof_len {
-        return Err(ProofError::MalformedFraming);
-    }
-    Ok(depth)
-}
-
-/// Decodes a ledger header and checks it against a trusted ledger hash.
-/// See `kernel::verify_ledger_header`.
+/// Decodes a ledger header and checks it against a trusted ledger hash: `Ok(header)` exactly if
+/// the bytes are 118 and hash to `trusted_hash`, and then `header` is what they decode to.
 #[total]
 pub fn verify_ledger_header(bytes: &[u8], trusted_hash: &[u8; 32]) -> Result<LedgerHeader, ProofError>
-    ensures length { (h : types.kernel-LedgerHeader) → result ≡ Ok h → length bytes.now ≡ 118 }
-{
-    if bytes.len() != 118 {
-        return Err(ProofError::BadHeaderLength);
+    ensures ok {
+        (h : types.kernel-LedgerHeader) → result ≡ Ok h
+        → specs.header.Trusted bytes.now trusted_hash.now × specs.header.Decodes bytes.now h
     }
-    kernel::verify_ledger_header(bytes, trusted_hash)
+    ensures err {
+        (e : types.kernel-ProofError) → result ≡ Err e → ¬ specs.header.Trusted bytes.now trusted_hash.now
+    }
+{
+    Kernel::verify_ledger_header(bytes, trusted_hash)
 }
+// rattle-only:end

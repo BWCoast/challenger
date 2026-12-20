@@ -1,0 +1,77 @@
+-- Theorems about crossing (`specs/Crossing.antt`): `offers_cross` is proved equal to `cross`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_orderbook.crate.proofs.QualityTheorems use le_trans, lt_of_le_of_lt
+from Rattle.xrpl_orderbook.specs.Crossing use cross, live
+from Rattle.xrpl_orderbook.specs.Quality use Le, Lt, Same, le, lt, same
+
+-- An offer with a zero amount never crosses, passive or not.
+pub zero_taker_gets : (tp mg mp : ℕ) (passive : Bool) → cross 0 tp mg mp passive ≡ false
+zero_taker_gets tp mg mp passive = grind
+
+pub zero_taker_pays : (tg mg mp : ℕ) (passive : Bool) → cross tg 0 mg mp passive ≡ false
+zero_taker_pays tg mg mp passive = grind
+
+pub zero_maker_gets : (tg tp mp : ℕ) (passive : Bool) → cross tg tp 0 mp passive ≡ false
+zero_maker_gets tg tp mp passive = grind
+
+pub zero_maker_pays : (tg tp mg : ℕ) (passive : Bool) → cross tg tp mg 0 passive ≡ false
+zero_maker_pays tg tp mg passive = grind
+
+pub cross_live : (tg tp mg mp : ℕ) (passive : Bool) → cross tg tp mg mp passive ≡ true
+    → (0 < tg) × (0 < tp) × (0 < mg) × (0 < mp)
+cross_live tg tp mg mp passive crosses = (grind, grind, grind, grind)
+
+-- A normal offer crosses exactly when the maker's rate is no worse than the taker's limit (`≤`).
+pub normal_weak : (tg tp mg mp : ℕ) → cross tg tp mg mp false ≡ true → Le mp mg tg tp
+normal_weak tg tp mg mp crosses = grind
+
+pub normal_complete : (tg tp mg mp : ℕ) → 0 < tg → 0 < tp → 0 < mg → 0 < mp → Le mp mg tg tp
+    → cross tg tp mg mp false ≡ true
+normal_complete tg tp mg mp a b c d fits = grind
+
+-- A passive offer crosses exactly when the maker's rate is strictly better (`<`).
+pub passive_strict : (tg tp mg mp : ℕ) → cross tg tp mg mp true ≡ true → Lt mp mg tg tp
+passive_strict tg tp mg mp crosses = grind
+
+pub passive_complete : (tg tp mg mp : ℕ) → 0 < tg → 0 < tp → 0 < mg → 0 < mp → Lt mp mg tg tp
+    → cross tg tp mg mp true ≡ true
+passive_complete tg tp mg mp a b c d fits = grind
+
+-- The one case that tells them apart: at exactly the taker's rate, a normal offer crosses and a passive one rests.
+pub equal_rate_normal : (tg tp mg mp : ℕ) → 0 < tg → 0 < tp → 0 < mg → 0 < mp → Same mp mg tg tp
+    → cross tg tp mg mp false ≡ true
+equal_rate_normal tg tp mg mp a b c d eq = grind
+
+pub equal_rate_passive : (tg tp mg mp : ℕ) → Same mp mg tg tp → cross tg tp mg mp true ≡ false
+equal_rate_passive tg tp mg mp eq = grind
+
+-- Passive is the stricter test, and differs from the normal one only at equal rates.
+pub passive_implies_normal : (tg tp mg mp : ℕ) → cross tg tp mg mp true ≡ true → cross tg tp mg mp false ≡ true
+passive_implies_normal tg tp mg mp crosses = grind
+
+pub passive_is_normal_and_not_same : (tg tp mg mp : ℕ)
+    → cross tg tp mg mp true ≡ cross tg tp mg mp false && not (same mp mg tg tp)
+passive_is_normal_and_not_same tg tp mg mp = grind
+
+-- Either way, the maker's rate is within the taker's limit.
+pub cross_weak : (tg tp mg mp : ℕ) (passive : Bool) → cross tg tp mg mp passive ≡ true → Le mp mg tg tp
+cross_weak tg tp mg mp true crosses = grind
+cross_weak tg tp mg mp false crosses = grind
+
+-- If an offer crosses a maker, it crosses every live maker of at least as good a rate.
+pub cross_better_maker : (tg tp mg mp ng np : ℕ) (passive : Bool) → 0 < ng → 0 < np → Le np ng mp mg
+    → cross tg tp mg mp passive ≡ true → cross tg tp ng np passive ≡ true
+cross_better_maker tg tp mg mp ng np true live_g live_p better crosses =
+  let old : (0 < tg) × (0 < tp) × (0 < mg) × (0 < mp) = cross_live tg tp mg mp true crosses in
+  let strict : Lt np ng tg tp =
+    lt_of_le_of_lt np ng mp mg tg tp live_g better (passive_strict tg tp mg mp crosses) in
+  passive_complete tg tp ng np old.0 old.1 live_g live_p strict
+cross_better_maker tg tp mg mp ng np false live_g live_p better crosses =
+  let old : (0 < tg) × (0 < tp) × (0 < mg) × (0 < mp) = cross_live tg tp mg mp false crosses in
+  let weak : Le np ng tg tp = le_trans np ng mp mg tg tp old.2 better (normal_weak tg tp mg mp crosses) in
+  normal_complete tg tp ng np old.0 old.1 live_g live_p weak

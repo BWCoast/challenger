@@ -34,3 +34,10 @@ Matches `verify_ledger_header_bytes` in `crates/xrpl-light-core/src/lib.rs`:
 
 ## Verification Harness
 - Differential test against `crates/xrpl-light-core` using real mainnet state proofs, tx proofs, and ledger headers captured from `xrpl-light-relay` / `tools/xrpl-pitwall`.
+
+## Status (2026-12-20)
+
+Phase 1 and the header half of Phase 2 are proved, with no `axioms`, `unproved` or `proved = False`: see
+Milestone 3 of `../STATUS.md` for the exact statements and their limits. The specifications are in `specs/`
+(`Sha512.antt`, `Merkle.antt`, `Header.antt`) and the contracts in `src/lib.rt`. The verifier returns `Ok(depth)`
+rather than `Ok(())`. The UNL quorum tally is not started.

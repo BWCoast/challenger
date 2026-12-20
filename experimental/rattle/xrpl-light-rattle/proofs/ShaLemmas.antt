@@ -1,0 +1,252 @@
+-- Facts about the SHA-512 specification, none of which cites the code.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_light.specs.Sha512 use
+    Absorbed, add64, add_words, be64, be_words, blocks, compress, final_state, initial, k_table, padding, round,
+    rounds, schedule, schedule_word, small_sigma0, small_sigma1, word_at
+
+from native.List use
+    drop-append_of_le, drop-drop, drop_left, drop_of_length-le, length-append, length-drop, length-replicate,
+    length-set, replicate-append-replicate, take-append_of_le, take_of_length-le
+from Rattle.xrpl_light.crate.proofs.Words use reassoc4, reassoc5, zeros, zeros_length
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, written_next
+
+pub schedule_zero : (block : List ℕ) → schedule 0 block ≡ []
+unfolding schedule
+schedule_zero block = refl
+
+pub schedule_next : (t : ℕ) (block : List ℕ)
+  → schedule (t + 1) block ≡ schedule t block ++ [ schedule_word block (schedule t block) t ]
+unfolding schedule
+schedule_next t block =
+  let e : suc t ≡ t + 1 = omega in
+  subst (λ n. schedule n block ≡ schedule t block ++ [ schedule_word block (schedule t block) t ]) e refl
+
+pub schedule_word_low : (block before : List ℕ) (t : ℕ) → t < 16 → schedule_word block before t ≡ word_at block t
+schedule_word_low block before t low = grind
+
+pub schedule_word_high : (block before : List ℕ) (t : ℕ) → 16 ≤ t
+  → schedule_word block before t ≡
+    add64
+      (add64 (add64 (get_or before (t - 16) 0) (small_sigma0 (get_or before (t - 15) 0))) (get_or before (t - 7) 0))
+      (small_sigma1 (get_or before (t - 2) 0))
+schedule_word_high block before t high = grind
+
+pub rounds_zero : (words state : List ℕ) → rounds 0 words state ≡ state
+unfolding rounds
+rounds_zero words state = refl
+
+pub rounds_next : (t : ℕ) (words state : List ℕ)
+  → rounds (t + 1) words state ≡ round (get_or k_table t 0) (get_or words t 0) (rounds t words state)
+unfolding rounds
+rounds_next t words state =
+  let e : suc t ≡ t + 1 = omega in
+  subst (λ n. rounds n words state ≡ round (get_or k_table t 0) (get_or words t 0) (rounds t words state)) e refl
+
+pub compress_eq : (state block : List ℕ) → compress state block ≡ add_words state (rounds 80 (schedule 80 block) state)
+unfolding compress
+compress_eq state block = refl
+
+pub blocks_zero : (m : List ℕ) → blocks 0 m ≡ initial
+unfolding blocks
+blocks_zero m = refl
+
+pub blocks_next : (n : ℕ) (m : List ℕ) → blocks (n + 1) m ≡ compress (blocks n m) (take 128 (drop (128 * n) m))
+unfolding blocks
+blocks_next n m =
+  let e : suc n ≡ n + 1 = omega in
+  subst (λ k. blocks k m ≡ compress (blocks n m) (take 128 (drop (128 * n) m))) e refl
+
+-- Bytes after the first `n` blocks don't change the state after them.
+pub blocks_prefix : (n : ℕ) (m t : List ℕ) → 128 * n ≤ length m → blocks n (m ++ t) ≡ blocks n m
+unfolding blocks
+blocks_prefix zero m t fits = refl
+blocks_prefix (suc n) m t fits =
+  let k : 128 * n ≤ length m = omega fits in
+  let ih = blocks_prefix n m t k in
+  let d : drop (128 * n) (m ++ t) ≡ drop (128 * n) m ++ t = drop-append_of_le (128 * n) m t k in
+  let room : 128 ≤ length (drop (128 * n) m) = omega (fits, length-drop (128 * n) m) in
+  let w : take 128 (drop (128 * n) (m ++ t)) ≡ take 128 (drop (128 * n) m) =
+    ap (take 128) d ∙ take-append_of_le 128 (drop (128 * n) m) t room in
+  rw (ih, w) refl
+
+-- One more element of a window of a list.
+pub window_next : (l : List ℕ) (from i x : ℕ) → get_elem? l (from + i) ≡ Some x
+  → take (i + 1) (drop from l) ≡ take i (drop from l) ++ [ x ]
+window_next l from i x h =
+  let a : get_elem? (drop from l) i ≡ Some x =
+    sym (at_drop (drop from l) i) ∙ ap (λ q. get_elem? q 0) (drop-drop i from l) ∙ at_drop l (from + i) ∙ h in
+  take_next (drop from l) i a
+
+pub absorbed_same : (m m2 st st2 blk blk2 : List ℕ) (u u2 : ℕ) → m ≡ m2 → st ≡ st2 → blk ≡ blk2 → u ≡ u2
+  → Absorbed m st blk u → Absorbed m2 st2 blk2 u2
+absorbed_same m m2 st st2 blk blk2 u u2 em es eb eu ab =
+  subst (λ z. Absorbed m2 st2 blk2 z) eu
+    (subst (λ z. Absorbed m2 st2 z u) eb
+      (subst (λ z. Absorbed m2 z blk u) es
+        (subst (λ z. Absorbed z st blk u) em ab)))
+
+-- A byte that doesn't fill the buffer.
+pub absorb_part : (m st blk : List ℕ) (used x : ℕ) → Absorbed m st blk used → used + 1 < 128 → length blk ≡ 128
+  → Absorbed (m ++ [ x ]) st (set blk used x) (used + 1)
+absorb_part m st blk used x ab small len =
+  let n : ℕ = length m in
+  let ln : length (m ++ [ x ]) ≡ n + 1 = length-append m [ x ] in
+  let u : used ≡ n % 128 = ab.0 in
+  let q : n / 128 ≡ length (m ++ [ x ]) / 128 = omega (ln, u, small) in
+  let fits : 128 * (n / 128) ≤ length m = omega in
+  let p0 : used + 1 ≡ length (m ++ [ x ]) % 128 = omega (ln, u, small) in
+  let p1 : st ≡ blocks (length (m ++ [ x ]) / 128) (m ++ [ x ]) =
+    ab.1 ∙ sym (blocks_prefix (n / 128) m [ x ] fits) ∙ ap (λ k. blocks k (m ++ [ x ])) q in
+  let inside : used < length blk = omega (small, len) in
+  let le : n - used ≤ length m = omega in
+  let off : n - used ≡ length (m ++ [ x ]) - (used + 1) = omega (ln, u) in
+  let p2 : take (used + 1) (set blk used x) ≡ drop (length (m ++ [ x ]) - (used + 1)) (m ++ [ x ]) =
+    written_next blk used x inside ∙ ap (λ f. f ++ [ x ]) ab.2 ∙ sym (drop-append_of_le (n - used) m [ x ] le)
+    ∙ ap (λ k. drop k (m ++ [ x ])) off in
+  (p0, p1, p2)
+
+-- The byte that fills the buffer, which is then compressed.
+pub absorb_full : (m st blk : List ℕ) (used x : ℕ) → Absorbed m st blk used → used + 1 ≡ 128 → length blk ≡ 128
+  → Absorbed (m ++ [ x ]) (compress st (set blk used x)) (set blk used x) 0
+absorb_full m st blk used x ab full len =
+  let n : ℕ = length m in
+  let big : List ℕ = m ++ [ x ] in
+  let now : List ℕ = set blk used x in
+  let ln : length big ≡ n + 1 = length-append m [ x ] in
+  let u : used ≡ n % 128 = ab.0 in
+  let q : length big / 128 ≡ n / 128 + 1 = omega (ln, u, full) in
+  let p0 : 0 ≡ length big % 128 = omega (ln, u, full) in
+  let fits : 128 * (n / 128) ≤ length m = omega in
+  let pre : blocks (n / 128) big ≡ st = blocks_prefix (n / 128) m [ x ] fits ∙ sym ab.1 in
+  let off : 128 * (n / 128) ≡ n - used = omega u in
+  let le : n - used ≤ length m = omega in
+  let win0 : drop (n - used) big ≡ drop (n - used) m ++ [ x ] = drop-append_of_le (n - used) m [ x ] le in
+  let inside : used < length blk = omega (full, len) in
+  let buf : take (used + 1) now ≡ take used blk ++ [ x ] = written_next blk used x inside in
+  let nowlen : length now ≡ 128 = length-set blk used x ∙ len in
+  let whole : take (used + 1) now ≡ now = take_of_length-le now {i = used + 1} (omega (nowlen, full)) in
+  let all : take 128 now ≡ now = take_of_length-le now {i = 128} (omega nowlen) in
+  let win : take 128 (drop (128 * (n / 128)) big) ≡ now =
+    ap (λ k. take 128 (drop k big)) off ∙ ap (take 128) win0 ∙ ap (λ f. take 128 (f ++ [ x ])) (sym ab.2)
+    ∙ ap (take 128) (sym buf) ∙ ap (take 128) whole ∙ all in
+  let p1 : compress st now ≡ blocks (length big / 128) big =
+    sym (ap (λ k. blocks k big) q ∙ blocks_next (n / 128) big
+      ∙ ap (λ s. compress s (take 128 (drop (128 * (n / 128)) big))) pre ∙ ap (compress st) win) in
+  let p2 : take 0 now ≡ drop (length big - 0) big = sym (drop_of_length-le big {i = length big - 0} omega) in
+  (p0, p1, p2)
+
+-- The block that the bytes in the buffer and `tail` fill.
+pub last_block : (m st blk tail : List ℕ) (u : ℕ) → Absorbed m st blk u → u + length tail ≡ 128
+  → blocks (length m / 128 + 1) (m ++ tail) ≡ compress st (take u blk ++ tail)
+last_block m st blk tail u ab fill =
+  let n : ℕ = length m in
+  let q : ℕ = n / 128 in
+  let big : List ℕ = m ++ tail in
+  let uq : u ≡ n % 128 = ab.0 in
+  let fits : 128 * q ≤ length m = omega in
+  let pre : blocks q big ≡ st = blocks_prefix q m tail fits ∙ sym ab.1 in
+  let off : 128 * q ≡ n - u = omega uq in
+  let le : n - u ≤ length m = omega in
+  let win0 : drop (n - u) big ≡ drop (n - u) m ++ tail = drop-append_of_le (n - u) m tail le in
+  let piece : List ℕ = take u blk ++ tail in
+  let pl : length piece ≤ 128 =
+    omega (length-append (take u blk) tail, ap length ab.2, length-drop (n - u) m, uq, fill) in
+  let win : take 128 (drop (128 * q) big) ≡ piece =
+    ap (λ k. take 128 (drop k big)) off ∙ ap (take 128) win0 ∙ ap (λ t. take 128 (t ++ tail)) (sym ab.2)
+    ∙ take_of_length-le piece {i = 128} pl in
+  blocks_next q big ∙ ap (λ s. compress s (take 128 (drop (128 * q) big))) pre ∙ ap (compress st) win
+
+-- The two blocks that the bytes in the buffer, `t1` and `t2` fill.
+pub two_blocks : (m st blk t1 t2 : List ℕ) (u : ℕ) → Absorbed m st blk u → u + length t1 ≡ 128 → length t2 ≡ 128
+  → blocks (length m / 128 + 2) ((m ++ t1) ++ t2) ≡ compress (compress st (take u blk ++ t1)) t2
+two_blocks m st blk t1 t2 u ab f1 f2 =
+  let n : ℕ = length m in
+  let q : ℕ = n / 128 in
+  let mid : List ℕ = m ++ t1 in
+  let big : List ℕ = mid ++ t2 in
+  let uq : u ≡ n % 128 = ab.0 in
+  let ml : length mid ≡ 128 * (q + 1) = omega (length-append m t1, f1, uq) in
+  let fits : 128 * (q + 1) ≤ length mid = omega ml in
+  let one : blocks (q + 1) big ≡ compress st (take u blk ++ t1) =
+    blocks_prefix (q + 1) mid t2 fits ∙ last_block m st blk t1 u ab f1 in
+  let d : drop (128 * (q + 1)) big ≡ t2 = ap (λ k. drop k big) (sym ml) ∙ drop_left mid t2 in
+  let win : take 128 (drop (128 * (q + 1)) big) ≡ t2 =
+    ap (take 128) d ∙ take_of_length-le t2 {i = 128} (omega f2) in
+  let e : q + 2 ≡ (q + 1) + 1 = omega in
+  ap (λ k. blocks k big) e ∙ blocks_next (q + 1) big
+  ∙ ap (λ s. compress s (take 128 (drop (128 * (q + 1)) big))) one
+  ∙ ap (compress (compress st (take u blk ++ t1))) win
+
+-- Padding that fits in the buffer's block.
+pub finish_small : (m st blk : List ℕ) (u total : ℕ) → Absorbed m st blk u → u < 112 → total ≡ length m
+  → total < 2 ^ 64
+  → compress st ((((take u blk ++ [ 128 ]) ++ zeros (111 - u)) ++ be64 (total / 2 ^ 61)) ++ be64 (total * 8 % 2 ^ 64))
+    ≡ final_state m
+finish_small m st blk u total ab small tot range =
+  let n : ℕ = length m in
+  let uq : u ≡ n % 128 = ab.0 in
+  let z : (239 - n % 128) % 128 ≡ 111 - u = omega (uq, small) in
+  let cnt : (n + 17 + (239 - n % 128) % 128) / 128 ≡ n / 128 + 1 = omega (uq, small) in
+  let hi : 8 * n / 2 ^ 64 ≡ total / 2 ^ 61 = omega tot in
+  let lo : 8 * n % 2 ^ 64 ≡ total * 8 % 2 ^ 64 = omega tot in
+  let r : List ℕ = zeros ((239 - n % 128) % 128) in
+  let a : List ℕ = be64 (8 * n / 2 ^ 64) in
+  let b : List ℕ = be64 (8 * n % 2 ^ 64) in
+  let tail : List ℕ = padding n in
+  let tl : u + length tail ≡ 128 =
+    omega (length-append (128 ∷ r) a, length-append ((128 ∷ r) ++ a) b, zeros_length ((239 - n % 128) % 128), z, small) in
+  let lb = last_block m st blk tail u ab tl in
+  let shape : take u blk ++ tail
+      ≡ (((take u blk ++ [ 128 ]) ++ zeros (111 - u)) ++ be64 (total / 2 ^ 61)) ++ be64 (total * 8 % 2 ^ 64) =
+    reassoc4 (take u blk) r a b
+    ∙ ap (λ k. (((take u blk ++ [ 128 ]) ++ zeros k) ++ a) ++ b) z
+    ∙ ap (λ x. (((take u blk ++ [ 128 ]) ++ zeros (111 - u)) ++ be64 x) ++ b) hi
+    ∙ ap (λ x. (((take u blk ++ [ 128 ]) ++ zeros (111 - u)) ++ be64 (total / 2 ^ 61)) ++ be64 x) lo in
+  sym (ap (λ k. blocks k (m ++ tail)) cnt ∙ lb ∙ ap (compress st) shape)
+
+-- Padding that needs a block more.
+pub finish_large : (m st blk : List ℕ) (u total : ℕ) → Absorbed m st blk u → 112 ≤ u → total ≡ length m
+  → total < 2 ^ 64
+  → compress (compress st ((take u blk ++ [ 128 ]) ++ zeros (127 - u)))
+      ((zeros 112 ++ be64 (total / 2 ^ 61)) ++ be64 (total * 8 % 2 ^ 64))
+    ≡ final_state m
+finish_large m st blk u total ab large tot range =
+  let n : ℕ = length m in
+  let uq : u ≡ n % 128 = ab.0 in
+  let z : (239 - n % 128) % 128 ≡ (127 - u) + 112 = omega (uq, large) in
+  let cnt : (n + 17 + (239 - n % 128) % 128) / 128 ≡ n / 128 + 2 = omega (uq, large) in
+  let hi : 8 * n / 2 ^ 64 ≡ total / 2 ^ 61 = omega tot in
+  let lo : 8 * n % 2 ^ 64 ≡ total * 8 % 2 ^ 64 = omega tot in
+  let a : List ℕ = be64 (8 * n / 2 ^ 64) in
+  let b : List ℕ = be64 (8 * n % 2 ^ 64) in
+  let high : List ℕ = be64 (total / 2 ^ 61) in
+  let low : List ℕ = be64 (total * 8 % 2 ^ 64) in
+  let t1 : List ℕ = 128 ∷ zeros (127 - u) in
+  let t2 : List ℕ = (zeros 112 ++ high) ++ low in
+  let f1 : u + length t1 ≡ 128 = omega (zeros_length (127 - u), uq, large) in
+  let f2 : length t2 ≡ 128 =
+    omega (length-append (zeros 112) high, length-append (zeros 112 ++ high) low, zeros_length 112) in
+  let tb = two_blocks m st blk t1 t2 u ab f1 f2 in
+  let rsplit : zeros ((239 - n % 128) % 128) ≡ zeros (127 - u) ++ zeros 112 =
+    ap zeros z ∙ sym (replicate-append-replicate (127 - u) 112 0) in
+  let split : m ++ padding n ≡ (m ++ t1) ++ t2 =
+    ap (λ r. m ++ (((128 ∷ r) ++ a) ++ b)) rsplit
+    ∙ reassoc5 m (zeros (127 - u)) (zeros 112) a b
+    ∙ ap (λ x. (m ++ t1) ++ ((zeros 112 ++ be64 x) ++ b)) hi
+    ∙ ap (λ x. (m ++ t1) ++ ((zeros 112 ++ high) ++ be64 x)) lo in
+  let shape1 : take u blk ++ t1 ≡ (take u blk ++ [ 128 ]) ++ zeros (127 - u) =
+    sym (append_assoc (take u blk) [ 128 ] (zeros (127 - u))) in
+  sym (ap (λ k. blocks k (m ++ padding n)) cnt ∙ ap (blocks (n / 128 + 2)) split ∙ tb
+    ∙ ap (λ p. compress (compress st p) t2) shape1)

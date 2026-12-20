@@ -1,0 +1,259 @@
+//! XLS-65 vault share/asset accounting, on integral amounts (XRP drops or MPT units).
+//!
+//! A vault holds `total_assets` and has `total_shares` outstanding; the share price is their
+//! ratio. The four conversions follow the ERC-4626 rounding rule, always in the vault's favor:
+//!
+//! | Function | Input | Output | Rounds |
+//! |---|---|---|---|
+//! | `preview_deposit` | assets paid in | shares minted | down |
+//! | `preview_mint` | shares wanted | assets charged | up |
+//! | `preview_withdraw` | assets wanted | shares burned | up |
+//! | `preview_redeem` | shares burned | assets paid out | down |
+//!
+//! `None` is a refusal (`tecPRECISION_LOSS`, `tecPATH_DRY` or `tecINSUFFICIENT_FUNDS` in the
+//! transactors). Products are taken in `u128`, so nothing overflows.
+
+/// 2^64 - 1.
+pub const U64_MAX: u64 = 18_446_744_073_709_551_615;
+
+/// Shares minted for depositing `assets`: `assets * total_shares / total_assets`, rounded down.
+///
+/// An empty vault mints one share per asset unit. A deposit that would mint no shares is
+/// refused, which is the guard against the inflation (donation) attack.
+#[total]
+pub fn preview_deposit(assets: u64, total_assets: u64, total_shares: u64) -> Option<u64>
+    ensures nonzero { (sh : ℕ) → result ≡ Some sh → (0 < sh) × (0 < assets) }
+    ensures first {
+        (sh : ℕ) → result ≡ Some sh → total_assets ≡ 0 → (total_shares ≡ 0) × (sh ≡ assets)
+    }
+    ensures priced {
+        (sh : ℕ) → result ≡ Some sh → 0 < total_assets →
+        sh ≡ specs.deposit_shares assets total_assets total_shares
+    }
+    ensures rounds_down { (sh : ℕ) → result ≡ Some sh → sh * total_assets ≤ assets * total_shares }
+    ensures tight {
+        (sh : ℕ) → result ≡ Some sh → 0 < total_assets →
+        assets * total_shares < (sh + 1) * total_assets
+    }
+    ensures zero_share_guard {
+        0 < total_assets → specs.deposit_shares assets total_assets total_shares ≡ 0 → result ≡ None
+    }
+    ensures zero_assets { assets ≡ 0 → result ≡ None }
+    ensures stranded { total_assets ≡ 0 → 0 < total_shares → result ≡ None }
+    ensures accepts {
+        0 < total_assets → 0 < specs.deposit_shares assets total_assets total_shares →
+        specs.deposit_shares assets total_assets total_shares ≤ specs.u64_max →
+        result ≡ Some (specs.deposit_shares assets total_assets total_shares)
+    }
+    ensures accepts_first { total_assets ≡ 0 → total_shares ≡ 0 → 0 < assets → result ≡ Some assets }
+{
+    if total_assets == 0 {
+        if total_shares != 0 || assets == 0 {
+            None
+        } else {
+            Some(assets)
+        }
+    } else {
+        let shares = (assets as u128) * (total_shares as u128) / (total_assets as u128);
+        if shares == 0 || shares > (U64_MAX as u128) {
+            None
+        } else {
+            Some(shares as u64)
+        }
+    }
+}
+
+/// Assets charged for minting exactly `shares`: `shares * total_assets / total_shares`, rounded up.
+#[total]
+pub fn preview_mint(shares: u64, total_assets: u64, total_shares: u64) -> Option<u64>
+    ensures nonzero { (a : ℕ) → result ≡ Some a → (0 < a) × (0 < shares) }
+    ensures first {
+        (a : ℕ) → result ≡ Some a → total_assets ≡ 0 → (total_shares ≡ 0) × (a ≡ shares)
+    }
+    ensures priced {
+        (a : ℕ) → result ≡ Some a → 0 < total_assets →
+        (0 < total_shares) × (a ≡ specs.mint_assets shares total_assets total_shares)
+    }
+    ensures rounds_up { (a : ℕ) → result ≡ Some a → shares * total_assets ≤ a * total_shares }
+    ensures tight {
+        (a : ℕ) → result ≡ Some a → 0 < total_assets →
+        a * total_shares < shares * total_assets + total_shares
+    }
+    ensures zero_shares { shares ≡ 0 → result ≡ None }
+    ensures unpriced { (total_assets ≡ 0 → 0 < total_shares → result ≡ None) × (0 < total_assets → total_shares ≡ 0 → result ≡ None) }
+    ensures accepts {
+        0 < shares → 0 < total_assets → 0 < total_shares →
+        specs.mint_assets shares total_assets total_shares ≤ specs.u64_max →
+        result ≡ Some (specs.mint_assets shares total_assets total_shares)
+    }
+    ensures accepts_first { total_assets ≡ 0 → total_shares ≡ 0 → 0 < shares → result ≡ Some shares }
+{
+    if shares == 0 {
+        None
+    } else if total_assets == 0 {
+        if total_shares != 0 {
+            None
+        } else {
+            Some(shares)
+        }
+    } else if total_shares == 0 {
+        None
+    } else {
+        let supply = total_shares as u128;
+        let assets = ((shares as u128) * (total_assets as u128) + (supply - 1)) / supply;
+        if assets > (U64_MAX as u128) {
+            None
+        } else {
+            Some(assets as u64)
+        }
+    }
+}
+
+/// Shares burned for withdrawing exactly `assets`: `assets * total_shares / total_assets`,
+/// rounded up. Refused if the vault doesn't hold `assets`.
+#[total]
+pub fn preview_withdraw(assets: u64, total_assets: u64, total_shares: u64) -> Option<u64>
+    ensures valid {
+        (sh : ℕ) → result ≡ Some sh → (0 < assets) × (assets ≤ total_assets) × (0 < total_shares)
+    }
+    ensures priced {
+        (sh : ℕ) → result ≡ Some sh → sh ≡ specs.withdraw_shares assets total_assets total_shares
+    }
+    ensures rounds_up { (sh : ℕ) → result ≡ Some sh → assets * total_shares ≤ sh * total_assets }
+    ensures tight {
+        (sh : ℕ) → result ≡ Some sh → sh * total_assets < assets * total_shares + total_assets
+    }
+    ensures bounded { (sh : ℕ) → result ≡ Some sh → (0 < sh) × (sh ≤ total_shares) }
+    ensures rejects {
+        (assets ≡ 0) ⊎ (total_assets < assets) ⊎ (total_shares ≡ 0) → result ≡ None
+    }
+    ensures accepts {
+        0 < assets → assets ≤ total_assets → 0 < total_shares →
+        result ≡ Some (specs.withdraw_shares assets total_assets total_shares)
+    }
+{
+    if assets == 0 || assets > total_assets || total_shares == 0 {
+        None
+    } else {
+        let pool = total_assets as u128;
+        let shares = ((assets as u128) * (total_shares as u128) + (pool - 1)) / pool;
+        prove! { shares ≤ total_shares };
+        Some(shares as u64)
+    }
+}
+
+/// Assets paid out for redeeming `shares`: `shares * total_assets / total_shares`, rounded down.
+/// Refused if `shares` exceeds the supply.
+#[total]
+pub fn preview_redeem(shares: u64, total_assets: u64, total_shares: u64) -> Option<u64>
+    ensures valid { (out : ℕ) → result ≡ Some out → (0 < shares) × (shares ≤ total_shares) }
+    ensures priced {
+        (out : ℕ) → result ≡ Some out → out ≡ specs.redeem_assets shares total_assets total_shares
+    }
+    ensures rounds_down { (out : ℕ) → result ≡ Some out → out * total_shares ≤ shares * total_assets }
+    ensures tight {
+        (out : ℕ) → result ≡ Some out → shares * total_assets < (out + 1) * total_shares
+    }
+    ensures solvent { (out : ℕ) → result ≡ Some out → out ≤ total_assets }
+    ensures last_out { (out : ℕ) → result ≡ Some out → shares ≡ total_shares → out ≡ total_assets }
+    ensures rejects { (shares ≡ 0) ⊎ (total_shares < shares) → result ≡ None }
+    ensures accepts {
+        0 < shares → shares ≤ total_shares →
+        result ≡ Some (specs.redeem_assets shares total_assets total_shares)
+    }
+{
+    if shares == 0 || shares > total_shares {
+        None
+    } else {
+        let out = (shares as u128) * (total_assets as u128) / (total_shares as u128);
+        prove! { out ≤ total_assets };
+        Some(out as u64)
+    }
+}
+
+/// A deposit applied to the vault: the new `(total_assets, total_shares)` and the shares minted.
+#[total]
+pub fn apply_deposit(assets: u64, total_assets: u64, total_shares: u64) -> Option<(u64, u64, u64)>
+    ensures some {
+        (na ns sh : ℕ) → result ≡ Some (na, ns, sh) →
+        (na ≡ total_assets + assets) × (ns ≡ total_shares + sh) × (0 < sh) × (0 < assets)
+    }
+    ensures minted {
+        (na ns sh : ℕ) → result ≡ Some (na, ns, sh) →
+        (total_assets ≡ 0 → sh ≡ assets) ×
+        (0 < total_assets → sh ≡ specs.deposit_shares assets total_assets total_shares)
+    }
+    ensures price_never_falls {
+        (na ns sh : ℕ) → result ≡ Some (na, ns, sh) → total_assets * ns ≤ na * total_shares
+    }
+    ensures backed { (na ns sh : ℕ) → result ≡ Some (na, ns, sh) → (0 < na) × (0 < ns) }
+{
+    match preview_deposit(assets, total_assets, total_shares) {
+        None => None,
+        Some(shares) => {
+            if assets > U64_MAX - total_assets || shares > U64_MAX - total_shares {
+                None
+            } else {
+                Some((total_assets + assets, total_shares + shares, shares))
+            }
+        }
+    }
+}
+
+/// A redemption applied to the vault: the new `(total_assets, total_shares)` and the assets paid.
+#[total]
+pub fn apply_redeem(shares: u64, total_assets: u64, total_shares: u64) -> Option<(u64, u64, u64)>
+    ensures some {
+        (na ns out : ℕ) → result ≡ Some (na, ns, out) →
+        (na + out ≡ total_assets) × (ns + shares ≡ total_shares) × (0 < shares)
+    }
+    ensures solvent { (na ns out : ℕ) → result ≡ Some (na, ns, out) → out ≤ total_assets }
+    ensures price_never_falls {
+        (na ns out : ℕ) → result ≡ Some (na, ns, out) → total_assets * ns ≤ na * total_shares
+    }
+    ensures nothing_stranded { (na ns out : ℕ) → result ≡ Some (na, ns, out) → ns ≡ 0 → na ≡ 0 }
+    ensures accepts {
+        0 < shares → shares ≤ total_shares →
+        result ≡ Some (total_assets - specs.redeem_assets shares total_assets total_shares,
+                       total_shares - shares,
+                       specs.redeem_assets shares total_assets total_shares)
+    }
+{
+    match preview_redeem(shares, total_assets, total_shares) {
+        None => None,
+        Some(out) => Some((total_assets - out, total_shares - shares, out)),
+    }
+}
+
+/// Quotes a deposit and redeems the quoted shares at the same price:
+/// `preview_redeem(preview_deposit(assets))`. It never returns more than was paid in.
+#[total]
+pub fn round_trip_quote(assets: u64, total_assets: u64, total_shares: u64) -> Option<u64>
+    ensures no_extraction { (out : ℕ) → result ≡ Some out → out ≤ assets }
+    ensures solvent { (out : ℕ) → result ≡ Some out → out ≤ total_assets }
+{
+    match preview_deposit(assets, total_assets, total_shares) {
+        None => None,
+        Some(shares) => preview_redeem(shares, total_assets, total_shares),
+    }
+}
+
+/// Deposits `assets`, then redeems the minted shares from the vault as the deposit left it.
+/// Returns the final `(total_assets, total_shares)` and the assets paid back.
+/// The depositor never gets back more than they paid, and the vault never ends up poorer.
+#[total]
+pub fn round_trip(assets: u64, total_assets: u64, total_shares: u64) -> Option<(u64, u64, u64)>
+    ensures no_extraction { (na ns out : ℕ) → result ≡ Some (na, ns, out) → out ≤ assets }
+    ensures vault_keeps {
+        (na ns out : ℕ) → result ≡ Some (na, ns, out) →
+        (total_assets ≤ na) × (na + out ≡ total_assets + assets) × (ns ≡ total_shares)
+    }
+    ensures price_never_falls {
+        (na ns out : ℕ) → result ≡ Some (na, ns, out) → total_assets * ns ≤ na * total_shares
+    }
+{
+    match apply_deposit(assets, total_assets, total_shares) {
+        None => None,
+        Some((funded, supply, shares)) => apply_redeem(shares, funded, supply),
+    }
+}

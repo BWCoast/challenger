@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+
+//! The proof wrapper: round trips of the compiled code, as contracts.
+//!
+//! Each function here composes functions of `alphabet.rs` and `base58.rs`, and its `ensures` is a
+//! round-trip law. Rattle proves it from those functions' contracts and the theorems in
+//! `proofs/Alphabet.antt` and `proofs/Encoding.antt`. `rustc` never reads this file.
+
+use crate::alphabet::Alphabet;
+use crate::base58::Base58;
+use crate::{AlphabetSpec, Base58Spec};
+
+/// `decode_digit(encode_digit(d)) == Some(d)` for every digit.
+pub fn digit_round_trip(digit: u8) -> Option<u8>
+    requires { digit < 58 }
+    ensures { result ≡ Some digit }
+{
+    Alphabet::decode_digit(Alphabet::encode_digit(digit))
+}
+
+/// A byte that decodes is the character of its digit: decoding is injective, too.
+pub fn char_round_trip(ch: u8) -> Option<u8>
+    ensures { (again : ℕ) → result ≡ Some again → again ≡ ch }
+{
+    match Alphabet::decode_digit(ch) {
+        Some(digit) => Some(Alphabet::encode_digit(digit)),
+        None => None,
+    }
+}
+
+/// `encode_digit` is injective: two digits have the same character only if they are equal.
+pub fn same_char(a: u8, b: u8) -> bool
+    requires { (a < 58) × (b < 58) }
+    ensures { result ≡ eqb a b }
+{
+    Alphabet::encode_digit(a) == Alphabet::encode_digit(b)
+}
+
+/// `decode_digit` gives a digit exactly for the 58 characters: a decoded byte is a digit's
+/// character, and a refused byte is the character of no digit.
+pub fn in_alphabet(ch: u8) -> bool
+    ensures inside { result ≡ true → (specs.dig ch < 58) × (specs.enc (specs.dig ch) ≡ ch) }
+    ensures outside { result ≡ false → (d : ℕ) → d < 58 → specs.enc d ≢ ch }
+{
+    match Alphabet::decode_digit(ch) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Decoding the Base58 form of an address gives its 25 bytes back, for every address.
+pub fn address_round_trip(bytes: &[u8; 25]) -> Option<[u8; 25]>
+    ensures { result ≡ Some bytes.now }
+{
+    let mut text = [0u8; 35];
+    let count = Base58::encode_address(bytes, &mut text);
+    Base58::decode_address(&text[..count])
+}
+
+/// Encoding what `decode_address` accepted gives the same text back: it accepts only the
+/// encoder's output, so no two texts decode to the same address.
+pub fn address_reencode(text: &[u8], out: &mut [u8; 35]) -> Option<usize>
+    ensures { (n : ℕ) → result ≡ Some n → take n out.new ≡ text.now }
+{
+    match Base58::decode_address(text) {
+        Some(bytes) => Some(Base58::encode_address(&bytes, out)),
+        None => None,
+    }
+}
+
+/// An address's form starts with exactly as many `r`s as the address has leading zero bytes.
+pub fn address_zero_prefix(bytes: &[u8; 25]) -> bool
+    ensures { result ≡ true }
+{
+    let mut text = [0u8; 35];
+    let count = Base58::encode_address(bytes, &mut text);
+    Base58::leading(&text[..count], 114) == Base58::leading(bytes, 0)
+}
+
+/// Decoding the Base58 form of a seed gives its 23 bytes back, for every seed.
+pub fn seed_round_trip(bytes: &[u8; 23]) -> Option<[u8; 23]>
+    ensures { result ≡ Some bytes.now }
+{
+    let mut text = [0u8; 32];
+    let count = Base58::encode_seed(bytes, &mut text);
+    Base58::decode_seed(&text[..count])
+}
+
+/// Encoding what `decode_seed` accepted gives the same text back.
+pub fn seed_reencode(text: &[u8], out: &mut [u8; 32]) -> Option<usize>
+    ensures { (n : ℕ) → result ≡ Some n → take n out.new ≡ text.now }
+{
+    match Base58::decode_seed(text) {
+        Some(bytes) => Some(Base58::encode_seed(&bytes, out)),
+        None => None,
+    }
+}
+
+/// A seed's form starts with exactly as many `r`s as the seed has leading zero bytes.
+pub fn seed_zero_prefix(bytes: &[u8; 23]) -> bool
+    ensures { result ≡ true }
+{
+    let mut text = [0u8; 32];
+    let count = Base58::encode_seed(bytes, &mut text);
+    Base58::leading(&text[..count], 114) == Base58::leading(bytes, 0)
+}

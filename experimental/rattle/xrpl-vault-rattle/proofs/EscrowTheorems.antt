@@ -1,0 +1,82 @@
+-- Theorems about the escrow time locks, stated on the definitions of `specs/Lib.antt`.
+-- `src/escrow.rt` is proved equal to these definitions (the `value` clauses).
+-- Nothing here cites a goal.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_vault.specs use after, can_cancel, can_finish, expired, matured, ordered
+
+-- Cannot finish before FinishAfter has passed.
+pub finish_not_early :
+  (now fa : ℕ) (cancel_after : Option ℕ) → can_finish now (Some fa) cancel_after ≡ true → fa < now
+finish_not_early now fa None can = grind
+finish_not_early now fa (Some ca) can = grind
+
+-- Cannot finish once CancelAfter has passed.
+pub finish_not_after_expiry :
+  (now ca : ℕ) (finish_after : Option ℕ) → can_finish now finish_after (Some ca) ≡ true → now ≤ ca
+finish_not_after_expiry now ca None can = grind
+finish_not_after_expiry now ca (Some fa) can = grind
+
+-- Cannot cancel before CancelAfter has passed.
+pub cancel_not_early : (now ca : ℕ) → can_cancel now (Some ca) ≡ true → ca < now
+cancel_not_early now ca can = grind
+
+-- An escrow without CancelAfter can never be cancelled.
+pub cancel_needs_expiry : (now : ℕ) → can_cancel now None ≡ false
+cancel_needs_expiry now = refl
+
+-- Mutual exclusion: at no close time can an escrow be both finished and cancelled.
+pub exclusive :
+  (now : ℕ) (finish_after cancel_after : Option ℕ) →
+  can_finish now finish_after cancel_after ≡ true → can_cancel now cancel_after ≡ true → ⊥
+exclusive now None None fin can = absurd grind
+exclusive now None (Some ca) fin can = absurd grind
+exclusive now (Some fa) None fin can = absurd grind
+exclusive now (Some fa) (Some ca) fin can = absurd grind
+
+-- Expiry is final: once cancellable, an escrow stays cancellable and is never finishable again.
+pub expiry_final :
+  (now later : ℕ) (finish_after cancel_after : Option ℕ) → now ≤ later →
+  can_cancel now cancel_after ≡ true →
+  (can_cancel later cancel_after ≡ true) × (can_finish later finish_after cancel_after ≡ false)
+expiry_final now later None None order can = absurd grind
+expiry_final now later (Some fa) None order can = absurd grind
+expiry_final now later None (Some ca) order can = (grind, grind)
+expiry_final now later (Some fa) (Some ca) order can = (grind, grind)
+
+-- Before both times, an escrow is locked: neither transaction passes.
+pub locked_before :
+  (now fa ca : ℕ) → now ≤ fa →
+  (can_finish now (Some fa) (Some ca) ≡ false) × (can_finish now (Some fa) None ≡ false)
+locked_before now fa ca early = (grind, grind)
+
+-- An escrow that EscrowCreate accepts with both times has a window in which it can finish.
+pub finish_window :
+  (now fa ca : ℕ) → fa < now → now ≤ ca → can_finish now (Some fa) (Some ca) ≡ true
+finish_window now fa ca opened live = grind
+
+pub window_nonempty :
+  (fa ca : ℕ) → ordered (Some fa) (Some ca) ≡ true → can_finish (fa + 1) (Some fa) (Some ca) ≡ true
+window_nonempty fa ca valid = grind
+
+-- Never stuck: with both times, after FinishAfter exactly one of the two transactions passes.
+pub never_stuck :
+  (now fa ca : ℕ) → fa < now →
+  (can_finish now (Some fa) (Some ca) ≡ true) ⊎ (can_cancel now (Some ca) ≡ true)
+never_stuck now fa ca opened =
+  let cases : (now ≤ ca) ⊎ (ca < now) = omega in
+  elim cases
+    [ inl live ↦ inl (finish_window now fa ca opened live)
+    | inr over ↦ inr grind
+    ]

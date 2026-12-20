@@ -1,0 +1,67 @@
+-- Theorems about the online_delete boundary (`specs/Retention.antt`).
+-- `src/retention.rt` is proved equal to `cutoff`, `prunable` and `prunable_all`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_bonneville.specs.Retention use cutoff, pinned_by, prunable, prunable_all
+
+-- The cutoff never moves backwards as the validated tip advances.
+pub cutoff_mono : (v w r : ℕ) → v ≤ w → cutoff v r ≤ cutoff w r
+cutoff_mono v w r le = omega
+
+-- A longer retention never raises the cutoff.
+pub cutoff_antitone : (v r q : ℕ) → r ≤ q → cutoff v q ≤ cutoff v r
+cutoff_antitone v r q le = omega
+
+pub cutoff_le : (v r : ℕ) → cutoff v r ≤ v
+cutoff_le v r = omega
+
+-- No ledger at or above `validated - retention` is prunable, whatever is pinned.
+pub window_safe : (s v r p : ℕ) → v - r ≤ s → prunable s v r p ≡ false
+window_safe s v r p inside = grind
+
+-- The pinned ledger is never prunable, however old.
+pub pinned_safe : (p v r : ℕ) → prunable p v r p ≡ false
+pinned_safe p v r = grind
+
+-- The validated tip is never prunable, even with a retention of 0.
+pub tip_safe : (v r p : ℕ) → prunable v v r p ≡ false
+tip_safe v r p = grind
+
+-- Exactly the unpinned ledgers below the cutoff are prunable (the boundary is not vacuous).
+pub prunable_iff : (s v r p : ℕ) → (prunable s v r p ≡ true) ↔ ((s < cutoff v r) × (s ≢ p))
+prunable_iff s v r p = (λ holds. (grind, grind), λ both. grind)
+
+-- `is_prunable` implies the guard of `OnlineDelete(s)` in OnlineDelete.tla.
+pub tla_guard : (s v r p : ℕ) → prunable s v r p ≡ true → (r < v) × (s ≤ v - r) × (s < v) × (s ≢ p)
+tla_guard s v r p holds = (grind, grind, grind, grind)
+
+-- Once prunable, a ledger stays prunable as the tip advances (same pin).
+pub prunable_stable : (s v w r p : ℕ) → v ≤ w → prunable s v r p ≡ true → prunable s w r p ≡ true
+prunable_stable s v w r p le holds = grind
+
+-- With many readers: nothing in the window and nothing any reader pins is prunable.
+pub window_safe_all : (s v r : ℕ) (pins : List ℕ) → v - r ≤ s → prunable_all s v r pins ≡ false
+window_safe_all s v r pins inside = grind
+
+pub pinned_at : (pins : List ℕ) (i s : ℕ) → get_elem? pins i ≡ Some s → pinned_by pins s ≡ true
+pinned_at [] i s at = grind
+pinned_at (p ∷ rest) zero s at = grind
+pinned_at (p ∷ rest) (suc i) s at = grind (pinned_at rest i s)
+
+pub pinned_safe_all : (pins : List ℕ) (i s v r : ℕ) → get_elem? pins i ≡ Some s → prunable_all s v r pins ≡ false
+pinned_safe_all pins i s v r at = grind (pinned_at pins i s at)
+
+-- One reader is the one-element case.
+pub prunable_single : (s v r p : ℕ) → prunable_all s v r [ p ] ≡ prunable s v r p
+prunable_single s v r p = grind

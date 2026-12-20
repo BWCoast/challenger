@@ -1,0 +1,20 @@
+-- When an incoming (taker) offer crosses a resting (maker) offer.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_orderbook.specs.Quality use le, lt
+
+-- All four amounts are non-zero.
+abbrev pub live : ℕ → ℕ → ℕ → ℕ → Bool
+live taker_gets taker_pays maker_gets maker_pays =
+  (ltb 0 taker_gets && ltb 0 taker_pays) && (ltb 0 maker_gets && ltb 0 maker_pays)
+
+-- The maker's offer `(maker_pays, maker_gets)` against the taker's limit, which is the taker's own
+-- offer seen from the maker's book: `(taker_gets, taker_pays)`. Passive takers need a strictly better rate.
+abbrev pub cross : ℕ → ℕ → ℕ → ℕ → Bool → Bool
+cross taker_gets taker_pays maker_gets maker_pays passive =
+  live taker_gets taker_pays maker_gets maker_pays
+  && cond passive (lt maker_pays maker_gets taker_gets taker_pays) (le maker_pays maker_gets taker_gets taker_pays)

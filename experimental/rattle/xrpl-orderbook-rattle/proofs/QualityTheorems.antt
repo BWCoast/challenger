@@ -1,0 +1,159 @@
+-- Theorems about offer quality (`specs/Quality.antt`): `src/quality.rt` is proved equal to `le`, `lt`, `same`.
+-- An offer is `(pays, gets)`. `Le a b` reads "a is at least as good as b".
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Nat use le_of_mul-le-mul_right, mul-le-mul_right, mul-lt-mul_of_pos_right
+from Rattle.xrpl_orderbook.specs.Quality use Le, Lt, Same, le, lt, same
+
+-- The compiled tests decide the propositions.
+pub le_sound : (ap ag bp bg : ℕ) → le ap ag bp bg ≡ true → Le ap ag bp bg
+le_sound ap ag bp bg holds = grind
+
+pub le_complete : (ap ag bp bg : ℕ) → Le ap ag bp bg → le ap ag bp bg ≡ true
+le_complete ap ag bp bg holds = grind
+
+pub le_refutes : (ap ag bp bg : ℕ) → le ap ag bp bg ≡ false → Lt bp bg ap ag
+le_refutes ap ag bp bg fails = grind
+
+pub lt_sound : (ap ag bp bg : ℕ) → lt ap ag bp bg ≡ true → Lt ap ag bp bg
+lt_sound ap ag bp bg holds = grind
+
+pub lt_complete : (ap ag bp bg : ℕ) → Lt ap ag bp bg → lt ap ag bp bg ≡ true
+lt_complete ap ag bp bg holds = grind
+
+pub same_sound : (ap ag bp bg : ℕ) → same ap ag bp bg ≡ true → Same ap ag bp bg
+same_sound ap ag bp bg holds = grind
+
+pub same_complete : (ap ag bp bg : ℕ) → Same ap ag bp bg → same ap ag bp bg ≡ true
+same_complete ap ag bp bg holds = grind
+
+-- Strictly better is exactly "not at least as bad".
+pub lt_is_not_ge : (ap ag bp bg : ℕ) → lt ap ag bp bg ≡ not (le bp bg ap ag)
+lt_is_not_ge ap ag bp bg = grind
+
+-- Same rate is exactly "at least as good, both ways".
+pub same_is_both : (ap ag bp bg : ℕ) → same ap ag bp bg ≡ le ap ag bp bg && le bp bg ap ag
+same_is_both ap ag bp bg = grind
+
+-- Reflexive.
+pub le_refl : (p g : ℕ) → Le p g p g
+le_refl p g = omega
+
+-- Total: any two offers compare.
+pub le_total : (ap ag bp bg : ℕ) → Le ap ag bp bg ⊎ Le bp bg ap ag
+le_total ap ag bp bg = omega
+
+-- Transitive, when the middle offer delivers something.
+pub le_trans : (ap ag bp bg cp cg : ℕ) → 0 < bg → Le ap ag bp bg → Le bp bg cp cg → Le ap ag cp cg
+le_trans ap ag bp bg cp cg live ab bc =
+  let one : ap * bg * cg ≤ bp * ag * cg = mul-le-mul_right cg ab in
+  let two : bp * cg * ag ≤ cp * bg * ag = mul-le-mul_right ag bc in
+  let both : ap * cg * bg ≤ cp * ag * bg = omega (one, two) in
+  le_of_mul-le-mul_right both live
+
+-- That premise can't be dropped: the empty offer `(0, 0)` compares both ways with everything.
+pub le_trans_needs_gets : Le 1 1 0 0 × Le 0 0 0 1 × (Le 1 1 0 1 → ⊥)
+le_trans_needs_gets = (omega, omega, λ bad. absurd (omega bad))
+
+-- Antisymmetric up to having the same rate.
+pub le_antisym : (ap ag bp bg : ℕ) → Le ap ag bp bg → Le bp bg ap ag → Same ap ag bp bg
+le_antisym ap ag bp bg ab ba = omega (ab, ba)
+
+pub same_le : (ap ag bp bg : ℕ) → Same ap ag bp bg → Le ap ag bp bg × Le bp bg ap ag
+same_le ap ag bp bg eq = (omega eq, omega eq)
+
+-- Having the same rate is an equivalence.
+pub same_refl : (p g : ℕ) → Same p g p g
+same_refl p g = omega
+
+pub same_sym : (ap ag bp bg : ℕ) → Same ap ag bp bg → Same bp bg ap ag
+same_sym ap ag bp bg eq = omega eq
+
+pub same_trans : (ap ag bp bg cp cg : ℕ) → 0 < bg → Same ap ag bp bg → Same bp bg cp cg → Same ap ag cp cg
+same_trans ap ag bp bg cp cg live ab bc =
+  le_antisym ap ag cp cg
+    (le_trans ap ag bp bg cp cg live (omega ab) (omega bc))
+    (le_trans cp cg bp bg ap ag live (omega bc) (omega ab))
+
+-- The order respects the equivalence: offers of the same rate are interchangeable.
+pub le_same_left : (ap ag bp bg cp cg : ℕ) → 0 < ag → Same ap ag bp bg → Le ap ag cp cg → Le bp bg cp cg
+le_same_left ap ag bp bg cp cg live eq ac = le_trans bp bg ap ag cp cg live (omega eq) ac
+
+pub le_same_right : (ap ag bp bg cp cg : ℕ) → 0 < bg → Same bp bg cp cg → Le ap ag bp bg → Le ap ag cp cg
+le_same_right ap ag bp bg cp cg live eq ab = le_trans ap ag bp bg cp cg live ab (omega eq)
+
+-- Strict order.
+pub lt_irrefl : (p g : ℕ) → Lt p g p g → ⊥
+lt_irrefl p g bad = absurd (omega bad)
+
+pub lt_le : (ap ag bp bg : ℕ) → Lt ap ag bp bg → Le ap ag bp bg
+lt_le ap ag bp bg ab = omega ab
+
+pub lt_not_ge : (ap ag bp bg : ℕ) → Lt ap ag bp bg → Le bp bg ap ag → ⊥
+lt_not_ge ap ag bp bg ab ba = absurd (omega (ab, ba))
+
+pub not_ge_lt : (ap ag bp bg : ℕ) → (Le bp bg ap ag → ⊥) → Lt ap ag bp bg
+not_ge_lt ap ag bp bg refuse =
+  let cases : Lt ap ag bp bg ⊎ Le bp bg ap ag = omega in
+  elim cases [ inl below ↦ below | inr ge ↦ absurd (refuse ge) ]
+
+pub trichotomy : (ap ag bp bg : ℕ) → Lt ap ag bp bg ⊎ (Same ap ag bp bg ⊎ Lt bp bg ap ag)
+trichotomy ap ag bp bg = omega
+
+-- A product that exceeds something has non-zero factors.
+pub pos_right : (x y z : ℕ) → x < y * z → 0 < z
+pos_right x y zero below = absurd (omega below)
+pos_right x y (suc z) below = omega
+
+pub lt_of_le_of_lt : (ap ag bp bg cp cg : ℕ) → 0 < ag → Le ap ag bp bg → Lt bp bg cp cg → Lt ap ag cp cg
+lt_of_le_of_lt ap ag bp bg cp cg live ab bc =
+  let middle : 0 < bg = pos_right (bp * cg) cp bg bc in
+  let one : ap * bg * cg ≤ bp * ag * cg = mul-le-mul_right cg ab in
+  let two : bp * cg * ag < cp * bg * ag = mul-lt-mul_of_pos_right bc live in
+  let both : ap * cg * bg < cp * ag * bg = omega (one, two) in
+  let cases : (ap * cg < cp * ag) ⊎ (cp * ag ≤ ap * cg) = omega in
+  elim cases
+    [ inl below ↦ below
+    | inr above ↦ absurd (omega (both, mul-le-mul_right bg above))
+    ]
+
+pub lt_of_lt_of_le : (ap ag bp bg cp cg : ℕ) → 0 < bg → 0 < cg → Lt ap ag bp bg → Le bp bg cp cg → Lt ap ag cp cg
+lt_of_lt_of_le ap ag bp bg cp cg live last ab bc =
+  let one : ap * bg * cg < bp * ag * cg = mul-lt-mul_of_pos_right ab last in
+  let two : bp * cg * ag ≤ cp * bg * ag = mul-le-mul_right ag bc in
+  let both : ap * cg * bg < cp * ag * bg = omega (one, two) in
+  let cases : (ap * cg < cp * ag) ⊎ (cp * ag ≤ ap * cg) = omega in
+  elim cases
+    [ inl below ↦ below
+    | inr above ↦ absurd (omega (both, mul-le-mul_right bg above))
+    ]
+
+pub lt_trans : (ap ag bp bg cp cg : ℕ) → Lt ap ag bp bg → Lt bp bg cp cg → Lt ap ag cp cg
+lt_trans ap ag bp bg cp cg ab bc =
+  lt_of_le_of_lt ap ag bp bg cp cg (pos_right (ap * bg) bp ag ab) (omega ab) bc
+
+-- The same laws for what the compiled `quality_le` returns.
+pub quality_le_refl : (p g : ℕ) → le p g p g ≡ true
+quality_le_refl p g = le_complete p g p g (le_refl p g)
+
+pub quality_le_total : (ap ag bp bg : ℕ) → (le ap ag bp bg ≡ true) ⊎ (le bp bg ap ag ≡ true)
+quality_le_total ap ag bp bg =
+  elim (le_total ap ag bp bg)
+    [ inl ab ↦ inl (le_complete ap ag bp bg ab)
+    | inr ba ↦ inr (le_complete bp bg ap ag ba)
+    ]
+
+pub quality_le_trans : (ap ag bp bg cp cg : ℕ) → 0 < bg
+    → le ap ag bp bg ≡ true → le bp bg cp cg ≡ true → le ap ag cp cg ≡ true
+quality_le_trans ap ag bp bg cp cg live ab bc =
+  le_complete ap ag cp cg
+    (le_trans ap ag bp bg cp cg live (le_sound ap ag bp bg ab) (le_sound bp bg cp cg bc))
+
+pub quality_le_antisym : (ap ag bp bg : ℕ)
+    → le ap ag bp bg ≡ true → le bp bg ap ag ≡ true → same ap ag bp bg ≡ true
+quality_le_antisym ap ag bp bg ab ba =
+  same_complete ap ag bp bg (le_antisym ap ag bp bg (le_sound ap ag bp bg ab) (le_sound bp bg ap ag ba))

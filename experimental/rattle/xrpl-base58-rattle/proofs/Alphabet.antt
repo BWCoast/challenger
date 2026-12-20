@@ -1,0 +1,73 @@
+-- The alphabet's two digit maps are inverse to each other, and the code's table is `dig`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_base58.specs use all_lt, alphabet, dig, enc, index_of, lead
+
+-- ---- Checking a fact for every number below a bound, by running it.
+
+abbrev pub all_below : (ℕ → Bool) → ℕ → Bool
+all_below p zero = true
+all_below p (suc n) = p n && all_below p n
+
+pub all_below_sound : (p : ℕ → Bool) (n : ℕ) → all_below p n ≡ true → (d : ℕ) → d < n → p d ≡ true
+all_below_sound p zero h d lt = absurd omega
+all_below_sound p (suc n) h d lt =
+  let here : p n ≡ true = grind in
+  let rest : all_below p n ≡ true = grind in
+  let cases : (d ≡ n) ⊎ (d < n) = omega in
+  elim cases
+    [ inl same ↦ subst (λ k. p k ≡ true) (sym same) here
+    | inr below ↦ all_below_sound p n rest d below
+    ]
+
+-- ---- Digit to character and back.
+
+pub dig_enc_checked : all_below (λ d. eqb (dig (enc d)) d) 58 ≡ true
+dig_enc_checked = refl
+
+-- `decode_digit(encode_digit(d)) == Some(d)`: each digit's character has that digit.
+pub dig_enc : (d : ℕ) → d < 58 → dig (enc d) ≡ d
+dig_enc d lt =
+  let ok : eqb (dig (enc d)) d ≡ true = all_below_sound (λ k. eqb (dig (enc k)) k) 58 dig_enc_checked d lt in
+  grind
+
+-- `encode_digit` is injective on digits.
+pub enc_injective : (a b : ℕ) → a < 58 → b < 58 → enc a ≡ enc b → a ≡ b
+enc_injective a b la lb e = sym (dig_enc a la) ∙ ap dig e ∙ dig_enc b lb
+
+-- ---- Character to digit and back.
+
+pub index_of_le : (c : ℕ) (xs : List ℕ) → index_of c xs ≤ length xs
+index_of_le c [] = omega
+index_of_le c (x ∷ xs) = grind (index_of_le c xs)
+
+pub index_of_hit : (c : ℕ) (xs : List ℕ) → index_of c xs < length xs → get_or xs (index_of c xs) 0 ≡ c
+index_of_hit c [] h = absurd omega
+index_of_hit c (x ∷ xs) h = grind (index_of_hit c xs)
+
+-- No character has a digit above 58, and 58 stands for "not in the alphabet".
+pub dig_le : (c : ℕ) → dig c ≤ 58
+dig_le c = index_of_le c alphabet
+
+-- A character with a digit is that digit's character.
+pub enc_dig : (c : ℕ) → dig c < 58 → enc (dig c) ≡ c
+enc_dig c lt = index_of_hit c alphabet lt
+
+-- So a byte that `dig` gives no digit is the character of no digit.
+pub dig_miss : (c d : ℕ) → d < 58 → enc d ≡ c → dig c ≡ d
+dig_miss c d lt e = sym (ap dig e) ∙ dig_enc d lt
+
+-- `r` is the only character of digit 0.
+pub dig_zero : (c : ℕ) → eqb (dig c) 0 ≡ eqb c 114
+dig_zero c = grind

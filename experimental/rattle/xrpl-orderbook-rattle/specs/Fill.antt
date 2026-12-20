@@ -1,0 +1,40 @@
+-- The fill of a taker offer against the funded part of a maker offer.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_orderbook.specs.Crossing use cross
+
+-- `n / d` rounded up.
+abbrev pub ceil_div : ℕ → ℕ → ℕ
+ceil_div n d = n / d + cond (eqb (n % d) 0) 0 1
+
+-- The maker's funded offer has a zero side.
+abbrev pub dead : ℕ → ℕ → Bool
+dead maker_gets maker_pays = eqb maker_gets 0 || eqb maker_pays 0
+
+-- What the maker delivers: the smaller of what the taker wants and what is funded, unless the taker
+-- can't pay for that, and then all that the taker's `taker_gets` buys, rounded down.
+abbrev pub out : ℕ → ℕ → ℕ → ℕ → ℕ
+out taker_gets taker_pays maker_gets maker_pays =
+  cond (dead maker_gets maker_pays) 0
+    (cond (leb (ceil_div (min taker_pays maker_gets * maker_pays) maker_gets) taker_gets)
+      (min taker_pays maker_gets)
+      (taker_gets * maker_gets / maker_pays))
+
+-- What the taker pays for it: the output at the maker's rate, rounded up.
+abbrev pub inp : ℕ → ℕ → ℕ → ℕ → ℕ
+inp taker_gets taker_pays maker_gets maker_pays =
+  cond (dead maker_gets maker_pays) 0
+    (ceil_div (out taker_gets taker_pays maker_gets maker_pays * maker_pays) maker_gets)
+
+-- Crossing, then filling.
+abbrev pub cross_out : ℕ → ℕ → ℕ → ℕ → Bool → ℕ
+cross_out taker_gets taker_pays maker_gets maker_pays passive =
+  cond (cross taker_gets taker_pays maker_gets maker_pays passive) (out taker_gets taker_pays maker_gets maker_pays) 0
+
+abbrev pub cross_inp : ℕ → ℕ → ℕ → ℕ → Bool → ℕ
+cross_inp taker_gets taker_pays maker_gets maker_pays passive =
+  cond (cross taker_gets taker_pays maker_gets maker_pays passive) (inp taker_gets taker_pays maker_gets maker_pays) 0

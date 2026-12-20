@@ -1,0 +1,317 @@
+-- Laws of `val`, `lead` and `all_lt`: positional numbers as lists of digits.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_base58.crate.proofs.Arith use carry_step_256, carry_step_58, digit_split, mul_ge, pow_lt_inv, pow_pos, scale_sum
+from Rattle.xrpl_base58.specs use all_lt, lead, val
+from native.List use
+    drop-drop, drop-set_of_lt, drop_of_length-le, length-append, length-drop, length-replicate, replicate-append-replicate, take-append-drop
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, same_or_not
+from native.Nat use mul-le-mul_left, pow-add, pow-zero, pow-le-pow_right, pow-suc
+
+-- ---- `val`
+
+pub val_append : (b : ℕ) (xs ys : List ℕ) → val b (xs ++ ys) ≡ val b xs * b ^ length ys + val b ys
+val_append b [] ys = omega
+val_append b (x ∷ xs) ys =
+  let ih : val b (xs ++ ys) ≡ val b xs * b ^ length ys + val b ys = val_append b xs ys in
+  let pw : b ^ length (xs ++ ys) ≡ b ^ length xs * b ^ length ys =
+    ap (λ n. b ^ n) (length-append xs ys) ∙ pow-add b (length xs) (length ys) in
+  let head : x * b ^ length (xs ++ ys) ≡ x * (b ^ length xs * b ^ length ys) = ap (λ n. x * n) pw in
+  let sum : x * (b ^ length xs * b ^ length ys) + (val b xs * b ^ length ys + val b ys)
+      ≡ (x * b ^ length xs + val b xs) * b ^ length ys + val b ys =
+    scale_sum x (b ^ length xs) (b ^ length ys) (val b xs) (val b ys) in
+  omega
+
+-- One more digit at the end.
+pub val_snoc : (b : ℕ) (xs : List ℕ) (x : ℕ) → val b (xs ++ [ x ]) ≡ val b xs * b + x
+val_snoc b xs x =
+  let whole : val b (xs ++ [ x ]) ≡ val b xs * b ^ length [ x ] + val b [ x ] = val_append b xs [ x ] in
+  let p1 : b ^ suc zero ≡ b ^ zero * b = pow-suc b zero in
+  let p0 : b ^ zero ≡ 1 = pow-zero b in
+  let one : b ^ length [ x ] ≡ b = omega (p1, p0) in
+  let last : val b [ x ] ≡ x = grind (p0) in
+  grind (whole, one, last)
+
+-- Digits below the base stand for a number below the base's power.
+pub val_lt : (b : ℕ) (xs : List ℕ) → all_lt b xs ≡ true → val b xs < b ^ length xs
+val_lt b [] h = let p0 : b ^ zero ≡ 1 = pow-zero b in omega (p0)
+val_lt b (x ∷ xs) h =
+  let small : x < b = grind in
+  let rest : all_lt b xs ≡ true = grind in
+  let ih : val b xs < b ^ length xs = val_lt b xs rest in
+  let up : b ^ suc (length xs) ≡ b ^ length xs * b = pow-suc b (length xs) in
+  let s : x + 1 ≤ b = omega in
+  let m : b ^ length xs * (x + 1) ≤ b ^ length xs * b = mul-le-mul_left (b ^ length xs) s in
+  omega
+
+-- Lists of digits of one length that stand for the same number are equal.
+pub val_injective : (b : ℕ) (xs ys : List ℕ) → length xs ≡ length ys → all_lt b xs ≡ true → all_lt b ys ≡ true
+  → val b xs ≡ val b ys → xs ≡ ys
+val_injective b [] [] len hx hy e = refl
+val_injective b [] (y ∷ ys) len hx hy e = absurd omega
+val_injective b (x ∷ xs) [] len hx hy e = absurd omega
+val_injective b (x ∷ xs) (y ∷ ys) len hx hy e =
+  let lens : length xs ≡ length ys = omega in
+  let rx : all_lt b xs ≡ true = grind in
+  let ry : all_lt b ys ≡ true = grind in
+  let vx : val b xs < b ^ length xs = val_lt b xs rx in
+  let vy : val b ys < b ^ length xs = subst (λ n. val b ys < b ^ n) (sym lens) (val_lt b ys ry) in
+  let e2 : x * b ^ length xs + val b xs ≡ y * b ^ length xs + val b ys =
+    subst (λ n. x * b ^ length xs + val b xs ≡ y * b ^ n + val b ys) (sym lens) e in
+  let both : (x ≡ y) × (val b xs ≡ val b ys) = digit_split (b ^ length xs) x y (val b xs) (val b ys) vx vy e2 in
+  let tails : xs ≡ ys = val_injective b xs ys lens rx ry both.1 in
+  grind (both.0, tails)
+
+-- A prefix stands for no more than the whole.
+pub val_prefix : (b : ℕ) (xs ys : List ℕ) → 0 < b → val b xs ≤ val b (xs ++ ys)
+val_prefix b xs ys bp =
+  let whole : val b (xs ++ ys) ≡ val b xs * b ^ length ys + val b ys = val_append b xs ys in
+  let one : 0 < b ^ length ys = pow_pos b (length ys) bp in
+  let m : val b xs ≤ b ^ length ys * val b xs = mul_ge (b ^ length ys) (val b xs) one in
+  omega
+
+pub val_take : (b : ℕ) (xs : List ℕ) (n : ℕ) → 0 < b → val b (take n xs) ≤ val b xs
+val_take b xs n bp =
+  subst (λ l. val b (take n xs) ≤ val b l) (take-append-drop n xs) (val_prefix b (take n xs) (drop n xs) bp)
+
+-- Zeros stand for zero, and leading zeros change nothing.
+pub val_zeros : (b n : ℕ) → val b (replicate n 0) ≡ 0
+unfolding replicate
+val_zeros b zero = refl
+val_zeros b (suc n) = let ih : val b (replicate n 0) ≡ 0 = val_zeros b n in omega
+
+pub val_drop_lead : (b : ℕ) (xs : List ℕ) → val b (drop (lead 0 xs) xs) ≡ val b xs
+val_drop_lead b [] = refl
+val_drop_lead b (x ∷ xs) = grind (val_drop_lead b xs)
+
+-- ---- `lead`
+
+pub lead_le : (c : ℕ) (xs : List ℕ) → lead c xs ≤ length xs
+lead_le c [] = omega
+lead_le c (x ∷ xs) = grind (lead_le c xs)
+
+-- What is left after the leading `c`s doesn't start with `c`.
+pub lead_drop_lead : (c : ℕ) (xs : List ℕ) → lead c (drop (lead c xs) xs) ≡ 0
+lead_drop_lead c [] = refl
+lead_drop_lead c (x ∷ xs) = grind (lead_drop_lead c xs)
+
+-- A list is its leading `c`s and then the rest.
+pub lead_split : (c : ℕ) (xs : List ℕ) → xs ≡ replicate (lead c xs) c ++ drop (lead c xs) xs
+unfolding replicate
+lead_split c [] = refl
+lead_split c (x ∷ xs) = grind (lead_split c xs)
+
+-- A number with a non-zero first digit is at least that digit's weight.
+pub val_ge : (b : ℕ) (xs : List ℕ) → lead 0 xs ≡ 0 → 0 < length xs → b ^ (length xs - 1) ≤ val b xs
+val_ge b [] h len = absurd omega
+val_ge b (x ∷ xs) h len =
+  let nz : 0 < x = grind in
+  let m : b ^ length xs ≤ x * b ^ length xs = mul_ge x (b ^ length xs) nz in
+  let same : length (x ∷ xs) - 1 ≡ length xs = omega in
+  let pw : b ^ (length (x ∷ xs) - 1) ≡ b ^ length xs = ap (λ n. b ^ n) same in
+  omega
+
+-- ---- `all_lt`
+
+pub all_lt_append : (b : ℕ) (xs ys : List ℕ) → all_lt b (xs ++ ys) ≡ (all_lt b xs && all_lt b ys)
+all_lt_append b [] ys = refl
+all_lt_append b (x ∷ xs) ys = grind (all_lt_append b xs ys)
+
+pub all_lt_drop_lead : (b : ℕ) (xs : List ℕ) → all_lt b xs ≡ true → all_lt b (drop (lead 0 xs) xs) ≡ true
+all_lt_drop_lead b [] h = refl
+all_lt_drop_lead b (x ∷ xs) h = grind (all_lt_drop_lead b xs)
+
+pub all_lt_zeros : (b n : ℕ) → 0 < b → all_lt b (replicate n 0) ≡ true
+unfolding replicate
+all_lt_zeros b zero bp = refl
+all_lt_zeros b (suc n) bp = grind (all_lt_zeros b n bp)
+
+-- A list whose every element is below `b`, as a function's `ranges` say it.
+pub all_lt_items : (b : ℕ) (xs : List ℕ) → ((i v : ℕ) → get_elem? xs i ≡ Some v → v < b) → all_lt b xs ≡ true
+all_lt_items b [] each = refl
+all_lt_items b (x ∷ xs) each =
+  let head : x < b = each 0 x refl in
+  let tail : all_lt b xs ≡ true = all_lt_items b xs (λ i v at. each (suc i) v at) in
+  grind
+
+-- ---- Steps of the loops
+
+pub lead_at_hit : (c : ℕ) (xs : List ℕ) (i : ℕ) → get_elem? xs i ≡ Some c → lead c (drop i xs) ≡ lead c (drop (i + 1) xs) + 1
+lead_at_hit c xs i h = grind (drop_next xs i h)
+
+pub lead_at_miss : (c : ℕ) (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ Some x → x ≢ c → lead c (drop i xs) ≡ 0
+lead_at_miss c xs i {x} h ne = grind (drop_next xs i h)
+
+pub lead_at_end : (c : ℕ) (xs : List ℕ) (i : ℕ) → length xs ≤ i → lead c (drop i xs) ≡ 0
+lead_at_end c xs i h = ap (lead c) (drop_of_length-le xs h)
+
+pub replicate_next : (k c : ℕ) → replicate (k + 1) c ≡ replicate k c ++ [ c ]
+unfolding replicate
+replicate_next k c = sym (replicate-append-replicate k 1 c)
+
+-- The tail of a list from the element that was just written, or just read.
+pub drop_written : (xs : List ℕ) (i j v : ℕ) → i < length xs → i + 1 ≡ j → drop i (set xs i v) ≡ v ∷ drop j xs
+drop_written xs i j v inb ij =
+  let here : drop i (set xs i v) ≡ v ∷ drop (i + 1) (set xs i v) = drop_next (set xs i v) i (at_set_same xs i v inb) in
+  let lt : i < i + 1 = omega in
+  let after : drop (i + 1) (set xs i v) ≡ drop (i + 1) xs = drop-set_of_lt (i + 1) xs i v lt in
+  here ∙ ap (λ l. v ∷ l) after ∙ ap (λ n. v ∷ drop n xs) ij
+
+pub drop_read : (xs : List ℕ) (i j x : ℕ) → get_elem? xs i ≡ Some x → i + 1 ≡ j → drop i xs ≡ x ∷ drop j xs
+drop_read xs i j x h ij = drop_next xs i h ∙ ap (λ n. x ∷ drop n xs) ij
+
+-- One step of `mul256_add`, from the right: the digit at `i` is rewritten and the carry moves up.
+pub mul_step_58 : (D D0 : List ℕ) (i j c x a : ℕ) → i + 1 ≡ j → j ≤ length D → length D ≡ length D0
+  → get_elem? D0 i ≡ Some x
+  → val 58 (drop j D) + c * 58 ^ (length D0 - j) ≡ 256 * val 58 (drop j D0) + a
+  → val 58 (drop i (set D i ((c + 256 * x) % 58))) + ((c + 256 * x) / 58) * 58 ^ (length D0 - i)
+      ≡ 256 * val 58 (drop i D0) + a
+mul_step_58 D D0 i j c x a ij jl len hx0 e =
+  let inb : i < length D = omega in
+  let new : drop i (set D i ((c + 256 * x) % 58)) ≡ ((c + 256 * x) % 58) ∷ drop j D =
+    drop_written D i j ((c + 256 * x) % 58) inb ij in
+  let old : drop i D0 ≡ x ∷ drop j D0 = drop_read D0 i j x hx0 ij in
+  let same : length D - j ≡ length D0 - j = omega in
+  let lr : length (drop j D) ≡ length D0 - j = length-drop j D ∙ same in
+  let lr0 : length (drop j D0) ≡ length D0 - j = length-drop j D0 in
+  let vnew : val 58 (((c + 256 * x) % 58) ∷ drop j D) ≡ ((c + 256 * x) % 58) * 58 ^ (length D0 - j) + val 58 (drop j D) =
+    ap (λ n. ((c + 256 * x) % 58) * 58 ^ n + val 58 (drop j D)) lr in
+  let vold : val 58 (x ∷ drop j D0) ≡ x * 58 ^ (length D0 - j) + val 58 (drop j D0) =
+    ap (λ n. x * 58 ^ n + val 58 (drop j D0)) lr0 in
+  let up : length D0 - i ≡ suc (length D0 - j) = omega in
+  let pw : 58 ^ (length D0 - i) ≡ 58 ^ (length D0 - j) * 58 = ap (λ n. 58 ^ n) up ∙ pow-suc 58 (length D0 - j) in
+  let l1 : val 58 (drop i (set D i ((c + 256 * x) % 58))) ≡ ((c + 256 * x) % 58) * 58 ^ (length D0 - j) + val 58 (drop j D) =
+    ap (val 58) new ∙ vnew in
+  let l2 : val 58 (drop i D0) ≡ x * 58 ^ (length D0 - j) + val 58 (drop j D0) = ap (val 58) old ∙ vold in
+  let l3 : ((c + 256 * x) / 58) * 58 ^ (length D0 - i) ≡ ((c + 256 * x) / 58) * (58 ^ (length D0 - j) * 58) =
+    ap (λ n. ((c + 256 * x) / 58) * n) pw in
+  let step : ((c + 256 * x) % 58) * 58 ^ (length D0 - j) + val 58 (drop j D) + ((c + 256 * x) / 58) * (58 ^ (length D0 - j) * 58)
+      ≡ 256 * (x * 58 ^ (length D0 - j) + val 58 (drop j D0)) + a =
+    carry_step_58 c x a (58 ^ (length D0 - j)) (val 58 (drop j D)) (val 58 (drop j D0)) e in
+  omega (l1, l2, l3, step)
+
+-- The same step of `mul58_add`.
+pub mul_step_256 : (D D0 : List ℕ) (i j c x a : ℕ) → i + 1 ≡ j → j ≤ length D → length D ≡ length D0
+  → get_elem? D0 i ≡ Some x
+  → val 256 (drop j D) + c * 256 ^ (length D0 - j) ≡ 58 * val 256 (drop j D0) + a
+  → val 256 (drop i (set D i ((c + 58 * x) % 256))) + ((c + 58 * x) / 256) * 256 ^ (length D0 - i)
+      ≡ 58 * val 256 (drop i D0) + a
+mul_step_256 D D0 i j c x a ij jl len hx0 e =
+  let inb : i < length D = omega in
+  let new : drop i (set D i ((c + 58 * x) % 256)) ≡ ((c + 58 * x) % 256) ∷ drop j D =
+    drop_written D i j ((c + 58 * x) % 256) inb ij in
+  let old : drop i D0 ≡ x ∷ drop j D0 = drop_read D0 i j x hx0 ij in
+  let same : length D - j ≡ length D0 - j = omega in
+  let lr : length (drop j D) ≡ length D0 - j = length-drop j D ∙ same in
+  let lr0 : length (drop j D0) ≡ length D0 - j = length-drop j D0 in
+  let vnew : val 256 (((c + 58 * x) % 256) ∷ drop j D) ≡ ((c + 58 * x) % 256) * 256 ^ (length D0 - j) + val 256 (drop j D) =
+    ap (λ n. ((c + 58 * x) % 256) * 256 ^ n + val 256 (drop j D)) lr in
+  let vold : val 256 (x ∷ drop j D0) ≡ x * 256 ^ (length D0 - j) + val 256 (drop j D0) =
+    ap (λ n. x * 256 ^ n + val 256 (drop j D0)) lr0 in
+  let up : length D0 - i ≡ suc (length D0 - j) = omega in
+  let pw : 256 ^ (length D0 - i) ≡ 256 ^ (length D0 - j) * 256 = ap (λ n. 256 ^ n) up ∙ pow-suc 256 (length D0 - j) in
+  let l1 : val 256 (drop i (set D i ((c + 58 * x) % 256))) ≡ ((c + 58 * x) % 256) * 256 ^ (length D0 - j) + val 256 (drop j D) =
+    ap (val 256) new ∙ vnew in
+  let l2 : val 256 (drop i D0) ≡ x * 256 ^ (length D0 - j) + val 256 (drop j D0) = ap (val 256) old ∙ vold in
+  let l3 : ((c + 58 * x) / 256) * 256 ^ (length D0 - i) ≡ ((c + 58 * x) / 256) * (256 ^ (length D0 - j) * 256) =
+    ap (λ n. ((c + 58 * x) / 256) * n) pw in
+  let step : ((c + 58 * x) % 256) * 256 ^ (length D0 - j) + val 256 (drop j D) + ((c + 58 * x) / 256) * (256 ^ (length D0 - j) * 256)
+      ≡ 58 * (x * 256 ^ (length D0 - j) + val 256 (drop j D0)) + a =
+    carry_step_256 c x a (256 ^ (length D0 - j)) (val 256 (drop j D)) (val 256 (drop j D0)) e in
+  omega (l1, l2, l3, step)
+
+-- The tail from a written digit below the base is still digits.
+pub all_lt_written : (b : ℕ) (xs : List ℕ) (i j v : ℕ) → i < length xs → i + 1 ≡ j → v < b
+  → all_lt b (drop j xs) ≡ true → all_lt b (drop i (set xs i v)) ≡ true
+all_lt_written b xs i j v inb ij small rest =
+  let new : drop i (set xs i v) ≡ v ∷ drop j xs = drop_written xs i j v inb ij in
+  grind (new)
+
+-- ---- `all_lt`, one element at a time. These keep a tactic from opening the element.
+
+pub all_lt_head : (b x : ℕ) (xs : List ℕ) → all_lt b (x ∷ xs) ≡ true → x < b
+all_lt_head b x xs h = grind
+
+pub all_lt_tail : (b x : ℕ) (xs : List ℕ) → all_lt b (x ∷ xs) ≡ true → all_lt b xs ≡ true
+all_lt_tail b x xs h = grind
+
+pub all_lt_bad_head : (b x : ℕ) (xs : List ℕ) → b ≤ x → all_lt b (x ∷ xs) ≡ false
+all_lt_bad_head b x xs h = grind
+
+pub all_lt_snoc : (b : ℕ) (xs : List ℕ) (x : ℕ) → all_lt b xs ≡ true → x < b → all_lt b (xs ++ [ x ]) ≡ true
+all_lt_snoc b xs x h small = grind (all_lt_append b xs [ x ])
+
+pub and_false : (p : Bool) → (p && false) ≡ false
+and_false true = refl
+and_false false = refl
+
+pub lead_replicate_append : (c z : ℕ) (xs : List ℕ) → lead c (replicate z c ++ xs) ≡ z + lead c xs
+unfolding replicate
+lead_replicate_append c zero xs = grind
+lead_replicate_append c (suc z) xs = grind (lead_replicate_append c z xs)
+
+-- An element of a window, and the window's next element.
+pub at_shift : (l : List ℕ) (s k : ℕ) → get_elem? (drop s l) k ≡ get_elem? l (s + k)
+at_shift l s k = grind (at_drop (drop s l) k, at_drop l (s + k), drop-drop k s l)
+
+pub window_next : (l : List ℕ) (s k : ℕ) {x : ℕ} → get_elem? l (s + k) ≡ Some x
+  → take (k + 1) (drop s l) ≡ take k (drop s l) ++ [ x ]
+window_next l s k {x} h =
+  let here : get_elem? (drop s l) k ≡ Some x = at_shift l s k ∙ h in
+  take_next (drop s l) k here
+
+-- ---- What `decode_digit`'s answer says, and what a comparison says
+
+pub none_is_bad : (d : ℕ) (r : Option ℕ) → r ≡ cond (ltb d 58) (Some d) None → r ≡ None → 58 ≤ d
+none_is_bad d r is none = grind
+
+pub some_is_digit : (d x : ℕ) (r : Option ℕ) → r ≡ cond (ltb d 58) (Some d) None → r ≡ Some x → (x ≡ d) × (d < 58)
+some_is_digit d x r is some = grind
+
+pub eqb_true : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eqb_true a b h = grind
+
+pub eqb_false : (a b : ℕ) → eqb a b ≡ false → a ≢ b
+eqb_false a b h = grind
+
+pub some_same : (a b : ℕ) → Some a ≡ Some b → a ≡ b
+some_same a b h = grind
+
+pub none_not_some : (n : ℕ) → None ≡ Some n → ⊥
+none_not_some n h = grind
+
+pub some_not_none : (n : ℕ) → Some n ≡ None → ⊥
+some_not_none n h = grind
+
+pub none_not_some_list : (b : List ℕ) → None ≡ Some b → ⊥
+none_not_some_list b h = grind
+
+pub false_not_true : false ≡ true → ⊥
+false_not_true h = grind
+
+pub some_of_digit : (x d : ℕ) (r : Option ℕ) → r ≡ cond (ltb x 58) (Some x) None → x ≡ d → d < 58 → r ≡ Some d
+some_of_digit x d r is same small = grind
+
+-- Two comparisons that hold together give the same answer.
+pub eqb_iff : (x y a b : ℕ) → (x ≡ y → a ≡ b) → (a ≡ b → x ≡ y) → eqb x y ≡ eqb a b
+eqb_iff x y a b there back =
+  let cases : (x ≡ y) ⊎ (x ≢ y) = same_or_not x y in
+  elim cases
+    [ inl same ↦ let ab : a ≡ b = there same in grind
+    | inr other ↦ let ab : a ≢ b = λ h. other (back h) in grind
+    ]
+
+pub option_cases : (o : Option (List ℕ)) → ((c : List ℕ) × (o ≡ Some c)) ⊎ (o ≡ None)
+option_cases (Some c) = inl (c, refl)
+option_cases None = inr refl

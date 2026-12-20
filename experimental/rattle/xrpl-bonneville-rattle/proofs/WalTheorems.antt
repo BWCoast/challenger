@@ -1,0 +1,252 @@
+-- Theorems about WAL framing (`specs/Wal.antt`).
+-- `src/wal.rt` is proved equal to `frame`, `header_at`, `parse_at` and `Chain`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use drop-drop, drop-take, drop_left, get_or-drop, length-append, length-drop, length-take, take-add, take_left
+from Rattle.xrpl_bonneville.specs.Wal use
+    Chain, body_at, crc32c, crc_fold, encode, frame, header, header_at, le32, magic, magic_at, parse_at, u32_at
+from Rattle.xrpl_bonneville.types use Corrupt, Frame, Truncated, Valid
+
+-- ---- Lists between a prefix and a suffix
+
+pub take_count : (s t : List ℕ) (n : ℕ) → n ≡ length s → take n (s ++ t) ≡ s
+take_count s t n eq = rw eq (take_left s t)
+
+pub drop_count : (s t : List ℕ) (n : ℕ) → n ≡ length s → drop n (s ++ t) ≡ t
+drop_count s t n eq = rw eq (drop_left s t)
+
+pub get_mid : (pre xs rest : List ℕ) (p i : ℕ) → p ≡ length pre + i → i < length xs
+  → get_or (pre ++ xs ++ rest) p 0 ≡ get_or xs i 0
+get_mid pre xs rest p i at lt = grind (elements, lengths)
+
+pub u32_mid : (pre xs rest : List ℕ) (p i : ℕ) → p ≡ length pre + i → i + 4 ≤ length xs
+  → u32_at (pre ++ xs ++ rest) p ≡ u32_at xs i
+u32_mid pre xs rest p i at fits =
+  grind only (get_mid pre xs rest p i omega omega, get_mid pre xs rest (p + 1) (i + 1) omega omega,
+    get_mid pre xs rest (p + 2) (i + 2) omega omega, get_mid pre xs rest (p + 3) (i + 3) omega omega)
+
+-- ---- Little-endian u32 round trip
+
+pub le32_length : (v : ℕ) → length (le32 v) ≡ 4
+le32_length v = refl
+
+pub u32_le32 : (v : ℕ) → v < 4294967296 → u32_at (le32 v) 0 ≡ v
+u32_le32 v small = omega
+
+pub crc32c_small : (body : List ℕ) → crc32c body < 4294967296
+crc32c_small body = omega
+
+pub frame_length : (body : List ℕ) → length (frame body) ≡ 12 + length body
+frame_length body = grind (lengths)
+
+-- ---- Soundness: what `Valid` guarantees about the bytes
+
+-- A frame is accepted only if it lies wholly inside the bytes, carries the magic, announces
+-- exactly `len` within the limit, and stores the CRC-32C of exactly its `len` body bytes.
+pub valid_sound : (bs : List ℕ) (p len : ℕ) → parse_at bs p ≡ Valid len
+  → (p + 12 + len ≤ length bs) × (magic_at bs p ≡ true) × (u32_at bs (p + 4) ≡ len) × (len ≤ 2147483648)
+    × (crc32c (body_at bs p len) ≡ u32_at bs (p + 8 + len))
+valid_sound bs p len ok = (grind, grind, grind, grind, grind)
+
+-- Fewer than 12 bytes left (also an offset past the end) is always `Truncated`: no read happens.
+pub short_truncated : (bs : List ℕ) (p : ℕ) → length bs < p + 12 → parse_at bs p ≡ Truncated
+short_truncated bs p short = grind
+
+-- ---- Round trip
+
+pub frame_magic : (pre body rest : List ℕ) → magic_at (pre ++ frame body ++ rest) (length pre) ≡ true
+frame_magic pre body rest =
+  let f : List ℕ = frame body in
+  grind only (get_mid pre f rest (length pre) 0 omega (omega (frame_length body)),
+    get_mid pre f rest (length pre + 1) 1 omega (omega (frame_length body)),
+    get_mid pre f rest (length pre + 2) 2 omega (omega (frame_length body)),
+    get_mid pre f rest (length pre + 3) 3 omega (omega (frame_length body)))
+
+pub frame_len : (pre body rest : List ℕ) → length body < 4294967296
+  → u32_at (pre ++ frame body ++ rest) (length pre + 4) ≡ length body
+frame_len pre body rest small =
+  let whole : u32_at (pre ++ frame body ++ rest) (length pre + 4) ≡ u32_at (frame body) 4 =
+    u32_mid pre (frame body) rest (length pre + 4) 4 refl (omega (frame_length body)) in
+  let here : u32_at (frame body) 4 ≡ u32_at (le32 (length body)) 0 = grind in
+  whole ∙ here ∙ u32_le32 (length body) small
+
+pub frame_crc : (pre body rest : List ℕ)
+  → u32_at (pre ++ frame body ++ rest) (length pre + 8 + length body) ≡ crc32c body
+frame_crc pre body rest =
+  let whole : u32_at (pre ++ frame body ++ rest) (length pre + 8 + length body) ≡ u32_at (frame body) (8 + length body) =
+    u32_mid pre (frame body) rest (length pre + 8 + length body) (8 + length body) omega (omega (frame_length body)) in
+  let shape : frame body ≡ (header (length body) ++ body) ++ le32 (crc32c body) ++ [] =
+    grind (append_assoc, append-nil) in
+  let at : 8 + length body ≡ length (header (length body) ++ body) + 0 = grind (lengths) in
+  let inner : u32_at (frame body) (8 + length body) ≡ u32_at (le32 (crc32c body)) 0 =
+    ap (λ l. u32_at l (8 + length body)) shape
+    ∙ u32_mid (header (length body) ++ body) (le32 (crc32c body)) [] (8 + length body) 0 at omega in
+  whole ∙ inner ∙ u32_le32 (crc32c body) (crc32c_small body)
+
+pub frame_body : (pre body rest : List ℕ)
+  → body_at (pre ++ frame body ++ rest) (length pre) (length body) ≡ body
+frame_body pre body rest =
+  let front : List ℕ = pre ++ header (length body) in
+  let back : List ℕ = le32 (crc32c body) ++ rest in
+  let shape : pre ++ frame body ++ rest ≡ (front ++ body) ++ back = grind (append_assoc) in
+  let cut : take (length pre + 8 + length body) ((front ++ body) ++ back) ≡ front ++ body =
+    take_count (front ++ body) back (length pre + 8 + length body) (grind (lengths)) in
+  let left : drop (length pre + 8) (front ++ body) ≡ body =
+    drop_count front body (length pre + 8) (grind (lengths)) in
+  ap (λ l. drop (length pre + 8) (take (length pre + 8 + length body) l)) shape
+  ∙ ap (λ l. drop (length pre + 8) l) cut ∙ left
+
+-- Decoding inverts encoding, at any offset and whatever follows: the decoder accepts an encoded
+-- frame, with exactly the body's length, and the bytes it then reads back are the body.
+pub frame_parses : (pre body rest : List ℕ) → length body ≤ 2147483648
+  → parse_at (pre ++ frame body ++ rest) (length pre) ≡ Valid (length body)
+frame_parses pre body rest small =
+  let total : length (pre ++ frame body ++ rest) ≡ length pre + (12 + length body) + length rest =
+    grind (lengths, frame_length body) in
+  grind only (small, total, frame_magic pre body rest, frame_len pre body rest omega, frame_crc pre body rest,
+    frame_body pre body rest)
+
+pub frame_round_trip : (body : List ℕ) → length body ≤ 2147483648
+  → (parse_at (frame body) 0 ≡ Valid (length body)) × (body_at (frame body) 0 (length body) ≡ body)
+frame_round_trip body small =
+  (subst (λ l. parse_at l 0 ≡ Valid (length body)) (append-nil (frame body)) (frame_parses [] body [] small),
+   subst (λ l. body_at l 0 (length body) ≡ body) (append-nil (frame body)) (frame_body [] body []))
+
+-- The encoder succeeds exactly on bodies within the limit, and what it returns decodes back.
+pub encode_some : (body : List ℕ) → length body ≤ 2147483648 → encode body ≡ Some (frame body)
+encode_some body small = grind
+
+pub encode_none : (body : List ℕ) → 2147483648 < length body → encode body ≡ None
+encode_none body large = grind
+
+pub encode_decodes : (pre body out rest : List ℕ) → encode body ≡ Some out
+  → (parse_at (pre ++ out ++ rest) (length pre) ≡ Valid (length body))
+    × (body_at (pre ++ out ++ rest) (length pre) (length body) ≡ body)
+encode_decodes pre body out rest done =
+  let small : length body ≤ 2147483648 = grind in
+  let is : out ≡ frame body = grind in
+  (subst (λ o. parse_at (pre ++ o ++ rest) (length pre) ≡ Valid (length body)) (sym is) (frame_parses pre body rest small),
+   subst (λ o. body_at (pre ++ o ++ rest) (length pre) (length body) ≡ body) (sym is) (frame_body pre body rest))
+
+-- Encoding is injective: two bodies with the same frame are the same body.
+pub frame_injective : (a b : List ℕ) → frame a ≡ frame b → a ≡ b
+frame_injective a b same =
+  let lens : length a ≡ length b = omega (frame_length a, frame_length b, ap (λ l. length l) same) in
+  let one : body_at (frame a ++ []) 0 (length a) ≡ a = frame_body [] a [] in
+  let other : body_at (frame b ++ []) 0 (length b) ≡ b = frame_body [] b [] in
+  sym one ∙ ap (λ l. body_at (l ++ []) 0 (length a)) same ∙ ap (λ n. body_at (frame b ++ []) 0 n) lens ∙ other
+
+-- ---- Crash truncation
+
+pub pre_take : (pre f : List ℕ) (n p i : ℕ) → p ≡ length pre + i → i < n → n ≤ length f
+  → get_or (pre ++ take n f) p 0 ≡ get_or f i 0
+pre_take pre f n p i at below fits = grind (elements, lengths)
+
+pub frame_len0 : (body : List ℕ) → length body < 4294967296 → u32_at (frame body) 4 ≡ length body
+frame_len0 body small =
+  let here : u32_at (frame body) 4 ≡ u32_at (le32 (length body)) 0 = grind in
+  here ∙ u32_le32 (length body) small
+
+
+-- A journal that ends inside a frame (any strict prefix of it, after any earlier bytes) decodes
+-- as `Truncated` there: never `Valid`, never `Corrupt`.
+pub torn_tail : (pre body : List ℕ) (n : ℕ) → length body ≤ 2147483648 → n < 12 + length body
+  → parse_at (pre ++ take n (frame body)) (length pre) ≡ Truncated
+torn_tail pre body n small cut =
+  let f : List ℕ = frame body in
+  let bs : List ℕ = pre ++ take n f in
+  let total : length bs ≡ length pre + n = grind (lengths, frame_length body) in
+  let cases : (n < 12) ⊎ (12 ≤ n) = omega in
+  elim cases
+    [ inl short ↦ short_truncated bs (length pre) (omega total)
+    | inr long ↦
+        let fits : n ≤ length f = omega (frame_length body) in
+        let b0 : get_or bs (length pre) 0 ≡ get_or f 0 0 = pre_take pre f n (length pre) 0 omega omega fits in
+        let b1 : get_or bs (length pre + 1) 0 ≡ get_or f 1 0 = pre_take pre f n (length pre + 1) 1 omega omega fits in
+        let b2 : get_or bs (length pre + 2) 0 ≡ get_or f 2 0 = pre_take pre f n (length pre + 2) 2 omega omega fits in
+        let b3 : get_or bs (length pre + 3) 0 ≡ get_or f 3 0 = pre_take pre f n (length pre + 3) 3 omega omega fits in
+        let b4 : get_or bs (length pre + 4) 0 ≡ get_or f 4 0 = pre_take pre f n (length pre + 4) 4 omega omega fits in
+        let b5 : get_or bs (length pre + 4 + 1) 0 ≡ get_or f 5 0 = pre_take pre f n (length pre + 4 + 1) 5 omega omega fits in
+        let b6 : get_or bs (length pre + 4 + 2) 0 ≡ get_or f 6 0 = pre_take pre f n (length pre + 4 + 2) 6 omega omega fits in
+        let b7 : get_or bs (length pre + 4 + 3) 0 ≡ get_or f 7 0 = pre_take pre f n (length pre + 4 + 3) 7 omega omega fits in
+        let len : u32_at bs (length pre + 4) ≡ length body =
+          grind only (b4, b5, b6, b7, frame_len0 body omega) in
+        grind only (small, cut, long, total, len, b0, b1, b2, b3)
+    ]
+
+-- ---- Canonical form: the accepted byte strings are exactly the encoded frames
+
+-- Every element is a byte. (Outside the list `get_or` answers 0.)
+abbrev pub Bytes : List ℕ → Type 0
+Bytes bs = (i : ℕ) → get_or bs i 0 < 256
+
+pub take4 : (l : List ℕ) → 4 ≤ length l
+  → take 4 l ≡ [ get_or l 0 0, get_or l 1 0, get_or l 2 0, get_or l 3 0 ]
+take4 [] fits = absurd (omega fits)
+take4 (a ∷ []) fits = absurd (omega fits)
+take4 (a ∷ b ∷ []) fits = absurd (omega fits)
+take4 (a ∷ b ∷ c ∷ []) fits = absurd (omega fits)
+take4 (a ∷ b ∷ c ∷ e ∷ rest) fits = refl
+
+pub word4 : (l : List ℕ) (i : ℕ) → Bytes l
+  → le32 (u32_at l i) ≡ [ get_or l i 0, get_or l (i + 1) 0, get_or l (i + 2) 0, get_or l (i + 3) 0 ]
+word4 l i small = grind only (small i, small (i + 1), small (i + 2), small (i + 3))
+
+pub cut4 : (l : List ℕ) (len : ℕ)
+  → take (12 + len) l ≡ take 4 l ++ take 4 (drop 4 l) ++ take len (drop 8 l) ++ take 4 (drop (8 + len) l)
+cut4 l len =
+  grind only (take-add 4 (8 + len) l, take-add 4 (4 + len) (drop 4 l), take-add len 4 (drop 8 l),
+    drop-drop 4 4 l, drop-drop len 8 l)
+
+-- If the decoder accepts the bytes at `p`, the `12 + len` bytes there are the encoding of the body
+-- it reads. With `frame_parses`: decoding and encoding are inverse bijections between bodies
+-- (up to the size limit) and accepted byte strings.
+pub valid_canonical : (bs : List ℕ) (p len : ℕ) → Bytes bs → parse_at bs p ≡ Valid len
+  → take (12 + len) (drop p bs) ≡ frame (body_at bs p len)
+valid_canonical bs p len small ok =
+  let facts : (p + 12 + len ≤ length bs) × (magic_at bs p ≡ true) × (u32_at bs (p + 4) ≡ len) × (len ≤ 2147483648)
+      × (crc32c (body_at bs p len) ≡ u32_at bs (p + 8 + len)) = valid_sound bs p len ok in
+  let room : p + 12 + len ≤ length bs = facts.0 in
+  let d : List ℕ = drop p bs in
+  let dd4 : drop 4 d ≡ drop (p + 4) bs = drop-drop 4 p bs in
+  let dd8 : drop 8 d ≡ drop (p + 8) bs = drop-drop 8 p bs in
+  let ddl : drop (8 + len) d ≡ drop (p + (8 + len)) bs = drop-drop (8 + len) p bs in
+  let p1 : take 4 d ≡ [ 88, 70, 74, 69 ] =
+    grind only (take4 d (omega (room, length-drop p bs)), get_or-drop p bs 0 0, get_or-drop p bs 1 0,
+      get_or-drop p bs 2 0, get_or-drop p bs 3 0, facts.1) in
+  let p2 : take 4 (drop (p + 4) bs) ≡ le32 len =
+    grind only (take4 (drop (p + 4) bs) (omega (room, length-drop (p + 4) bs)), get_or-drop (p + 4) bs 0 0,
+      get_or-drop (p + 4) bs 1 0, get_or-drop (p + 4) bs 2 0, get_or-drop (p + 4) bs 3 0,
+      word4 bs (p + 4) small, facts.2) in
+  let p3 : take len (drop (p + 8) bs) ≡ body_at bs p len = grind only (drop-take (p + 8) (p + 8 + len) bs) in
+  let p4 : take 4 (drop (p + (8 + len)) bs) ≡ le32 (crc32c (body_at bs p len)) =
+    grind only (take4 (drop (p + (8 + len)) bs) (omega (room, length-drop (p + (8 + len)) bs)),
+      get_or-drop (p + (8 + len)) bs 0 0, get_or-drop (p + (8 + len)) bs 1 0, get_or-drop (p + (8 + len)) bs 2 0,
+      get_or-drop (p + (8 + len)) bs 3 0, word4 bs (p + 8 + len) small, facts.4) in
+  let size : length (body_at bs p len) ≡ len =
+    omega (room, length-take len (drop (p + 8) bs), length-drop (p + 8) bs, ap (λ l. length l) p3) in
+  grind only (cut4 d len, dd4, dd8, ddl, p1, p2, p3, p4, size)
+
+-- ---- Chains of frames
+
+pub chain_next : (bs : List ℕ) (n p len : ℕ) → Chain bs n p → parse_at bs p ≡ Valid len
+  → Chain bs (suc n) (p + 12 + len)
+chain_next bs n p len so ok = (p, len, so, ok, refl)
+
+-- The frames of a chain are determined by the bytes: `count` fixes where the chain ends.
+pub chain_unique : (bs : List ℕ) (n e f : ℕ) → Chain bs n e → Chain bs n f → e ≡ f
+chain_unique bs zero e f one other = one ∙ sym other
+chain_unique bs (suc n) e f one other =
+  let same : one.0 ≡ other.0 = chain_unique bs n one.0 other.0 one.2 other.2 in
+  grind only (same, one.3, other.3, one.4, other.4)

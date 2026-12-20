@@ -1,0 +1,142 @@
+-- SHAMap inclusion proofs: what it means for a leaf to be committed under a root at a key.
+--
+-- A proof is the inner nodes from the leaf's parent up to the root. Each is framed by a 2-byte
+-- big-endian length, and is in wire form: its body, then a type byte.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_light.specs.Sha512 use sha512_half
+
+-- The hash prefixes `MIN\0` (inner node), `MLN\0` (account-state leaf) and `SND\0` (transaction leaf).
+abbrev pub inner_prefix : List ℕ
+inner_prefix = [ 77, 73, 78, 0 ]
+
+abbrev pub leaf_prefix : List ℕ
+leaf_prefix = [ 77, 76, 78, 0 ]
+
+abbrev pub tx_prefix : List ℕ
+tx_prefix = [ 83, 78, 68, 0 ]
+
+-- Whether every byte is zero. A zero hash marks an empty branch.
+abbrev pub all_zero : List ℕ → Bool
+all_zero [] = true
+all_zero (x ∷ xs) = eqb x 0 && all_zero xs
+
+-- Whether two lists of bytes are the same.
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes (x ∷ xs) (y ∷ ys) = eqb x y && same_bytes xs ys
+same_bytes _ _ = false
+
+-- Nibble `depth` of a key: the branch that the key takes at that depth. The high half of a byte
+-- comes first.
+abbrev pub nibble : List ℕ → ℕ → ℕ
+nibble key depth =
+  cond (eqb (depth % 2) 0) (get_or key (depth / 2) 0 / 16) (get_or key (depth / 2) 0 % 16)
+
+-- Child hash `branch` of the 512 bytes of an inner node.
+abbrev pub child : List ℕ → ℕ → List ℕ
+child children branch = take 32 (drop (branch * 32) children)
+
+-- The 512 bytes with the 32 at `base` replaced by a hash.
+abbrev pub put : List ℕ → ℕ → List ℕ → List ℕ
+put children base hash = (take base children ++ hash) ++ drop (base + 32) children
+
+-- A full inner node: 16 child hashes, not all zero.
+abbrev pub full : List ℕ → Option (List ℕ)
+full body = cond (eqb (length body) 512 && not (all_zero body)) (Some body) None
+
+-- The children that `n` entries `hash(32) || branch(1)` give, added to `children`. Each branch is
+-- below 16 and at least `next`, which makes them strictly ascending, and no hash is zero.
+unfoldable pub entries : ℕ → List ℕ → ℕ → List ℕ → Option (List ℕ)
+entries zero body next children = Some children
+entries (suc n) body next children =
+  cond (ltb (get_or body 32 0) 16 && leb next (get_or body 32 0) && not (all_zero (take 32 body)))
+    (entries n (drop 33 body) (get_or body 32 0 + 1) (put children (get_or body 32 0 * 32) (take 32 body)))
+    None
+
+-- A compressed inner node: 1 to 16 such entries, over children that are all empty.
+abbrev pub compressed : List ℕ → Option (List ℕ)
+compressed body =
+  cond (ltb 0 (length body) && eqb (length body % 33) 0 && leb (length body) 528)
+    (entries (length body / 33) body 0 (replicate 512 0))
+    None
+
+-- The 512 bytes of child hashes that a wire node decodes to: its last byte is its type, 2 for a
+-- full node and 3 for a compressed one.
+abbrev pub decode_inner : List ℕ → Option (List ℕ)
+decode_inner node =
+  cond (eqb (length node) 0)
+    None
+    (cond (eqb (get_or node (length node - 1) 0) 2)
+      (full (take (length node - 1) node))
+      (cond (eqb (get_or node (length node - 1) 0) 3) (compressed (take (length node - 1) node)) None))
+
+-- The length that the first frame of a proof states, whether that frame is whole, its node, and
+-- the frames after it.
+abbrev pub frame_len : List ℕ → ℕ
+frame_len proof = get_or proof 0 0 * 256 + get_or proof 1 0
+
+abbrev pub frame_ok : List ℕ → Bool
+frame_ok proof = leb 2 (length proof) && leb (frame_len proof) (length proof - 2)
+
+abbrev pub frame : List ℕ → List ℕ
+frame proof = take (frame_len proof) (drop 2 proof)
+
+abbrev pub rest : List ℕ → List ℕ
+rest proof = drop (2 + frame_len proof) proof
+
+-- Whether a proof is exactly `n` frames.
+unfoldable pub framed : ℕ → List ℕ → Bool
+framed zero proof = eqb (length proof) 0
+framed (suc n) proof = frame_ok proof && framed n (rest proof)
+
+-- The node in the first frame of a proof, if it decodes, and its 512 bytes of child hashes.
+abbrev pub decoded : Option (List ℕ) → Bool
+decoded None = false
+decoded (Some _) = true
+
+abbrev pub children_of : Option (List ℕ) → List ℕ
+children_of None = []
+children_of (Some children) = children
+
+abbrev pub node : List ℕ → Option (List ℕ)
+node proof = decode_inner (frame proof)
+
+-- Whether `hash` hangs under the first node of a proof, which lies at `depth`: the frame is whole,
+-- the hash isn't zero, the node is a well-formed inner node, and its child in the branch that the
+-- key selects at that depth is the hash.
+abbrev pub linked : List ℕ → ℕ → List ℕ → List ℕ → Bool
+linked key depth hash proof =
+  frame_ok proof && not (all_zero hash) && decoded (node proof)
+  && same_bytes (child (children_of (node proof)) (nibble key depth)) hash
+
+-- The hash of the first node of a proof: SHA-512-Half of `MIN\0` and its 16 child hashes.
+abbrev pub node_hash : List ℕ → List ℕ
+node_hash proof = sha512_half (inner_prefix ++ children_of (node proof))
+
+-- The hash at the top of `n` inner nodes, climbing from `hash`: the proof is exactly `n` frames,
+-- and the running hash is linked under each node, which lies at depth `n - 1` counted from the
+-- last. The next running hash is the node's own.
+unfoldable pub climb : ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+climb zero key hash proof = cond (eqb (length proof) 0) (Some hash) None
+climb (suc n) key hash proof =
+  cond (linked key n hash proof) (climb n key (node_hash proof) (rest proof)) None
+
+-- The Merkle commitment that the verifier accepts: under a root that isn't zero, the leaf's hash
+-- `SHA-512-Half(prefix || leaf || key)` climbs through `depth` inner nodes, 1 to 64 of them, at
+-- the nibbles of `key`, to exactly `root`.
+abbrev pub Included : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Type 0
+Included root key prefix leaf proof depth =
+  (all_zero root ≡ false) × (1 ≤ length leaf) × (1 ≤ depth) × (depth ≤ 64)
+  × (climb depth key (sha512_half (prefix ++ leaf ++ key)) proof ≡ Some root)

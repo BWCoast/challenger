@@ -1,1 +1,7 @@
--- No specification vocabulary yet: the contracts in src/lib.rt use only the standard prelude.
+-- The vocabulary of the contracts in src/lib.rt.
+pub mod Header
+pub mod Merkle
+pub mod Sha512
+pub use Rattle.xrpl_light.specs.Header as header
+pub use Rattle.xrpl_light.specs.Merkle as merkle
+pub use Rattle.xrpl_light.specs.Sha512 as sha

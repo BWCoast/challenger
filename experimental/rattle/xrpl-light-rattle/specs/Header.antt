@@ -1,0 +1,46 @@
+-- The 118-byte ledger header and its hash.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_light.specs.Sha512 use sha512_half
+from Rattle.xrpl_light.types use kernel-LedgerHeader
+
+-- The hash prefix `LWR\0`.
+abbrev pub ledger_prefix : List ℕ
+ledger_prefix = [ 76, 87, 82, 0 ]
+
+-- The big-endian 32-bit number at bytes `at .. at + 4`.
+abbrev pub be32 : List ℕ → ℕ → ℕ
+be32 bytes at =
+  get_or bytes at 0 * 2 ^ 24 + get_or bytes (at + 1) 0 * 2 ^ 16 + get_or bytes (at + 2) 0 * 2 ^ 8
+  + get_or bytes (at + 3) 0
+
+-- The fields of a header, as its 118 bytes give them: sequence (4 bytes), drops (8), parent hash,
+-- transaction tree root and state tree root (32 each), parent close time and close time (4 each),
+-- close time resolution and close flags (1 each). Its hash is SHA-512-Half of `LWR\0` and the bytes.
+abbrev pub Decodes : List ℕ → kernel-LedgerHeader → Type 0
+Decodes bytes header =
+  (header.ledger_seq ≡ be32 bytes 0)
+  × (header.drops ≡ be32 bytes 4 * 2 ^ 32 + be32 bytes 8)
+  × (header.parent_hash ≡ take 32 (drop 12 bytes))
+  × (header.tx_hash ≡ take 32 (drop 44 bytes))
+  × (header.account_hash ≡ take 32 (drop 76 bytes))
+  × (header.parent_close_time ≡ be32 bytes 108)
+  × (header.close_time ≡ be32 bytes 112)
+  × (header.close_time_resolution ≡ get_or bytes 116 0)
+  × (header.close_flags ≡ get_or bytes 117 0)
+  × (header.hash ≡ sha512_half (ledger_prefix ++ bytes))
+
+-- What the verifier accepts: 118 bytes whose hash is the trusted one.
+abbrev pub Trusted : List ℕ → List ℕ → Type 0
+Trusted bytes trusted_hash = (length bytes ≡ 118) × (sha512_half (ledger_prefix ++ bytes) ≡ trusted_hash)

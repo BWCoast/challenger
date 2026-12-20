@@ -1,0 +1,39 @@
+//! `online_delete` pruning boundary. Mirrors the retention window of
+//! `crates/xrpl-bonneville/src/store.rs` and `crates/xrpl-formal/specs/OnlineDelete.tla`.
+//! A pin of `0` means "no pin": ledger sequence 0 never exists.
+
+/// First ledger sequence that must be kept: `validated_seq - retention`, saturating at 0.
+/// Everything strictly below it is outside the retention window.
+#[total]
+pub fn prune_cutoff(validated_seq: u32, retention: u32) -> u32
+    ensures { result ≡ specs.retention.cutoff validated_seq retention }
+{
+    if validated_seq > retention { validated_seq - retention } else { 0 }
+}
+
+/// `true` iff ledger `seq` may be deleted: strictly below the cutoff and not the pinned ledger.
+#[total]
+pub fn is_prunable(seq: u32, validated_seq: u32, retention: u32, pinned_seq: u32) -> bool
+    ensures { result ≡ specs.retention.prunable seq validated_seq retention pinned_seq }
+{
+    if seq == pinned_seq {
+        return false;
+    }
+    seq < prune_cutoff(validated_seq, retention)
+}
+
+/// `is_prunable` against every reader's pin at once (`OnlineDelete.tla`'s `pinnedBy`).
+#[total]
+pub fn is_prunable_all(seq: u32, validated_seq: u32, retention: u32, pins: &[u32]) -> bool
+    ensures { result ≡ specs.retention.prunable_all seq validated_seq retention pins.now }
+{
+    if seq >= prune_cutoff(validated_seq, retention) {
+        return false;
+    }
+    for &p in pins {
+        if p == seq {
+            return false;
+        }
+    }
+    true
+}

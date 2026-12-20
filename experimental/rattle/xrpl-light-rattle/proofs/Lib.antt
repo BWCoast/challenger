@@ -1,6 +1,1271 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Words
+pub mod ShaLemmas
+pub mod MerkleLemmas
+
 from Rattle.core.specs.Lemmas.Auto use auto
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
+from Rattle.xrpl_light.crate.needs use
+    kernel-impl-KernelSpec-for-Kernel-absorb-loop-i-init-goal, kernel-impl-KernelSpec-for-Kernel-absorb-loop-i-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-init-goal, kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-preserved-goal, kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-2-init-goal,
+    kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-2-preserved-goal, kernel-impl-KernelSpec-for-Kernel-finish_half-loop-word-preserved-goal, kernel-impl-KernelSpec-for-Kernel-finish_half-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-sha512_half-returns-goal, kernel-impl-KernelSpec-for-Kernel-sha512_half_plain-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-load_be64-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-store_be64-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-schedule-loop-i-init-goal,
+    kernel-impl-KernelSpec-for-Kernel-schedule-loop-i-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-schedule-loop-j-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-compress-loop-r-init-goal,
+    kernel-impl-KernelSpec-for-Kernel-compress-loop-r-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-compress-returns-goal
+from Rattle.xrpl_light.crate.proofs.ShaLemmas use
+    absorb_full, absorb_part, finish_large, finish_small, absorbed_same, blocks_next, blocks_prefix, blocks_zero, compress_eq, rounds_next,
+    window_next, rounds_zero, schedule_next, schedule_word_high, schedule_word_low, schedule_zero
+from Rattle.xrpl_light.crate.proofs.Words use
+    be_word, be_words_snoc, eight, fill_next, fill_start, from_prefix, got, len_block, replicate_zero, set8,
+    set8_prefix, zeros
+from Rattle.xrpl_light.crate.invariants use first, start
+from native.List use length-append, take_of_length-le
+from Rattle.xrpl_light.specs.Sha512 use
+    Absorbed, add64, add_words, be64, be_words, blocks, compress, final_state, initial, k_table, padding, round,
+    rounds, schedule, schedule_word, small_sigma0, small_sigma1, word_at
+from Rattle.xrpl_light.crate.contracts use kernel-INITIAL_STATE-value, kernel-K-value
+
+from Rattle.xrpl_light.crate.needs use
+    kernel-impl-KernelSpec-for-Kernel-is_zero_hash-returns-then-hash-ne0-goal,
+    kernel-impl-KernelSpec-for-Kernel-is_zero_hash-loop-i-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-same_hash-loop-i-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-select_branch-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-child_is-returns-then-children-hash-goal,
+    kernel-impl-KernelSpec-for-Kernel-child_is-loop-i-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-copy_hash-loop-k-init-goal,
+    kernel-impl-KernelSpec-for-Kernel-copy_hash-loop-k-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_full-loop-i-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_full-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-z-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-entry-init-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-then-branch-next_branch-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-then-not-copy_hash-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-entry-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-body_len-ne512-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-wire_type-eq2-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-wire_type-eq3-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-sub-lt2-goal,
+    kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-sub-len-goal,
+    kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-count-ge64-goal,
+    kernel-impl-KernelSpec-for-Kernel-count_nodes-loop-pos-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-climb-returns-then-sub-lt2-goal,
+    kernel-impl-KernelSpec-for-Kernel-climb-returns-then-sub-len-goal,
+    kernel-impl-KernelSpec-for-Kernel-climb-returns-then-is_zero_hash-goal,
+    kernel-impl-KernelSpec-for-Kernel-climb-returns-then-not-decode_inner-goal,
+    kernel-impl-KernelSpec-for-Kernel-climb-returns-then-not-child_is-goal,
+    kernel-impl-KernelSpec-for-Kernel-climb-loop-index-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-climb-returns-then-pos-len-goal,
+    kernel-impl-KernelSpec-for-Kernel-climb-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-in-None-goal,
+    kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-then-count-eq0-goal,
+    kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-be32-returns-goal,
+    kernel-impl-KernelSpec-for-Kernel-hash_at-loop-i-preserved-goal,
+    kernel-impl-KernelSpec-for-Kernel-decode_ledger_header-returns-goal
+from Rattle.xrpl_light.crate.proofs.MerkleLemmas use
+    all_zero_next, all_zero_nonzero, and_left, any_next, any_or, at_shift, be32_word, climb_done, climb_extra,
+    climb_framed, climb_go, climb_stop, compressed_is, decode_is_compressed, decode_is_full, decode_other,
+    differ_at, drops_word, entries_bad_branch, entries_step, entries_zero, entries_zero_hash, entry_parts,
+    frame_fits, frame_is, frame_len_at, frame_long, frame_short, framed_bad, framed_next, framed_unique,
+    framed_zero, full_hit, full_miss, full_wrong_length, linked_all, node_hash_is, node_parts, put_next,
+    put_prefix, put_start, rest_is, unlinked_child, unlinked_frame, unlinked_node, unlinked_zero, window_step
+from Rattle.xrpl_light.specs.Header use Decodes, ledger_prefix
+from Rattle.xrpl_light.specs.Header use be32 as header_be32
+from Rattle.xrpl_light.specs.Merkle use
+    Included, all_zero, child, climb, compressed, decode_inner, entries, frame, frame_len, frame_ok, framed, full,
+    inner_prefix, linked, nibble, node, node_hash, rest
+from Rattle.xrpl_light.specs.Sha512 use sha512_half
+from native.List use drop-drop, length-drop, length-take_of_le
 
 pub ruleset default_tactic = (auto)
+
+pub initial_same {𝓁} : kernel-INITIAL_STATE-value {𝓁} ≡ initial
+initial_same = refl
+
+-- A hasher that was fed nothing.
+pub absorbed_nothing {𝓁} : (block : List ℕ) → Absorbed [] (kernel-INITIAL_STATE-value {𝓁}) block 0
+absorbed_nothing block = (refl, initial_same {𝓁} ∙ sym (blocks_zero []), refl)
+
+pub k_same {𝓁} : kernel-K-value {𝓁} ≡ k_table
+k_same = refl
+
+pub kernel-impl-KernelSpec-for-Kernel-load_be64-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-load_be64-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-load_be64-returns known =
+  let b : List ℕ = known.args.block.now in
+  let w = be_word known.element-block.value known.element-block-2.value known.element-block-3.value known.element-block-4.value known.element-block-5.value known.element-block-6.value known.element-block-7.value known.element-block-8.value
+    known.ranges-block.value known.ranges-block-2.value known.ranges-block-3.value known.ranges-block-4.value known.ranges-block-5.value known.ranges-block-6.value known.ranges-block-7.value known.ranges-block-8.value in
+  let g0 : get_or b known.at.result 0 ≡ known.element-block.value = got b _ _ known.element-block.is in
+  let g1 : get_or b (known.at.result + 1) 0 ≡ known.element-block-2.value = got b _ _ known.element-block-2.is in
+  let g2 : get_or b (known.at.result + 2) 0 ≡ known.element-block-3.value = got b _ _ known.element-block-3.is in
+  let g3 : get_or b (known.at.result + 3) 0 ≡ known.element-block-4.value = got b _ _ known.element-block-4.is in
+  let g4 : get_or b (known.at.result + 4) 0 ≡ known.element-block-5.value = got b _ _ known.element-block-5.is in
+  let g5 : get_or b (known.at.result + 5) 0 ≡ known.element-block-6.value = got b _ _ known.element-block-6.is in
+  let g6 : get_or b (known.at.result + 6) 0 ≡ known.element-block-7.value = got b _ _ known.element-block-7.is in
+  let g7 : get_or b (known.at.result + 7) 0 ≡ known.element-block-8.value = got b _ _ known.element-block-8.is in
+  grind only (w, g0, g1, g2, g3, g4, g5, g6, g7, known.at.is)
+
+pub kernel-impl-KernelSpec-for-Kernel-store_be64-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-store_be64-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-store_be64-returns known =
+  let inside : known.at.result + 8 ≤ length known.args.block.old = omega (known.at.is, known.ranges.block-length) in
+  let s = set8 known.args.block.old known.at.result
+    (known.args.value / 2 ^ 56 % 2 ^ 8) (known.args.value / 2 ^ 48 % 2 ^ 8) (known.args.value / 2 ^ 40 % 2 ^ 8) (known.args.value / 2 ^ 32 % 2 ^ 8) (known.args.value / 2 ^ 24 % 2 ^ 8) (known.args.value / 2 ^ 16 % 2 ^ 8) (known.args.value / 2 ^ 8 % 2 ^ 8) (known.args.value % 2 ^ 8) inside in
+  grind only (s, known.end-block, known.at.is)
+
+pub kernel-impl-KernelSpec-for-Kernel-schedule-loop-i-init {𝓁} : kernel-impl-KernelSpec-for-Kernel-schedule-loop-i-init-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-schedule-loop-i-init known = (omega, sym (schedule_zero known.args.block.now))
+
+pub kernel-impl-KernelSpec-for-Kernel-schedule-loop-i-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-schedule-loop-i-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-schedule-loop-i-preserved known =
+  let block : List ℕ = known.args.block.now in
+  let i : ℕ = known.loop-i.i in
+  let inside : i < length known.loop-i.w = omega (known.loop-i-test.is, known.ranges-loop-i.w-length) in
+  let wn = written_next known.loop-i.w i known.load_be64-w.result inside in
+  let sn = schedule_next i block in
+  let sw = schedule_word_low block (schedule i block) i known.loop-i-test.is in
+  let same : i % 16 ≡ i = omega known.loop-i-test.is in
+  (omega (known.i.is, known.loop-i-test.is),
+   grind only (wn, sn, sw, same, known.loop-i.invariant.1, known.i.is, known.load_be64-w.ensures.value))
+
+pub kernel-impl-KernelSpec-for-Kernel-schedule-loop-j-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-schedule-loop-j-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-schedule-loop-j-preserved known =
+  let block : List ℕ = known.args.block.now in
+  let j : ℕ = known.loop-j.j in
+  let w : List ℕ = known.loop-j.w in
+  let before : List ℕ = schedule j block in
+  let inside : j < length w = omega (known.loop-j-test.is, known.ranges-loop-j.w-length) in
+  let wn = written_next w j known.wrapping_add-w.result inside in
+  let sn = schedule_next j block in
+  let sw = schedule_word_high block before j known.loop-j.invariant.0 in
+  let f15 : get_or before (j - 15) 0 ≡ known.element-w.value =
+    from_prefix w before j (j - 15) _ known.loop-j.invariant.2 (omega known.loop-j.invariant.0) known.element-w.is in
+  let f2 : get_or before (j - 2) 0 ≡ known.element-w-2.value =
+    from_prefix w before j (j - 2) _ known.loop-j.invariant.2 (omega known.loop-j.invariant.0) known.element-w-2.is in
+  let f16 : get_or before (j - 16) 0 ≡ known.element-w-3.value =
+    from_prefix w before j (j - 16) _ known.loop-j.invariant.2 (omega known.loop-j.invariant.0) known.element-w-3.is in
+  let f7 : get_or before (j - 7) 0 ≡ known.element-w-4.value =
+    from_prefix w before j (j - 7) _ known.loop-j.invariant.2 (omega known.loop-j.invariant.0) known.element-w-4.is in
+  (omega (known.j.is),
+   omega (known.j.is, known.loop-j-test.is),
+   grind only (wn, sn, sw, f15, f2, f16, f7, known.loop-j.invariant.2, known.j.is,
+     known.rotate_right.ensures.value, known.rotate_right-2.ensures.value, known.rotate_right-3.ensures.value,
+     known.rotate_right-4.ensures.value, known.s0.is, known.s1.is, known.wrapping_add.ensures.value,
+     known.wrapping_add-2.ensures.value, known.wrapping_add-w.ensures.value))
+
+pub kernel-impl-KernelSpec-for-Kernel-compress-loop-r-init {𝓁} : kernel-impl-KernelSpec-for-Kernel-compress-loop-r-init-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-compress-loop-r-init known =
+  let old : List ℕ = known.args.state.old in
+  let all = eight old _ _ _ _ _ _ _ _ known.ranges.state-length
+    known.element-state.is known.element-state-2.is known.element-state-3.is known.element-state-4.is known.element-state-5.is known.element-state-6.is known.element-state-7.is known.element-state-8.is in
+  (omega, sym all ∙ sym (rounds_zero known.schedule-w.result old))
+
+pub kernel-impl-KernelSpec-for-Kernel-compress-loop-r-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-compress-loop-r-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-compress-loop-r-preserved known =
+  let old : List ℕ = known.args.state.old in
+  let w : List ℕ = known.schedule-w.result in
+  let r : ℕ = known.loop-r.r in
+  let nxt = rounds_next r w old in
+  let kq : get_or k_table r 0 ≡ known.element-value.value =
+    got k_table r _ (subst (λ t. get_elem? t r ≡ Some known.element-value.value) (k_same {𝓁}) known.element-value.is) in
+  let wq : get_or w r 0 ≡ known.element-w.value = got w r _ known.element-w.is in
+  (omega (known.r.is, known.loop-r-test.is),
+   grind only (nxt, kq, wq, known.loop-r.invariant.1, known.r.is,
+     known.rotate_right.ensures.value, known.rotate_right-2.ensures.value, known.rotate_right-3.ensures.value,
+     known.rotate_right-4.ensures.value, known.rotate_right-5.ensures.value, known.rotate_right-6.ensures.value,
+     known.big_s1.is, known.ch.is, known.big_s0.is, known.maj.is,
+     known.wrapping_add.ensures.value, known.wrapping_add-2.ensures.value, known.wrapping_add-3.ensures.value,
+     known.wrapping_add-temp1.ensures.value, known.wrapping_add-temp2.ensures.value,
+     known.wrapping_add-e.ensures.value, known.wrapping_add-a.ensures.value))
+
+pub kernel-impl-KernelSpec-for-Kernel-compress-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-compress-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-compress-returns known =
+  let old : List ℕ = known.args.state.old in
+  let block : List ℕ = known.args.block.now in
+  let all : old ≡ [ known.element-state.value, known.element-state-2.value, known.element-state-3.value, known.element-state-4.value, known.element-state-5.value, known.element-state-6.value, known.element-state-7.value, known.element-state-8.value ] =
+    eight old _ _ _ _ _ _ _ _ known.ranges.state-length
+      known.element-state.is known.element-state-2.is known.element-state-3.is known.element-state-4.is known.element-state-5.is known.element-state-6.is known.element-state-7.is known.element-state-8.is in
+  let r80 : known.loop-r.r ≡ 80 = omega (known.loop-r-test.is, known.loop-r.invariant.0) in
+  let final : [ known.loop-r.a, known.loop-r.b, known.loop-r.c, known.loop-r.d, known.loop-r.e, known.loop-r.f, known.loop-r.g, known.loop-r.h ] ≡ rounds 80 known.schedule-w.result old =
+    subst (λ n. [ known.loop-r.a, known.loop-r.b, known.loop-r.c, known.loop-r.d, known.loop-r.e, known.loop-r.f, known.loop-r.g, known.loop-r.h ] ≡ rounds n known.schedule-w.result old) r80 known.loop-r.invariant.1 in
+  let cmp : compress old block ≡ [ add64 known.element-state.value known.loop-r.a, add64 known.element-state-2.value known.loop-r.b, add64 known.element-state-3.value known.loop-r.c, add64 known.element-state-4.value known.loop-r.d, add64 known.element-state-5.value known.loop-r.e, add64 known.element-state-6.value known.loop-r.f, add64 known.element-state-7.value known.loop-r.g, add64 known.element-state-8.value known.loop-r.h ] =
+    compress_eq old block
+    ∙ ap (λ s. add_words old (rounds 80 s old)) (sym known.schedule-w.ensures.value)
+    ∙ ap (add_words old) (sym final)
+    ∙ ap (λ o. add_words o [ known.loop-r.a, known.loop-r.b, known.loop-r.c, known.loop-r.d, known.loop-r.e, known.loop-r.f, known.loop-r.g, known.loop-r.h ]) all in
+  let q1 : Some known.element-state-2.value ≡ Some known.element-state-9.value =
+    subst (λ o. get_elem? (set (o) 0 known.wrapping_add-state.result) 1 ≡ Some known.element-state-9.value) all known.element-state-9.is in
+  let q2 : Some known.element-state-3.value ≡ Some known.element-state-10.value =
+    subst (λ o. get_elem? (set (set (o) 0 known.wrapping_add-state.result) 1 known.wrapping_add-state-2.result) 2 ≡ Some known.element-state-10.value) all known.element-state-10.is in
+  let q3 : Some known.element-state-4.value ≡ Some known.element-state-11.value =
+    subst (λ o. get_elem? (set (set (set (o) 0 known.wrapping_add-state.result) 1 known.wrapping_add-state-2.result) 2 known.wrapping_add-state-3.result) 3 ≡ Some known.element-state-11.value) all known.element-state-11.is in
+  let q4 : Some known.element-state-5.value ≡ Some known.element-state-12.value =
+    subst (λ o. get_elem? (set (set (set (set (o) 0 known.wrapping_add-state.result) 1 known.wrapping_add-state-2.result) 2 known.wrapping_add-state-3.result) 3 known.wrapping_add-state-4.result) 4 ≡ Some known.element-state-12.value) all known.element-state-12.is in
+  let q5 : Some known.element-state-6.value ≡ Some known.element-state-13.value =
+    subst (λ o. get_elem? (set (set (set (set (set (o) 0 known.wrapping_add-state.result) 1 known.wrapping_add-state-2.result) 2 known.wrapping_add-state-3.result) 3 known.wrapping_add-state-4.result) 4 known.wrapping_add-state-5.result) 5 ≡ Some known.element-state-13.value) all known.element-state-13.is in
+  let q6 : Some known.element-state-7.value ≡ Some known.element-state-14.value =
+    subst (λ o. get_elem? (set (set (set (set (set (set (o) 0 known.wrapping_add-state.result) 1 known.wrapping_add-state-2.result) 2 known.wrapping_add-state-3.result) 3 known.wrapping_add-state-4.result) 4 known.wrapping_add-state-5.result) 5 known.wrapping_add-state-6.result) 6 ≡ Some known.element-state-14.value) all known.element-state-14.is in
+  let q7 : Some known.element-state-8.value ≡ Some known.element-state-15.value =
+    subst (λ o. get_elem? (set (set (set (set (set (set (set (o) 0 known.wrapping_add-state.result) 1 known.wrapping_add-state-2.result) 2 known.wrapping_add-state-3.result) 3 known.wrapping_add-state-4.result) 4 known.wrapping_add-state-5.result) 5 known.wrapping_add-state-6.result) 6 known.wrapping_add-state-7.result) 7 ≡ Some known.element-state-15.value) all known.element-state-15.is in
+  let now : known.args.state.new ≡ [ known.wrapping_add-state.result, known.wrapping_add-state-2.result, known.wrapping_add-state-3.result, known.wrapping_add-state-4.result, known.wrapping_add-state-5.result, known.wrapping_add-state-6.result, known.wrapping_add-state-7.result, known.wrapping_add-state-8.result ] =
+    subst (λ o. known.args.state.new ≡ set (set (set (set (set (set (set (set (o) 0 known.wrapping_add-state.result) 1 known.wrapping_add-state-2.result) 2 known.wrapping_add-state-3.result) 3 known.wrapping_add-state-4.result) 4 known.wrapping_add-state-5.result) 5 known.wrapping_add-state-6.result) 6 known.wrapping_add-state-7.result) 7 known.wrapping_add-state-8.result) all known.end-state in
+  grind only (cmp, now, q1, q2, q3, q4, q5, q6, q7,
+    known.wrapping_add-state.ensures.value, known.wrapping_add-state-2.ensures.value, known.wrapping_add-state-3.ensures.value, known.wrapping_add-state-4.ensures.value, known.wrapping_add-state-5.ensures.value, known.wrapping_add-state-6.ensures.value, known.wrapping_add-state-7.ensures.value, known.wrapping_add-state-8.ensures.value)
+
+pub kernel-impl-KernelSpec-for-Kernel-absorb-loop-i-init {𝓁} : kernel-impl-KernelSpec-for-Kernel-absorb-loop-i-init-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-absorb-loop-i-init known =
+  let bytes : List ℕ = known.args.data.now in
+  let inside : (known.args.from ≤ length bytes) × (known.args.count ≤ length bytes - known.args.from) =
+    (omega (known.if-from-len.is, known.len.ensures.value),
+     omega (known.if-sub-count.is, known.len-else-from-len.ensures.value)) in
+  elim known.if-filled-lt128.branch
+    [ inl way ↦
+        (omega (way.used-is, way.if-filled-lt128.is), inside.0, inside.1, omega,
+         λ m ab. absorbed_same m (m ++ []) _ _ _ _ _ _ (sym (append-nil m)) refl refl (sym way.used-is) ab)
+    | inr way ↦
+        (omega (way.used-is), inside.0, inside.1, omega,
+         λ m ab. absurd (omega (ab.0, way.if-filled-lt128.is)))
+    ]
+
+pub kernel-impl-KernelSpec-for-Kernel-absorb-loop-i-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-absorb-loop-i-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-absorb-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let blk : List ℕ = known.loop-i.block in
+  let st : List ℕ = known.loop-i.state in
+  let x : ℕ = known.element-data.value in
+  let i : ℕ = known.loop-i.i in
+  let used : ℕ = known.loop-i.used in
+  let u_same : known.if-used-ge128.used ≡ used =
+    elim known.if-used-ge128.branch
+      [ inl way ↦ absurd (omega (way.if-used-ge128.is, inv.0))
+      | inr way ↦ way.used-is
+      ] in
+  let wn : take (i + 1) (drop from bytes) ≡ take i (drop from bytes) ++ [ x ] =
+    window_next bytes from i x known.element-data.is in
+  let fed : (m : List ℕ) → (m ++ take i (drop from bytes)) ++ [ x ] ≡ m ++ take known.i.result (drop from bytes) =
+    λ m. append_assoc m (take i (drop from bytes)) [ x ] ∙ ap (λ t. m ++ t) (sym wn)
+      ∙ ap (λ k. m ++ take k (drop from bytes)) (sym known.i.is) in
+  let eb : set blk used x ≡ set blk known.if-used-ge128.used x = ap (λ k. set blk k x) (sym u_same) in
+  let next : known.i.result ≤ known.args.count = omega (known.i.is, known.loop-i-test.is) in
+  elim known.if-used-eq128.branch
+    [ inl way ↦
+        (omega (way.used-is), inv.1, inv.2, next,
+         λ m ab.
+           let full : used + 1 ≡ 128 = omega (way.if-used-eq128.is, known.used.is, u_same) in
+           let step = absorb_full (m ++ take i (drop from bytes)) st blk used x (inv.4 m ab) full
+             known.ranges-loop-i.block-length in
+           let es : compress st (set blk used x) ≡ known.if-used-eq128.state =
+             ap (λ k. compress st (set blk k x)) (sym u_same) ∙ sym way.compress.ensures.value ∙ sym way.state-is in
+           absorbed_same _ _ _ _ _ _ _ _ (fed m) es eb (sym way.used-is) step)
+    | inr way ↦
+        (omega (way.used-is, known.used.is, u_same, inv.0, way.if-used-eq128.is), inv.1, inv.2, next,
+         λ m ab.
+           let small : used + 1 < 128 = omega (way.if-used-eq128.is, known.used.is, u_same, inv.0) in
+           let step = absorb_part (m ++ take i (drop from bytes)) st blk used x (inv.4 m ab) small
+             known.ranges-loop-i.block-length in
+           let eu : used + 1 ≡ known.if-used-eq128.used = omega (way.used-is, known.used.is, u_same) in
+           absorbed_same _ _ _ _ _ _ _ _ (fed m) (sym way.state-is) eb eu step)
+    ]
+
+pub kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-init {𝓁} : kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-init-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-init known =
+  let st0 : List ℕ = known.args.state.old in
+  let blk0 : List ℕ = known.args.block.old in
+  let f : ℕ = known.args.filled in
+  let u0 : ℕ = known.if-filled-lt128.used in
+  let u0eq : u0 ≡ start f =
+    elim known.if-filled-lt128.branch
+      [ inl way ↦ grind (way.used-is, way.if-filled-lt128.is)
+      | inr way ↦ grind (way.used-is, way.if-filled-lt128.is)
+      ] in
+  let inside0 : u0 < length blk0 = omega (known.check_bound.ensures.value, known.ranges.block-length) in
+  let fs = fill_start blk0 u0 inside0 in
+  let e2 : 0 ≡ known.used.result - (start f + 1) = omega (u0eq, known.used.is) in
+  (omega (known.used.is, known.check_bound.ensures.value),
+   omega (u0eq, known.used.is, known.if-used-gt112.is),
+   omega (u0eq, known.used.is),
+   grind only (fs, u0eq, known.used.is, e2))
+
+pub kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-preserved known =
+  let blk0 : List ℕ = known.args.block.old in
+  let f : ℕ = known.args.filled in
+  let inv = known.loop-used.invariant in
+  let blk : List ℕ = known.loop-used.block in
+  let used : ℕ = known.loop-used.used in
+  let inside : used < length blk = omega (known.loop-used-test.is, known.ranges-loop-used.block-length) in
+  let fn = fill_next blk (first blk0 f) used (used - (start f + 1)) inside inv.3 in
+  let e : used - (start f + 1) + 1 ≡ known.used-2.result - (start f + 1) = omega (inv.2, known.used-2.is) in
+  (omega (known.used-2.is, known.loop-used-test.is), inv.1, omega (inv.2, known.used-2.is),
+   grind only (fn, e, known.used-2.is))
+
+pub kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-2-init {𝓁} : kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-2-init-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-2-init known =
+  let st0 : List ℕ = known.args.state.old in
+  let blk0 : List ℕ = known.args.block.old in
+  let f : ℕ = known.args.filled in
+  let u0 : ℕ = known.if-filled-lt128.used in
+  let u0eq : u0 ≡ start f =
+    elim known.if-filled-lt128.branch
+      [ inl way ↦ grind (way.used-is, way.if-filled-lt128.is)
+      | inr way ↦ grind (way.used-is, way.if-filled-lt128.is)
+      ] in
+  let inside0 : u0 < length blk0 = omega (known.check_bound.ensures.value, known.ranges.block-length) in
+  elim known.if-used-gt112.branch
+    [ inl way ↦
+        let li = way.loop-used.invariant in
+        let blk : List ℕ = way.loop-used.block in
+        let full : way.loop-used.used ≡ 128 = omega (way.loop-used-test.is, li.0) in
+        let whole : take way.loop-used.used blk ≡ blk =
+          take_of_length-le blk {i = way.loop-used.used} (omega (full, way.ranges-loop-used.block-length)) in
+        let e : way.loop-used.used - (start f + 1) ≡ 127 - start f = omega (full, li.2) in
+        let st : known.if-used-gt112.state ≡ compress st0 (first blk0 f ++ zeros (127 - start f)) =
+          grind only (way.state-is, way.compress.ensures.value, whole, li.3, e) in
+        let z : take known.if-used-gt112.used known.if-used-gt112.block ≡ zeros known.if-used-gt112.used =
+          subst (λ k. take k known.if-used-gt112.block ≡ zeros k) (sym way.used-is) (sym replicate_zero) in
+        (omega way.used-is, λ small. absurd (omega (small, li.1)), λ large. (st, z))
+    | inr way ↦
+        let fs = fill_start blk0 u0 inside0 in
+        let e2 : 0 ≡ known.used.result - (start f + 1) = omega (u0eq, known.used.is) in
+        (omega (way.used-is, way.if-used-gt112.is),
+         λ small. (way.state-is, omega (way.used-is, known.used.is, u0eq),
+           grind only (fs, u0eq, known.used.is, e2, way.block-is, way.used-is)),
+         λ large. absurd (omega (large, u0eq, known.used.is, way.if-used-gt112.is)))
+    ]
+
+pub kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-2-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-2-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-finish_half-loop-used-2-preserved known =
+  let blk0 : List ℕ = known.args.block.old in
+  let f : ℕ = known.args.filled in
+  let inv = known.loop-used-2.invariant in
+  let blk : List ℕ = known.loop-used-2.block in
+  let used : ℕ = known.loop-used-2.used in
+  let inside : used < length blk = omega (known.loop-used-2-test.is, known.ranges-loop-used-2.block-length) in
+  (omega (known.used-2.is, known.loop-used-2-test.is),
+   λ small.
+     let h = inv.1 small in
+     let fn = fill_next blk (first blk0 f) used (used - (start f + 1)) inside h.2 in
+     let e : used - (start f + 1) + 1 ≡ known.used-2.result - (start f + 1) = omega (h.1, known.used-2.is) in
+     (h.0, omega (h.1, known.used-2.is), grind only (fn, e, known.used-2.is)),
+   λ large.
+     let h = inv.2 large in
+     let fn = fill_next blk [] used used inside h.1 in
+     (h.0, grind only (fn, known.used-2.is)))
+
+pub kernel-impl-KernelSpec-for-Kernel-finish_half-loop-word-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-finish_half-loop-word-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-finish_half-loop-word-preserved known =
+  let inv = known.loop-word.invariant in
+  let out : List ℕ = known.loop-word.out in
+  let w : ℕ = known.loop-word.word in
+  let st : List ℕ = known.borrow-compress-2.new in
+  let x : ℕ = known.element-state.value in
+  let at : ℕ = known.at.result in
+  let inside : at + 8 ≤ length out = omega (known.at.is, known.loop-word-test.is, known.ranges-loop-word.out-length) in
+  let sp = set8_prefix out at (x / 2 ^ 56 % 2 ^ 8) (x / 2 ^ 48 % 2 ^ 8) (x / 2 ^ 40 % 2 ^ 8) (x / 2 ^ 32 % 2 ^ 8) (x / 2 ^ 24 % 2 ^ 8) (x / 2 ^ 16 % 2 ^ 8) (x / 2 ^ 8 % 2 ^ 8) (x % 2 ^ 8) inside in
+  let tn = take_next st w known.element-state.is in
+  let bs = be_words_snoc (take w st) x in
+  let e1 : 8 * known.word.result ≡ at + 8 = omega (known.at.is, known.word.is) in
+  let e0 : 8 * w ≡ at = omega known.at.is in
+  (omega (known.word.is, known.loop-word-test.is), grind only (sp, tn, bs, e1, e0, inv.1, known.word.is))
+
+pub kernel-impl-KernelSpec-for-Kernel-finish_half-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-finish_half-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-finish_half-returns known = λ m ab tot.
+  let st0 : List ℕ = known.args.state.old in
+  let blk0 : List ℕ = known.args.block.old in
+  let f : ℕ = known.args.filled in
+  let total : ℕ = known.args.total in
+  let inv = known.loop-used-2.invariant in
+  let blk2 : List ℕ = known.loop-used-2.block in
+  let u112 : known.loop-used-2.used ≡ 112 = omega (known.loop-used-2-test.is, inv.0) in
+  let fsame : start f ≡ f = grind (ab.0) in
+  let high : ℕ = total / 2 ^ 61 in
+  let low : ℕ = known.wrapping_mul.result in
+  let lov : low ≡ total * 8 % 2 ^ 64 = known.wrapping_mul.ensures.value in
+  let last : List ℕ = known.borrow-store_be64-2.new in
+  let blockis : last ≡ (take 112 blk2 ++ be64 high) ++ be64 low =
+    len_block blk2 known.borrow-store_be64.new last (be64 high) (be64 low) known.ranges-loop-used-2.block-length
+      refl refl known.store_be64.ensures.value known.store_be64-2.ensures.value in
+  let stf : known.borrow-compress-2.new ≡ compress known.if-used-gt112.state last = known.compress-2.ensures.value in
+  let w4 : known.loop-word.word ≡ 4 = omega (known.loop-word-test.is, known.loop-word.invariant.0) in
+  let out : List ℕ = known.loop-word.out in
+  let outis : out ≡ be_words (take 4 known.borrow-compress-2.new) =
+    sym (take_of_length-le out {i = 32} (omega known.ranges-loop-word.out-length))
+    ∙ subst (λ k. take (8 * k) out ≡ be_words (take k known.borrow-compress-2.new)) w4 known.loop-word.invariant.1 in
+  let range : total < 2 ^ 64 = known.ranges.total in
+  let cases : (f < 112) ⊎ (112 ≤ f) = omega in
+  let fin : known.borrow-compress-2.new ≡ final_state m =
+    elim cases
+      [ inl small ↦
+          let h = inv.1 (omega (small, fsame)) in
+          let e : known.loop-used-2.used - (start f + 1) ≡ 111 - f = omega (u112, fsame) in
+          let t112 : take 112 blk2 ≡ (take f blk0 ++ [ 128 ]) ++ zeros (111 - f) = grind only (h.2, u112, fsame, e) in
+          let fsm = finish_small m st0 blk0 f total ab small tot range in
+          grind only (stf, h.0, blockis, t112, lov, fsm)
+      | inr large ↦
+          let h = inv.2 (omega (large, fsame)) in
+          let t112 : take 112 blk2 ≡ zeros 112 = subst (λ k. take k blk2 ≡ zeros k) u112 h.1 in
+          let flg = finish_large m st0 blk0 f total ab large tot range in
+          grind only (stf, h.0, blockis, t112, lov, fsame, flg)
+      ] in
+  outis ∙ ap (λ s. be_words (take 4 s)) fin
+
+pub kernel-impl-KernelSpec-for-Kernel-sha512_half-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-sha512_half-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-sha512_half-returns known = λ fits.
+  let p : List ℕ = known.args.prefix.now in
+  let a : List ℕ = known.args.first.now in
+  let b : List ℕ = known.args.second.now in
+  let ab1 = known.absorb-used.ensures.fed [] (absorbed_nothing {𝓁} (zeros 128)) (omega known.ranges.prefix-length) in
+  let ab2 = known.absorb-used-2.ensures.fed (take 4 p) ab1 (omega known.len.ensures.value) in
+  let ab3 = known.absorb-used-3.ensures.fed (take 4 p ++ take known.len.result a) ab2 (omega known.len-2.ensures.value) in
+  let pw : take 4 p ≡ p = take_of_length-le p {i = 4} (omega known.ranges.prefix-length) in
+  let aw : take known.len.result a ≡ a = take_of_length-le a {i = known.len.result} (omega known.len.ensures.value) in
+  let bw : take known.len-2.result b ≡ b =
+    take_of_length-le b {i = known.len-2.result} (omega known.len-2.ensures.value) in
+  let msg : (take 4 p ++ take known.len.result a) ++ take known.len-2.result b ≡ (p ++ a) ++ b =
+    ap (λ t. (t ++ take known.len.result a) ++ take known.len-2.result b) pw
+    ∙ ap (λ t. (p ++ t) ++ take known.len-2.result b) aw ∙ ap (λ t. (p ++ a) ++ t) bw in
+  let ab = subst (λ mm. Absorbed mm known.borrow-absorb-5.new known.borrow-absorb-6.new known.absorb-used-3.result) msg ab3 in
+  let tot : known.wrapping_add-total.result ≡ length ((p ++ a) ++ b) =
+    omega (known.wrapping_add.ensures.value, known.wrapping_add-total.ensures.value, known.len-3.ensures.value,
+      known.len-4.ensures.value, fits, length-append p a, length-append (p ++ a) b, known.ranges.prefix-length) in
+  known.finish_half.ensures.value ((p ++ a) ++ b) ab tot
+
+pub kernel-impl-KernelSpec-for-Kernel-sha512_half_plain-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-sha512_half_plain-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-sha512_half_plain-returns known =
+  let a : List ℕ = known.args.data.now in
+  let ab1 = known.absorb-used.ensures.fed [] (absorbed_nothing {𝓁} (zeros 128)) (omega known.len.ensures.value) in
+  let aw : take known.len.result a ≡ a = take_of_length-le a {i = known.len.result} (omega known.len.ensures.value) in
+  let ab = subst (λ mm. Absorbed mm known.borrow-absorb.new known.borrow-absorb-2.new known.absorb-used.result) aw ab1 in
+  let tot : known.len-2.result ≡ length a = known.len-2.ensures.value in
+  known.finish_half.ensures.value a ab tot
+
+-- ---- the Merkle verifier and the ledger header
+
+pub kernel-impl-KernelSpec-for-Kernel-is_zero_hash-returns-then-hash-ne0 {𝓁} : kernel-impl-KernelSpec-for-Kernel-is_zero_hash-returns-then-hash-ne0-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-is_zero_hash-returns-then-hash-ne0 known =
+  sym (all_zero_nonzero known.args.hash.now known.loop-i.i known.element-hash.value known.element-hash.is
+    known.if-hash-ne0.is)
+
+pub kernel-impl-KernelSpec-for-Kernel-is_zero_hash-loop-i-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-is_zero_hash-loop-i-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-is_zero_hash-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  (omega (known.i.is, known.loop-i-test.is),
+   subst (λ k. all_zero (take k known.args.hash.now) ≡ true) (sym known.i.is)
+     (all_zero_next known.args.hash.now known.loop-i.i known.element-hash.value known.element-hash.is
+       known.if-hash-ne0.is inv.1))
+
+pub kernel-impl-KernelSpec-for-Kernel-same_hash-loop-i-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-same_hash-loop-i-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-same_hash-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let ta = take_next known.args.a.now known.loop-i.i known.element-a.is in
+  let tb = take_next known.args.b.now known.loop-i.i known.element-b.is in
+  (omega (known.i.is, known.loop-i-test.is), grind only (ta, tb, inv.1, known.if-a-b.is, known.i.is))
+
+pub kernel-impl-KernelSpec-for-Kernel-select_branch-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-select_branch-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-select_branch-returns known =
+  let key : List ℕ = known.args.key.now in
+  let d : ℕ = known.args.depth in
+  let g : get_or key ((d / 2) % 32) 0 ≡ known.element-key.value = got key _ _ known.element-key.is in
+  record { bound = elim known.if-rem-eq0.branch
+     [ inl way ↦ omega (way.value-is, known.byte.is, known.ranges-key.value)
+     | inr way ↦ omega (way.value-is, known.byte.is, known.ranges-key.value)
+     ];
+        value = λ small.
+     let same : (d / 2) % 32 ≡ d / 2 = omega small in
+     elim known.if-rem-eq0.branch
+       [ inl way ↦ grind (g, same, way.value-is, way.if-rem-eq0.is, known.byte.is)
+       | inr way ↦ grind (g, same, way.value-is, way.if-rem-eq0.is, known.byte.is)
+       ] }
+
+pub kernel-impl-KernelSpec-for-Kernel-child_is-returns-then-children-hash {𝓁} : kernel-impl-KernelSpec-for-Kernel-child_is-returns-then-children-hash-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-child_is-returns-then-children-hash known =
+  let c : List ℕ = known.args.children.now in
+  let slot : ℕ = (known.args.branch % 16) * 32 in
+  let i : ℕ = known.loop-i.i in
+  let here : get_elem? (child c (known.args.branch % 16)) i ≡ Some known.element-children.value =
+    at_take (drop slot c) 32 i known.loop-i-test.is ∙ at_shift c slot i
+    ∙ ap (λ k. get_elem? c (k + i)) (sym known.base.is) ∙ known.element-children.is in
+  record { same = λ t. absurd (grind only t);
+        other = λ f. differ_at (child c (known.args.branch % 16)) known.args.hash.now i _ _ here known.element-hash.is
+     known.if-children-hash.is }
+
+pub kernel-impl-KernelSpec-for-Kernel-child_is-loop-i-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-child_is-loop-i-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-child_is-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let ws = window_step known.args.children.now known.base.result known.loop-i.i known.element-children.value
+    known.element-children.is in
+  let th = take_next known.args.hash.now known.loop-i.i known.element-hash.is in
+  (inv.0, omega (known.i.is, known.loop-i-test.is),
+   grind only (ws, th, inv.2, known.if-children-hash.is, known.i.is))
+
+pub kernel-impl-KernelSpec-for-Kernel-copy_hash-loop-k-init {𝓁} : kernel-impl-KernelSpec-for-Kernel-copy_hash-loop-k-init-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-copy_hash-loop-k-init known =
+  (omega, omega (known.if-sub-lt32.is, known.len-else-at-len.ensures.value), known.if-base-gt480.is,
+   put_start known.args.children.old known.args.base, refl)
+
+pub kernel-impl-KernelSpec-for-Kernel-copy_hash-loop-k-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-copy_hash-loop-k-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-copy_hash-loop-k-preserved known =
+  let inv = known.loop-k.invariant in
+  let c0 : List ℕ = known.args.children.old in
+  let base : ℕ = known.args.base in
+  let k : ℕ = known.loop-k.k in
+  let x : ℕ = known.element-data.value in
+  let win : List ℕ = drop known.args.at known.args.data.now in
+  let lw : length (take k win) ≡ k =
+    length-take_of_le k win (omega (length-drop known.args.at known.args.data.now, inv.1, known.loop-k-test.is)) in
+  let pn = put_next c0 (take k win) base k x (omega (inv.2, known.loop-k-test.is, known.ranges.children-length)) lw in
+  let ws = window_step known.args.data.now known.args.at k x known.element-data.is in
+  let ao = any_or known.loop-k.any x (take k win) inv.4 in
+  (omega (known.k.is, known.loop-k-test.is), inv.1, inv.2,
+   grind only (pn, ws, inv.3, known.k.is),
+   grind only (ao, ws, known.any.is, known.k.is))
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_full-loop-i-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_full-loop-i-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_full-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let c : List ℕ = known.loop-i.children in
+  let win : List ℕ = drop from bytes in
+  let b : ℕ = known.loop-i.i * 32 in
+  let inside : (from + b) + 32 ≤ length bytes = omega (inv.1, known.loop-i-test.is) in
+  let slot : b ≤ 480 = omega known.loop-i-test.is in
+  let dd : drop b win ≡ drop (from + b) bytes = drop-drop b from bytes in
+  let copied = known.copy_hash.ensures.copied inside slot in
+  let nonzero = known.copy_hash.ensures.nonzero inside slot in
+  let pp = put_prefix c win b (omega (known.ranges-loop-i.children-length, known.loop-i-test.is))
+    (omega (length-drop from bytes, inv.1, known.loop-i-test.is)) inv.2 in
+  let e : known.i.result * 32 ≡ b + 32 = omega known.i.is in
+  let hit : known.copy_hash.result ≡ not (all_zero (take 32 (drop b win))) =
+    nonzero ∙ ap (λ t. not (all_zero (take 32 t))) (sym dd) in
+  let way : ((known.copy_hash.result ≡ true) × (known.if-copy_hash.any ≡ true))
+      ⊎ ((known.copy_hash.result ≡ false) × (known.if-copy_hash.any ≡ known.loop-i.any)) =
+    elim known.if-copy_hash.branch
+      [ inl w ↦ inl (w.if-copy_hash.is, w.any-is)
+      | inr w ↦ inr (w.if-copy_hash.is, w.any-is)
+      ] in
+  let an = any_next win b known.loop-i.any known.copy_hash.result known.if-copy_hash.any inv.3 hit way in
+  (omega (known.i.is, known.loop-i-test.is), inv.1, grind only (pp, copied, dd, e), grind only (an, e))
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_full-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_full-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_full-returns known =
+  let inv = known.loop-i.invariant in
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let c : List ℕ = known.loop-i.children in
+  let win : List ℕ = drop from bytes in
+  let e : known.loop-i.i * 32 ≡ 512 = omega (known.loop-i-test.is, inv.0) in
+  let pre : take 512 c ≡ take 512 win = grind only (inv.2, e) in
+  let anyis : known.loop-i.any ≡ not (all_zero (take 512 win)) = grind only (inv.3, e) in
+  let whole : take 512 c ≡ c = take_of_length-le c {i = 512} (omega known.ranges-loop-i.children-length) in
+  let lw : length (take 512 win) ≡ 512 = length-take_of_le 512 win (omega (length-drop from bytes, inv.1)) in
+  let out : Some (take 512 win) ≡ Some known.args.children.new = grind only (pre, whole, known.end-children) in
+  record { hit = λ inside t. full_hit (take 512 win) lw (grind (anyis, t)) ∙ out;
+        miss = λ inside f. full_miss (take 512 win) (grind (anyis, f)) }
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-z-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-z-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-z-preserved known =
+  let inv = known.loop-z.invariant in
+  let fn = fill_next known.loop-z.children [] known.loop-z.z known.loop-z.z
+    (omega (known.loop-z-test.is, known.ranges-loop-z.children-length)) inv.1 in
+  (omega (known.z.is, known.loop-z-test.is), grind only (fn, known.z.is))
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-entry-init {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-entry-init-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-entry-init known =
+  let inv = known.loop-z.invariant in
+  let c : List ℕ = known.loop-z.children in
+  let z512 : known.loop-z.z ≡ 512 = omega (known.loop-z-test.is, inv.0) in
+  let cz : c ≡ replicate 512 0 =
+    sym (take_of_length-le c {i = 512} (omega known.ranges-loop-z.children-length))
+    ∙ subst (λ k. take k c ≡ replicate k 0) z512 inv.1 in
+  let e : known.count.result - 0 ≡ known.count.result = omega in
+  (omega, grind only (cz, e))
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-then-branch-next_branch {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-then-branch-next_branch-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-then-branch-next_branch known =
+  let inv = known.loop-entry.invariant in
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let bl : ℕ = known.args.body_len in
+  let e : ℕ = known.loop-entry.entry in
+  let c : List ℕ = known.loop-entry.children in
+  let nb : ℕ = known.loop-entry.next_branch in
+  let count : ℕ = known.count.result in
+  let body : List ℕ = take bl (drop from bytes) in
+  let rows : List ℕ = drop (e * 33) body in
+  let inside : from + bl ≤ length bytes =
+    omega (known.if-sub-body_len.is, known.len-else-from-len.ensures.value, known.sub.passed) in
+  let lb : length body ≡ bl = length-take_of_le bl (drop from bytes) (omega (length-drop from bytes, inside)) in
+  let comp : compressed body ≡ entries count body 0 (replicate 512 0) =
+    compressed_is body bl count lb (omega known.if-body_len-eq0.is) known.if-rem-ne0.is
+      (omega known.if-body_len-mul.is) known.count.is in
+  let fits : e * 33 + 33 ≤ bl = omega (known.loop-entry-test.is, known.count.is, known.if-rem-ne0.is) in
+  let parts = entry_parts bytes from bl e inside fits in
+  let br : ℕ = known.branch.result in
+  let gb : get_or rows 32 0 ≡ br =
+    parts.0
+    ∙ got bytes (from + e * 33 + 32) _
+        (subst (λ k. get_elem? bytes (k + 32) ≡ Some known.element-data.value) known.at.is known.element-data.is)
+    ∙ sym known.branch.is in
+  let k : ℕ = count - e - 1 in
+  let ek : count - e ≡ k + 1 = omega known.loop-entry-test.is in
+  let bad : (16 ≤ get_or rows 32 0) ⊎ (get_or rows 32 0 < nb) =
+    elim known.after-if-branch-ge16-2.branch
+      [ inl way ↦ inl (omega (gb, way.if-branch-ge16.is))
+      | inr way ↦ inr (omega (gb, way.if-branch-next_branch.is))
+      ] in
+  let none : entries (k + 1) rows nb c ≡ None = entries_bad_branch k rows nb c bad in
+  let total : entries count body 0 (replicate 512 0) ≡ None =
+    sym inv.1 ∙ ap (λ n. entries n rows nb c) ek ∙ none in
+  record { hit = λ ins t. absurd (grind only t);
+        miss = λ ins f. comp ∙ total }
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-then-not-copy_hash {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-then-not-copy_hash-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-then-not-copy_hash known =
+  let inv = known.loop-entry.invariant in
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let bl : ℕ = known.args.body_len in
+  let e : ℕ = known.loop-entry.entry in
+  let c : List ℕ = known.loop-entry.children in
+  let nb : ℕ = known.loop-entry.next_branch in
+  let count : ℕ = known.count.result in
+  let body : List ℕ = take bl (drop from bytes) in
+  let rows : List ℕ = drop (e * 33) body in
+  let inside : from + bl ≤ length bytes =
+    omega (known.if-sub-body_len.is, known.len-else-from-len.ensures.value, known.sub.passed) in
+  let lb : length body ≡ bl = length-take_of_le bl (drop from bytes) (omega (length-drop from bytes, inside)) in
+  let comp : compressed body ≡ entries count body 0 (replicate 512 0) =
+    compressed_is body bl count lb (omega known.if-body_len-eq0.is) known.if-rem-ne0.is
+      (omega known.if-body_len-mul.is) known.count.is in
+  let fits : e * 33 + 33 ≤ bl = omega (known.loop-entry-test.is, known.count.is, known.if-rem-ne0.is) in
+  let parts = entry_parts bytes from bl e inside fits in
+  let br : ℕ = known.branch.result in
+  let gb : get_or rows 32 0 ≡ br =
+    parts.0
+    ∙ got bytes (from + e * 33 + 32) _
+        (subst (λ k. get_elem? bytes (k + 32) ≡ Some known.element-data.value) known.at.is known.element-data.is)
+    ∙ sym known.branch.is in
+  let k : ℕ = count - e - 1 in
+  let ek : count - e ≡ k + 1 = omega known.loop-entry-test.is in
+  let hashis : take 32 rows ≡ take 32 (drop known.at.result bytes) =
+    parts.1 ∙ ap (λ j. take 32 (drop j bytes)) (sym known.at.is) in
+  let at32 : known.at.result + 32 ≤ length bytes = omega (known.at.is, inside, fits) in
+  let slot : br * 32 ≤ 480 = omega known.if-branch-ge16.is in
+  let copied = known.copy_hash.ensures.copied at32 slot in
+  let nonzero = known.copy_hash.ensures.nonzero at32 slot in
+  let z : all_zero (take 32 rows) ≡ true = grind (nonzero, known.if-not-copy_hash.is, hashis) in
+  let none : entries (k + 1) rows nb c ≡ None = entries_zero_hash k rows nb c z in
+  let total : entries count body 0 (replicate 512 0) ≡ None =
+    sym inv.1 ∙ ap (λ n. entries n rows nb c) ek ∙ none in
+  record { hit = λ ins t. absurd (grind only t);
+        miss = λ ins f. comp ∙ total }
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-entry-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-entry-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_compressed-loop-entry-preserved known =
+  let inv = known.loop-entry.invariant in
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let bl : ℕ = known.args.body_len in
+  let e : ℕ = known.loop-entry.entry in
+  let c : List ℕ = known.loop-entry.children in
+  let nb : ℕ = known.loop-entry.next_branch in
+  let count : ℕ = known.count.result in
+  let body : List ℕ = take bl (drop from bytes) in
+  let rows : List ℕ = drop (e * 33) body in
+  let inside : from + bl ≤ length bytes =
+    omega (known.if-sub-body_len.is, known.len-else-from-len.ensures.value, known.sub.passed) in
+  let lb : length body ≡ bl = length-take_of_le bl (drop from bytes) (omega (length-drop from bytes, inside)) in
+  let comp : compressed body ≡ entries count body 0 (replicate 512 0) =
+    compressed_is body bl count lb (omega known.if-body_len-eq0.is) known.if-rem-ne0.is
+      (omega known.if-body_len-mul.is) known.count.is in
+  let fits : e * 33 + 33 ≤ bl = omega (known.loop-entry-test.is, known.count.is, known.if-rem-ne0.is) in
+  let parts = entry_parts bytes from bl e inside fits in
+  let br : ℕ = known.branch.result in
+  let gb : get_or rows 32 0 ≡ br =
+    parts.0
+    ∙ got bytes (from + e * 33 + 32) _
+        (subst (λ k. get_elem? bytes (k + 32) ≡ Some known.element-data.value) known.at.is known.element-data.is)
+    ∙ sym known.branch.is in
+  let k : ℕ = count - e - 1 in
+  let ek : count - e ≡ k + 1 = omega known.loop-entry-test.is in
+  let hashis : take 32 rows ≡ take 32 (drop known.at.result bytes) =
+    parts.1 ∙ ap (λ j. take 32 (drop j bytes)) (sym known.at.is) in
+  let at32 : known.at.result + 32 ≤ length bytes = omega (known.at.is, inside, fits) in
+  let slot : br * 32 ≤ 480 = omega known.if-branch-ge16.is in
+  let copied = known.copy_hash.ensures.copied at32 slot in
+  let nonzero = known.copy_hash.ensures.nonzero at32 slot in
+  let nz : all_zero (take 32 rows) ≡ false = grind (nonzero, known.if-not-copy_hash.is, hashis) in
+  let step = entries_step k rows nb c (omega (gb, known.if-branch-ge16.is))
+    (omega (gb, known.if-branch-next_branch.is)) nz in
+  let en : count - known.entry.result ≡ k = omega (known.entry.is, known.loop-entry-test.is) in
+  (omega (known.entry.is, known.loop-entry-test.is),
+   grind only (step, ek, en, gb, hashis, copied, parts.2, known.entry.is, inv.1))
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_compressed-returns known =
+  let inv = known.loop-entry.invariant in
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let bl : ℕ = known.args.body_len in
+  let e : ℕ = known.loop-entry.entry in
+  let c : List ℕ = known.loop-entry.children in
+  let nb : ℕ = known.loop-entry.next_branch in
+  let count : ℕ = known.count.result in
+  let body : List ℕ = take bl (drop from bytes) in
+  let rows : List ℕ = drop (e * 33) body in
+  let inside : from + bl ≤ length bytes =
+    omega (known.if-sub-body_len.is, known.len-else-from-len.ensures.value, known.sub.passed) in
+  let lb : length body ≡ bl = length-take_of_le bl (drop from bytes) (omega (length-drop from bytes, inside)) in
+  let comp : compressed body ≡ entries count body 0 (replicate 512 0) =
+    compressed_is body bl count lb (omega known.if-body_len-eq0.is) known.if-rem-ne0.is
+      (omega known.if-body_len-mul.is) known.count.is in
+  let z0 : count - e ≡ 0 = omega (known.loop-entry-test.is, inv.0) in
+  let total : entries count body 0 (replicate 512 0) ≡ Some c =
+    sym inv.1 ∙ ap (λ n. entries n rows nb c) z0 ∙ entries_zero rows nb c in
+  let out : Some c ≡ Some known.args.children.new = grind only known.end-children in
+  record { hit = λ ins t. comp ∙ total ∙ out;
+        miss = λ ins f. absurd (grind only f) }
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-body_len-ne512 {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-body_len-ne512-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-body_len-ne512 known =
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let len : ℕ = known.args.len in
+  let t : ℕ = known.element-data.value in
+  let inside : from + len ≤ length bytes =
+    omega (known.if-sub-len.is, known.len-else-from-len.ensures.value, known.sub.passed) in
+  let np = node_parts bytes from len t known.if-len-lt1.is inside
+    (subst (λ k. get_elem? bytes (from + k) ≡ Some t) known.body_len.is known.element-data.is) in
+  let wire : List ℕ = take len (drop from bytes) in
+  let lb : length (take (len - 1) wire) ≡ len - 1 = length-take_of_le (len - 1) wire (omega np.0) in
+  let wrong : length (take (len - 1) wire) ≢ 512 =
+    λ same. known.if-body_len-ne512.is (omega (same, lb, known.body_len.is)) in
+  record { hit = λ ins tr. absurd (grind only tr);
+        miss = λ ins f. decode_is_full wire len np.0 known.if-len-lt1.is (np.1 ∙ known.if-wire_type-eq2.is)
+     ∙ full_wrong_length (take (len - 1) wire) wrong }
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-wire_type-eq2 {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-wire_type-eq2-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-wire_type-eq2 known =
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let len : ℕ = known.args.len in
+  let t : ℕ = known.element-data.value in
+  let inside : from + len ≤ length bytes =
+    omega (known.if-sub-len.is, known.len-else-from-len.ensures.value, known.sub.passed) in
+  let np = node_parts bytes from len t known.if-len-lt1.is inside
+    (subst (λ k. get_elem? bytes (from + k) ≡ Some t) known.body_len.is known.element-data.is) in
+  let wire : List ℕ = take len (drop from bytes) in
+  let bl512 : len - 1 ≡ 512 = omega (known.if-body_len-ne512.is, known.body_len.is) in
+  let asfull : decode_inner wire ≡ full (take 512 (drop from bytes)) =
+    decode_is_full wire len np.0 known.if-len-lt1.is (np.1 ∙ known.if-wire_type-eq2.is)
+    ∙ ap full np.2 ∙ ap (λ k. full (take k (drop from bytes))) bl512 in
+  record { hit = λ ins tr. asfull ∙ known.decode_full.ensures.hit (omega (ins, bl512)) tr;
+        miss = λ ins f. asfull ∙ known.decode_full.ensures.miss (omega (ins, bl512)) f }
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-wire_type-eq3 {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-wire_type-eq3-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-then-wire_type-eq3 known =
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let len : ℕ = known.args.len in
+  let t : ℕ = known.element-data.value in
+  let inside : from + len ≤ length bytes =
+    omega (known.if-sub-len.is, known.len-else-from-len.ensures.value, known.sub.passed) in
+  let np = node_parts bytes from len t known.if-len-lt1.is inside
+    (subst (λ k. get_elem? bytes (from + k) ≡ Some t) known.body_len.is known.element-data.is) in
+  let wire : List ℕ = take len (drop from bytes) in
+  let ascomp : decode_inner wire ≡ compressed (take known.body_len.result (drop from bytes)) =
+    decode_is_compressed wire len np.0 known.if-len-lt1.is (np.1 ∙ known.if-wire_type-eq3.is)
+    ∙ ap compressed np.2 ∙ ap (λ k. compressed (take k (drop from bytes))) (sym known.body_len.is) in
+  record { hit = λ ins tr. ascomp ∙ known.decode_compressed.ensures.hit (omega (ins, known.body_len.is)) tr;
+        miss = λ ins f. ascomp ∙ known.decode_compressed.ensures.miss (omega (ins, known.body_len.is)) f }
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_inner-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_inner-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_inner-returns known =
+  let bytes : List ℕ = known.args.data.now in
+  let from : ℕ = known.args.from in
+  let len : ℕ = known.args.len in
+  let t : ℕ = known.element-data.value in
+  let inside : from + len ≤ length bytes =
+    omega (known.if-sub-len.is, known.len-else-from-len.ensures.value, known.sub.passed) in
+  let np = node_parts bytes from len t known.if-len-lt1.is inside
+    (subst (λ k. get_elem? bytes (from + k) ≡ Some t) known.body_len.is known.element-data.is) in
+  let wire : List ℕ = take len (drop from bytes) in
+  record { hit = λ ins tr. absurd (grind only tr);
+        miss = λ ins f. decode_other wire len t np.0 np.1 known.if-wire_type-eq2.is known.if-wire_type-eq3.is }
+
+pub kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-sub-lt2 {𝓁} : kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-sub-lt2-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-sub-lt2 known =
+  let inv = known.loop-pos.invariant in
+  let nodes : List ℕ = known.args.nodes.now in
+  let at : ℕ = known.loop-pos.pos in
+  let count : ℕ = known.loop-pos.count in
+  let left : List ℕ = drop at nodes in
+  let more : 1 ≤ length left = omega (length-drop at nodes, known.loop-pos-test.is, known.len.ensures.value) in
+  let bad : frame_ok left ≡ false = frame_short nodes at (omega (known.if-sub-lt2.is, known.len-2.ensures.value)) in
+  let dead : (n : ℕ) → framed n left ≡ false = λ n. framed_bad n left more bad in
+  let none : (c : ℕ) → framed c nodes ≡ false =
+    λ c.
+      let cases : (c < count) ⊎ (count ≤ c) = omega in
+      elim cases
+        [ inl low ↦ inv.2 c low
+        | inr high ↦
+            let sum : count + (c - count) ≡ c = omega high in
+            subst (λ k. framed k nodes ≡ false) sum (inv.3 (c - count) ∙ dead (c - count))
+        ] in
+  record { some = λ c eq. absurd (grind only eq);
+        none = λ eq c le. none c }
+
+pub kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-sub-len {𝓁} : kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-sub-len-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-sub-len known =
+  let inv = known.loop-pos.invariant in
+  let nodes : List ℕ = known.args.nodes.now in
+  let at : ℕ = known.loop-pos.pos in
+  let count : ℕ = known.loop-pos.count in
+  let left : List ℕ = drop at nodes in
+  let more : 1 ≤ length left = omega (length-drop at nodes, known.loop-pos-test.is, known.len.ensures.value) in
+  let size : ℕ = known.len-3.result in
+  let fl : frame_len left ≡ size =
+    frame_len_at nodes at _ _ known.element-nodes.is known.element-nodes-2.is ∙ sym known.len-3.is in
+  let bad : frame_ok left ≡ false =
+    frame_long nodes at size fl (omega (known.if-sub-len.is, known.pos.is, known.len-3-2.ensures.value)) in
+  let dead : (n : ℕ) → framed n left ≡ false = λ n. framed_bad n left more bad in
+  let none : (c : ℕ) → framed c nodes ≡ false =
+    λ c.
+      let cases : (c < count) ⊎ (count ≤ c) = omega in
+      elim cases
+        [ inl low ↦ inv.2 c low
+        | inr high ↦
+            let sum : count + (c - count) ≡ c = omega high in
+            subst (λ k. framed k nodes ≡ false) sum (inv.3 (c - count) ∙ dead (c - count))
+        ] in
+  record { some = λ c eq. absurd (grind only eq);
+        none = λ eq c le. none c }
+
+pub kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-count-ge64 {𝓁} : kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-count-ge64-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-then-count-ge64 known =
+  let inv = known.loop-pos.invariant in
+  let nodes : List ℕ = known.args.nodes.now in
+  let at : ℕ = known.loop-pos.pos in
+  let count : ℕ = known.loop-pos.count in
+  let left : List ℕ = drop at nodes in
+  let more : 1 ≤ length left = omega (length-drop at nodes, known.loop-pos-test.is, known.len.ensures.value) in
+  let dead0 : framed 0 left ≡ false = framed_zero left ∙ grind (more) in
+  record { some = λ c eq. absurd (grind only eq);
+        none = λ eq c le.
+     let cases : (c < count) ⊎ (count + 0 ≡ c) = omega (le, known.if-count-ge64.is, inv.1) in
+     elim cases
+       [ inl low ↦ inv.2 c low
+       | inr same ↦ subst (λ k. framed k nodes ≡ false) same (inv.3 0 ∙ dead0)
+       ] }
+
+pub kernel-impl-KernelSpec-for-Kernel-count_nodes-loop-pos-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-count_nodes-loop-pos-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-count_nodes-loop-pos-preserved known =
+  let inv = known.loop-pos.invariant in
+  let nodes : List ℕ = known.args.nodes.now in
+  let at : ℕ = known.loop-pos.pos in
+  let count : ℕ = known.loop-pos.count in
+  let left : List ℕ = drop at nodes in
+  let more : 1 ≤ length left = omega (length-drop at nodes, known.loop-pos-test.is, known.len.ensures.value) in
+  let size : ℕ = known.len-3.result in
+  let fl : frame_len left ≡ size =
+    frame_len_at nodes at _ _ known.element-nodes.is known.element-nodes-2.is ∙ sym known.len-3.is in
+  let fits : at + 2 + size ≤ length nodes =
+    omega (known.if-sub-len.is, known.pos.is, known.len-3-2.ensures.value, known.sub-2.passed) in
+  let fo : frame_ok left ≡ true = frame_fits nodes at size fl fits in
+  let moved : at + 2 + size ≡ known.pos-2.result = omega (known.pos-2.is, known.pos.is) in
+  let rs : rest left ≡ drop known.pos-2.result nodes = rest_is nodes at size fl ∙ ap (λ k. drop k nodes) moved in
+  let dead0 : framed 0 left ≡ false = framed_zero left ∙ grind (more) in
+  (omega (moved, fits), omega (known.count.is, known.if-count-ge64.is),
+   λ c low.
+     let cases : (c < count) ⊎ (count + 0 ≡ c) = omega (low, known.count.is) in
+     elim cases
+       [ inl l ↦ inv.2 c l
+       | inr same ↦ subst (λ k. framed k nodes ≡ false) same (inv.3 0 ∙ dead0)
+       ],
+   λ n.
+     let sum : known.count.result + n ≡ count + (n + 1) = omega known.count.is in
+     ap (λ k. framed k nodes) sum ∙ inv.3 (n + 1) ∙ framed_next n left
+     ∙ and_left (frame_ok left) (framed n (rest left)) fo ∙ ap (λ r. framed n r) rs)
+
+pub kernel-impl-KernelSpec-for-Kernel-count_nodes-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-count_nodes-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-count_nodes-returns known =
+  let inv = known.loop-pos.invariant in
+  let nodes : List ℕ = known.args.nodes.now in
+  let at : ℕ = known.loop-pos.pos in
+  let count : ℕ = known.loop-pos.count in
+  let left : List ℕ = drop at nodes in
+  let empty : length left ≡ 0 = omega (length-drop at nodes, known.loop-pos-test.is, known.len.ensures.value) in
+  let sum : count ≡ count + 0 = omega in
+  let all : framed count nodes ≡ true =
+    ap (λ k. framed k nodes) sum ∙ inv.3 0 ∙ framed_zero left ∙ grind (empty) in
+  record { some = λ c eq.
+     let same : count ≡ c = grind only eq in
+     (subst (λ k. framed k nodes ≡ true) same all, omega (same, inv.1));
+        none = λ eq. absurd (grind only eq) }
+
+pub kernel-impl-KernelSpec-for-Kernel-climb-returns-then-sub-lt2 {𝓁} : kernel-impl-KernelSpec-for-Kernel-climb-returns-then-sub-lt2-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-climb-returns-then-sub-lt2 known =
+  let inv = known.loop-index.invariant in
+  let key : List ℕ = known.args.key.now in
+  let leaf : List ℕ = known.args.leaf_hash.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let count : ℕ = known.args.count in
+  let run : List ℕ = known.loop-index.running in
+  let at : ℕ = known.loop-index.pos in
+  let left : List ℕ = drop at nodes in
+  let m : ℕ = count - 1 - known.loop-index.index in
+  let em : count - known.loop-index.index ≡ m + 1 = omega known.loop-index-test.is in
+  let stop : linked key m run left ≡ false → count ≤ 64 → climb count key leaf nodes ≡ None =
+    λ fails small. sym (inv.2 small) ∙ ap (λ k. climb k key run left) em ∙ climb_stop m key run left fails in
+  let short : length nodes - at < 2 =
+    elim known.after-if-len-pos-2.branch
+      [ inl way ↦ omega (way.if-len-pos.is, known.len.ensures.value)
+      | inr way ↦ omega (way.if-sub-lt2.is, way.len-else-len-pos.ensures.value)
+      ] in
+  record { top = λ h eq small. absurd (grind only eq);
+        fail = λ e eq small. stop (unlinked_frame key m run left (frame_short nodes at short)) small }
+
+pub kernel-impl-KernelSpec-for-Kernel-climb-returns-then-sub-len {𝓁} : kernel-impl-KernelSpec-for-Kernel-climb-returns-then-sub-len-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-climb-returns-then-sub-len known =
+  let inv = known.loop-index.invariant in
+  let key : List ℕ = known.args.key.now in
+  let leaf : List ℕ = known.args.leaf_hash.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let count : ℕ = known.args.count in
+  let run : List ℕ = known.loop-index.running in
+  let at : ℕ = known.loop-index.pos in
+  let left : List ℕ = drop at nodes in
+  let m : ℕ = count - 1 - known.loop-index.index in
+  let em : count - known.loop-index.index ≡ m + 1 = omega known.loop-index-test.is in
+  let stop : linked key m run left ≡ false → count ≤ 64 → climb count key leaf nodes ≡ None =
+    λ fails small. sym (inv.2 small) ∙ ap (λ k. climb k key run left) em ∙ climb_stop m key run left fails in
+  let size : ℕ = known.len-2.result in
+  let fl : frame_len left ≡ size =
+    frame_len_at nodes at _ _ known.element-proof_nodes.is known.element-proof_nodes-2.is ∙ sym known.len-2.is in
+  let long : length nodes - (at + 2) < size =
+    omega (known.if-sub-len.is, known.start.is, known.len-2-2.ensures.value) in
+  record { top = λ h eq small. absurd (grind only eq);
+        fail = λ e eq small. stop (unlinked_frame key m run left (frame_long nodes at size fl long)) small }
+
+pub kernel-impl-KernelSpec-for-Kernel-climb-returns-then-is_zero_hash {𝓁} : kernel-impl-KernelSpec-for-Kernel-climb-returns-then-is_zero_hash-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-climb-returns-then-is_zero_hash known =
+  let inv = known.loop-index.invariant in
+  let key : List ℕ = known.args.key.now in
+  let leaf : List ℕ = known.args.leaf_hash.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let count : ℕ = known.args.count in
+  let run : List ℕ = known.loop-index.running in
+  let at : ℕ = known.loop-index.pos in
+  let left : List ℕ = drop at nodes in
+  let m : ℕ = count - 1 - known.loop-index.index in
+  let em : count - known.loop-index.index ≡ m + 1 = omega known.loop-index-test.is in
+  let stop : linked key m run left ≡ false → count ≤ 64 → climb count key leaf nodes ≡ None =
+    λ fails small. sym (inv.2 small) ∙ ap (λ k. climb k key run left) em ∙ climb_stop m key run left fails in
+  record { top = λ h eq small. absurd (grind only eq);
+        fail = λ e eq small.
+     stop (unlinked_zero key m run left (sym known.is_zero_hash.ensures.value ∙ known.if-is_zero_hash.is)) small }
+
+pub kernel-impl-KernelSpec-for-Kernel-climb-returns-then-not-decode_inner {𝓁} : kernel-impl-KernelSpec-for-Kernel-climb-returns-then-not-decode_inner-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-climb-returns-then-not-decode_inner known =
+  let inv = known.loop-index.invariant in
+  let key : List ℕ = known.args.key.now in
+  let leaf : List ℕ = known.args.leaf_hash.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let count : ℕ = known.args.count in
+  let run : List ℕ = known.loop-index.running in
+  let at : ℕ = known.loop-index.pos in
+  let left : List ℕ = drop at nodes in
+  let m : ℕ = count - 1 - known.loop-index.index in
+  let em : count - known.loop-index.index ≡ m + 1 = omega known.loop-index-test.is in
+  let stop : linked key m run left ≡ false → count ≤ 64 → climb count key leaf nodes ≡ None =
+    λ fails small. sym (inv.2 small) ∙ ap (λ k. climb k key run left) em ∙ climb_stop m key run left fails in
+  let size : ℕ = known.len-2.result in
+  let fl : frame_len left ≡ size =
+    frame_len_at nodes at _ _ known.element-proof_nodes.is known.element-proof_nodes-2.is ∙ sym known.len-2.is in
+  let fits : at + 2 + size ≤ length nodes =
+    omega (known.if-sub-len.is, known.start.is, known.len-2-2.ensures.value, known.sub-2.passed) in
+  let fr : frame left ≡ take size (drop known.start.result nodes) =
+    frame_is nodes at size fl ∙ ap (λ k. take size (drop k nodes)) (sym known.start.is) in
+  let within : known.start.result + size ≤ length nodes = omega (fits, known.start.is) in
+  let dn : node left ≡ None =
+    ap decode_inner fr ∙ known.decode_inner.ensures.miss within known.if-not-decode_inner.is in
+  record { top = λ h eq small. absurd (grind only eq);
+        fail = λ e eq small. stop (unlinked_node key m run left dn) small }
+
+pub kernel-impl-KernelSpec-for-Kernel-climb-returns-then-not-child_is {𝓁} : kernel-impl-KernelSpec-for-Kernel-climb-returns-then-not-child_is-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-climb-returns-then-not-child_is known =
+  let inv = known.loop-index.invariant in
+  let key : List ℕ = known.args.key.now in
+  let leaf : List ℕ = known.args.leaf_hash.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let count : ℕ = known.args.count in
+  let run : List ℕ = known.loop-index.running in
+  let at : ℕ = known.loop-index.pos in
+  let left : List ℕ = drop at nodes in
+  let m : ℕ = count - 1 - known.loop-index.index in
+  let em : count - known.loop-index.index ≡ m + 1 = omega known.loop-index-test.is in
+  let stop : linked key m run left ≡ false → count ≤ 64 → climb count key leaf nodes ≡ None =
+    λ fails small. sym (inv.2 small) ∙ ap (λ k. climb k key run left) em ∙ climb_stop m key run left fails in
+  let size : ℕ = known.len-2.result in
+  let fl : frame_len left ≡ size =
+    frame_len_at nodes at _ _ known.element-proof_nodes.is known.element-proof_nodes-2.is ∙ sym known.len-2.is in
+  let fits : at + 2 + size ≤ length nodes =
+    omega (known.if-sub-len.is, known.start.is, known.len-2-2.ensures.value, known.sub-2.passed) in
+  let fr : frame left ≡ take size (drop known.start.result nodes) =
+    frame_is nodes at size fl ∙ ap (λ k. take size (drop k nodes)) (sym known.start.is) in
+  let within : known.start.result + size ≤ length nodes = omega (fits, known.start.is) in
+  let ch : List ℕ = known.borrow-decode_inner.new in
+  let dn : node left ≡ Some ch =
+    ap decode_inner fr ∙ known.decode_inner.ensures.hit within known.if-not-decode_inner.is in
+  let branch : count ≤ 64 → known.select_branch.result % 16 ≡ nibble key m =
+    λ small.
+      let low : known.select_branch.result % 16 ≡ known.select_branch.result =
+        omega known.select_branch.ensures.bound in
+      low
+      ∙ subst (λ k. known.select_branch.result ≡ nibble key k) known.depth.is
+          (known.select_branch.ensures.value (omega (known.depth.is, small, known.loop-index-test.is))) in
+  record { top = λ h eq small. absurd (grind only eq);
+        fail = λ e eq small.
+     let ne : child ch (nibble key m) ≢ run =
+       subst (λ k. child ch k ≢ run) (branch small) (known.child_is.ensures.other known.if-not-child_is.is) in
+     stop (unlinked_child key m run left ch dn ne) small }
+
+pub kernel-impl-KernelSpec-for-Kernel-climb-loop-index-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-climb-loop-index-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-climb-loop-index-preserved known =
+  let inv = known.loop-index.invariant in
+  let key : List ℕ = known.args.key.now in
+  let leaf : List ℕ = known.args.leaf_hash.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let count : ℕ = known.args.count in
+  let run : List ℕ = known.loop-index.running in
+  let at : ℕ = known.loop-index.pos in
+  let left : List ℕ = drop at nodes in
+  let m : ℕ = count - 1 - known.loop-index.index in
+  let em : count - known.loop-index.index ≡ m + 1 = omega known.loop-index-test.is in
+  let stop : linked key m run left ≡ false → count ≤ 64 → climb count key leaf nodes ≡ None =
+    λ fails small. sym (inv.2 small) ∙ ap (λ k. climb k key run left) em ∙ climb_stop m key run left fails in
+  let size : ℕ = known.len-2.result in
+  let fl : frame_len left ≡ size =
+    frame_len_at nodes at _ _ known.element-proof_nodes.is known.element-proof_nodes-2.is ∙ sym known.len-2.is in
+  let fits : at + 2 + size ≤ length nodes =
+    omega (known.if-sub-len.is, known.start.is, known.len-2-2.ensures.value, known.sub-2.passed) in
+  let fr : frame left ≡ take size (drop known.start.result nodes) =
+    frame_is nodes at size fl ∙ ap (λ k. take size (drop k nodes)) (sym known.start.is) in
+  let within : known.start.result + size ≤ length nodes = omega (fits, known.start.is) in
+  let ch : List ℕ = known.borrow-decode_inner.new in
+  let dn : node left ≡ Some ch =
+    ap decode_inner fr ∙ known.decode_inner.ensures.hit within known.if-not-decode_inner.is in
+  let branch : count ≤ 64 → known.select_branch.result % 16 ≡ nibble key m =
+    λ small.
+      let low : known.select_branch.result % 16 ≡ known.select_branch.result =
+        omega known.select_branch.ensures.bound in
+      low
+      ∙ subst (λ k. known.select_branch.result ≡ nibble key k) known.depth.is
+          (known.select_branch.ensures.value (omega (known.depth.is, small, known.loop-index-test.is))) in
+  let fo : frame_ok left ≡ true = frame_fits nodes at size fl fits in
+  let nz : all_zero run ≡ false = sym known.is_zero_hash.ensures.value ∙ known.if-is_zero_hash.is in
+  let up : List ℕ = known.sha512_half-running.result in
+  let sh : up ≡ sha512_half (inner_prefix ++ ch) =
+    known.sha512_half-running.ensures.value (omega known.ranges-returned-children.children-length)
+    ∙ ap sha512_half (append-nil (inner_prefix ++ ch)) in
+  let nh : node_hash left ≡ up = node_hash_is left ch dn ∙ sym sh in
+  let moved : at + 2 + size ≡ known.start.result + size = omega known.start.is in
+  let after : List ℕ = drop (known.start.result + size) nodes in
+  let rs : rest left ≡ after = rest_is nodes at size fl ∙ ap (λ k. drop k nodes) moved in
+  let ei : count - known.index.result ≡ m = omega (known.index.is, known.loop-index-test.is) in
+  (omega (known.index.is, known.loop-index-test.is), within,
+   λ small.
+     let same : child ch (nibble key m) ≡ run =
+       subst (λ k. child ch k ≡ run) (branch small) (known.child_is.ensures.same known.if-not-child_is.is) in
+     let lk = linked_all key m run left ch fo nz dn same in
+     ap (λ k. climb k key up after) ei
+     ∙ ap (λ h. climb m key h after) (sym nh)
+     ∙ ap (λ r. climb m key (node_hash left) r) (sym rs)
+     ∙ sym (climb_go m key run left lk)
+     ∙ ap (λ k. climb k key run left) (sym em)
+     ∙ inv.2 small)
+
+pub kernel-impl-KernelSpec-for-Kernel-climb-returns-then-pos-len {𝓁} : kernel-impl-KernelSpec-for-Kernel-climb-returns-then-pos-len-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-climb-returns-then-pos-len known =
+  let inv = known.loop-index.invariant in
+  let key : List ℕ = known.args.key.now in
+  let leaf : List ℕ = known.args.leaf_hash.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let count : ℕ = known.args.count in
+  let run : List ℕ = known.loop-index.running in
+  let at : ℕ = known.loop-index.pos in
+  let left : List ℕ = drop at nodes in
+  let z : count - known.loop-index.index ≡ 0 = omega known.loop-index-test.is in
+  let more : 1 ≤ length left =
+    omega (length-drop at nodes, inv.1, known.if-pos-len.is, known.len-3.ensures.value) in
+  record { top = λ h eq small. absurd (grind only eq);
+        fail = λ e eq small. sym (inv.2 small) ∙ ap (λ k. climb k key run left) z ∙ climb_extra key run left more }
+
+pub kernel-impl-KernelSpec-for-Kernel-climb-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-climb-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-climb-returns known =
+  let inv = known.loop-index.invariant in
+  let key : List ℕ = known.args.key.now in
+  let leaf : List ℕ = known.args.leaf_hash.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let count : ℕ = known.args.count in
+  let run : List ℕ = known.loop-index.running in
+  let at : ℕ = known.loop-index.pos in
+  let left : List ℕ = drop at nodes in
+  let z : count - known.loop-index.index ≡ 0 = omega known.loop-index-test.is in
+  let empty : length left ≡ 0 = omega (length-drop at nodes, known.if-pos-len.is, known.len-3.ensures.value) in
+  record { top = λ h eq small.
+     let same : run ≡ h = grind only eq in
+     subst (λ t. climb count key leaf nodes ≡ Some t) same
+       (sym (inv.2 small) ∙ ap (λ k. climb k key run left) z ∙ climb_done key run left empty);
+        fail = λ e eq small. absurd (grind only eq) }
+
+pub kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-in-None {𝓁} : kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-in-None-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-in-None known =
+  let root : List ℕ = known.args.root.now in
+  let key : List ℕ = known.args.key.now in
+  let prefix : List ℕ = known.args.leaf_prefix.now in
+  let leaf : List ℕ = known.args.leaf.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let inc_framed : (d : ℕ) → Included root key prefix leaf nodes d → framed d nodes ≡ true =
+    λ d inc. climb_framed d key _ nodes root inc.4 in
+  record { accept = λ d eq. absurd (grind only eq);
+        refuse = λ e eq d inc.
+     let never : framed d nodes ≡ false = known.count_nodes.ensures.none known.in-None.is d inc.3 in
+     absurd (grind only (never, inc_framed d inc)) }
+
+pub kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-then-count-eq0 {𝓁} : kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-then-count-eq0-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-then-count-eq0 known =
+  let root : List ℕ = known.args.root.now in
+  let key : List ℕ = known.args.key.now in
+  let prefix : List ℕ = known.args.leaf_prefix.now in
+  let leaf : List ℕ = known.args.leaf.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let inc_framed : (d : ℕ) → Included root key prefix leaf nodes d → framed d nodes ≡ true =
+    λ d inc. climb_framed d key _ nodes root inc.4 in
+  let some = known.count_nodes.ensures.some known.in-Some.field-0 known.in-Some.is in
+  record { accept = λ d eq. absurd (grind only eq);
+        refuse = λ e eq d inc.
+     let same : d ≡ known.in-Some.field-0 = framed_unique d known.in-Some.field-0 nodes (inc_framed d inc) some.0 in
+     absurd (omega (same, inc.2, known.if-count-eq0.is)) }
+
+pub kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-verify_inclusion-returns known =
+  let root : List ℕ = known.args.root.now in
+  let key : List ℕ = known.args.key.now in
+  let prefix : List ℕ = known.args.leaf_prefix.now in
+  let leaf : List ℕ = known.args.leaf.now in
+  let nodes : List ℕ = known.args.proof_nodes.now in
+  let inc_framed : (d : ℕ) → Included root key prefix leaf nodes d → framed d nodes ≡ true =
+    λ d inc. climb_framed d key _ nodes root inc.4 in
+  let c : ℕ = known.in-Some.field-0 in
+  let some = known.count_nodes.ensures.some c known.in-Some.is in
+  let lh : List ℕ = known.sha512_half-leaf_hash.result in
+  let lhis : lh ≡ sha512_half (prefix ++ leaf ++ key) =
+    known.sha512_half-leaf_hash.ensures.value
+      (omega (known.ranges.leaf-length, known.ranges.key-length, known.wide_words.address_space)) in
+  let nzroot : all_zero root ≡ false = sym known.is_zero_hash.ensures.value ∙ known.if-is_zero_hash.is in
+  let hasleaf : 1 ≤ length leaf = omega (known.if-len-eq0.is, known.len.ensures.value) in
+  let same_d : (d : ℕ) → Included root key prefix leaf nodes d → d ≡ c =
+    λ d inc. framed_unique d c nodes (inc_framed d inc) some.0 in
+  let climbs : (d : ℕ) → Included root key prefix leaf nodes d → climb c key lh nodes ≡ Some root =
+    λ d inc.
+      subst (λ k. climb k key lh nodes ≡ Some root) (same_d d inc)
+        (ap (λ h. climb d key h nodes) lhis ∙ inc.4) in
+  elim known.match-climb.branch
+    [ inl way ↦
+        let top : List ℕ = way.in-Ok.field-0 in
+        let up : climb c key lh nodes ≡ Some top = known.climb.ensures.top top way.in-Ok.is some.1 in
+        elim way.if-same_hash.branch
+          [ inl matched ↦
+              record { accept = λ d eq.
+                 let dc : c ≡ d = grind only (way.value-is, matched.value-is, eq) in
+                 let tr : top ≡ root = way.same_hash.ensures.same matched.if-same_hash.is in
+                 let sr : Some top ≡ Some root = grind only tr in
+                 (nzroot, hasleaf, omega (dc, known.if-count-eq0.is), omega (dc, some.1),
+                  subst (λ k. climb k key (sha512_half (prefix ++ leaf ++ key)) nodes ≡ Some root) dc
+                    (ap (λ h. climb c key h nodes) (sym lhis) ∙ up ∙ sr));
+        refuse = λ e eq. absurd (grind only (way.value-is, matched.value-is, eq)) }
+          | inr differs ↦
+              record { accept = λ d eq. absurd (grind only (way.value-is, differs.value-is, eq));
+        refuse = λ e eq d inc.
+                 let both : Some top ≡ Some root = sym up ∙ climbs d inc in
+                 way.same_hash.ensures.other differs.if-same_hash.is (grind only both) }
+          ]
+    | inr way ↦
+        let none : climb c key lh nodes ≡ None =
+          known.climb.ensures.fail way.in-Err.field-0 way.in-Err.is some.1 in
+        record { accept = λ d eq. absurd (grind only (way.value-is, eq));
+        refuse = λ e eq d inc. absurd (grind only (sym none ∙ climbs d inc)) }
+    ]
+
+pub kernel-impl-KernelSpec-for-Kernel-be32-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-be32-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-be32-returns known = λ inside.
+  let b : List ℕ = known.args.data.now in
+  let at : ℕ = known.args.at in
+  let w = be32_word known.element-data.value known.element-data-2.value known.element-data-3.value
+    known.element-data-4.value known.ranges-data.value known.ranges-data-2.value known.ranges-data-3.value
+    known.ranges-data-4.value in
+  let g0 : get_or b at 0 ≡ known.element-data.value = got b _ _ known.element-data.is in
+  let g1 : get_or b (at + 1) 0 ≡ known.element-data-2.value = got b _ _ known.element-data-2.is in
+  let g2 : get_or b (at + 2) 0 ≡ known.element-data-3.value = got b _ _ known.element-data-3.is in
+  let g3 : get_or b (at + 3) 0 ≡ known.element-data-4.value = got b _ _ known.element-data-4.is in
+  grind only (w, g0, g1, g2, g3)
+
+pub kernel-impl-KernelSpec-for-Kernel-hash_at-loop-i-preserved {𝓁} : kernel-impl-KernelSpec-for-Kernel-hash_at-loop-i-preserved-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-hash_at-loop-i-preserved known =
+  let inv = known.loop-i.invariant in
+  let wn = written_next known.loop-i.out known.loop-i.i known.element-data.value
+    (omega (known.loop-i-test.is, known.ranges-loop-i.out-length)) in
+  let ws = window_step known.args.data.now known.args.at known.loop-i.i known.element-data.value
+    known.element-data.is in
+  (inv.0, omega (known.i.is, known.loop-i-test.is), grind only (wn, ws, inv.2, known.i.is))
+
+pub kernel-impl-KernelSpec-for-Kernel-decode_ledger_header-returns {𝓁} : kernel-impl-KernelSpec-for-Kernel-decode_ledger_header-returns-goal {𝓁}
+kernel-impl-KernelSpec-for-Kernel-decode_ledger_header-returns known =
+  let b : List ℕ = known.args.bytes.now in
+  let len : length b ≡ 118 = omega (known.if-len-ne118.is, known.len.ensures.value) in
+  let seq = known.be32-3.ensures.value (omega len) in
+  let hi = known.be32.ensures.value (omega len) in
+  let lo = known.be32-2.ensures.value (omega len) in
+  let dw = drops_word known.be32.result known.be32-2.result known.be32.range known.be32-2.range in
+  let drops : known.drops.result ≡ header_be32 b 4 * 2 ^ 32 + header_be32 b 8 =
+    grind only (known.drops.is, dw, hi, lo) in
+  let parent = known.hash_at.ensures.value (omega len) in
+  let tx = known.hash_at-2.ensures.value (omega len) in
+  let account = known.hash_at-3.ensures.value (omega len) in
+  let pct = known.be32-4.ensures.value (omega len) in
+  let ct = known.be32-5.ensures.value (omega len) in
+  let res : known.element-bytes.value ≡ get_or b 116 0 = sym (got b 116 _ known.element-bytes.is) in
+  let flags : known.element-bytes-2.value ≡ get_or b 117 0 = sym (got b 117 _ known.element-bytes-2.is) in
+  let hash : known.sha512_half.result ≡ sha512_half (ledger_prefix ++ b) =
+    known.sha512_half.ensures.value (omega len) ∙ ap sha512_half (append-nil (ledger_prefix ++ b)) in
+  record { ok = λ h eq.
+     (len, (grind only (eq, seq), grind only (eq, drops), grind only (eq, parent), grind only (eq, tx),
+      grind only (eq, account), grind only (eq, pct), grind only (eq, ct), grind only (eq, res),
+      grind only (eq, flags), grind only (eq, hash)));
+        err = λ e eq. absurd (grind only eq) }

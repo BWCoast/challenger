@@ -1,0 +1,76 @@
+-- Facts about numbers: products, powers, and one step of a carry.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Nat use mod-add-div, mul-le-mul_right, one-le-pow, pow-add, pow-le-pow_right, pow-suc
+
+-- A positive multiple of `p` is at least `p`.
+pub mul_ge : (c p : ℕ) → 0 < c → p ≤ c * p
+mul_ge c p h =
+  let one : 1 ≤ c = omega in
+  let m : 1 * p ≤ c * p = mul-le-mul_right p one in
+  omega
+
+-- A number below `p` times anything, plus a digit's multiple of `p`, reads back in one way only.
+pub digit_split : (p x y v w : ℕ) → v < p → w < p → x * p + v ≡ y * p + w → (x ≡ y) × (v ≡ w)
+digit_split p x y v w vp wp e =
+  let cases : (x < y) ⊎ ((x ≡ y) ⊎ (y < x)) = omega in
+  elim cases
+    [ inl lt ↦
+        let s : x + 1 ≤ y = omega in
+        let m : (x + 1) * p ≤ y * p = mul-le-mul_right p s in
+        absurd omega
+    | inr rest ↦
+        elim rest
+          [ inl same ↦
+              let e2 : x * p ≡ y * p = ap (λ n. n * p) same in
+              (same, omega)
+          | inr gt ↦
+              let s : y + 1 ≤ x = omega in
+              let m : (y + 1) * p ≤ x * p = mul-le-mul_right p s in
+              absurd omega
+          ]
+    ]
+
+pub pow_pos : (b n : ℕ) → 0 < b → 0 < b ^ n
+pow_pos b n h = one-le-pow n b h
+
+-- Powers of a base above 1 keep the order of their exponents.
+pub pow_lt_inv : (b i j : ℕ) → 0 < b → b ^ i < b ^ j → i < j
+pow_lt_inv b i j h lt =
+  let cases : (i < j) ⊎ (j ≤ i) = omega in
+  elim cases
+    [ inl l ↦ l
+    | inr g ↦ let le : b ^ j ≤ b ^ i = pow-le-pow_right h g in absurd omega
+    ]
+
+-- One step of `digits * 256 + add` in base 58: the digit at weight `p` becomes the remainder,
+-- and the quotient is carried to weight `p * 58`.
+pub carry_step_58 : (c x a p v v0 : ℕ) → v + c * p ≡ 256 * v0 + a
+  → ((c + 256 * x) % 58) * p + v + ((c + 256 * x) / 58) * (p * 58) ≡ 256 * (x * p + v0) + a
+carry_step_58 c x a p v v0 e =
+  let split : (c + 256 * x) % 58 + 58 * ((c + 256 * x) / 58) ≡ c + 256 * x = mod-add-div (c + 256 * x) 58 in
+  let scaled : ((c + 256 * x) % 58 + 58 * ((c + 256 * x) / 58)) * p ≡ (c + 256 * x) * p = ap (λ n. n * p) split in
+  omega
+
+-- The same step of `bytes * 58 + add` in base 256.
+pub carry_step_256 : (c x a p v v0 : ℕ) → v + c * p ≡ 58 * v0 + a
+  → ((c + 58 * x) % 256) * p + v + ((c + 58 * x) / 256) * (p * 256) ≡ 58 * (x * p + v0) + a
+carry_step_256 c x a p v v0 e =
+  let split : (c + 58 * x) % 256 + 256 * ((c + 58 * x) / 256) ≡ c + 58 * x = mod-add-div (c + 58 * x) 256 in
+  let scaled : ((c + 58 * x) % 256 + 256 * ((c + 58 * x) / 256)) * p ≡ (c + 58 * x) * p = ap (λ n. n * p) split in
+  omega
+
+-- (x * a) * b and x * (a * b), as `val_append` meets them.
+pub scale_sum : (x a b v w : ℕ) → x * (a * b) + (v * b + w) ≡ (x * a + v) * b + w
+scale_sum x a b v w = omega

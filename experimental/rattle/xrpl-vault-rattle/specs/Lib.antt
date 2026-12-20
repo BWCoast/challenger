@@ -1,0 +1,81 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Definitions that the contracts of `src/vault.rt` and `src/escrow.rt` use.
+-- Arithmetic is on unbounded naturals: `/` rounds down, and `-` stops at 0.
+
+-- 2^64 - 1.
+abbrev pub u64_max : ℕ
+u64_max = 18446744073709551615
+
+-- ---------------------------------------------------------------------------
+-- Vault (XLS-65): share and asset conversion at the price total_assets / total_shares.
+-- ---------------------------------------------------------------------------
+
+-- x * num / den, rounded down.
+abbrev pub mul_div_down : ℕ → ℕ → ℕ → ℕ
+mul_div_down x num den = x * num / den
+
+-- x * num / den, rounded up.
+abbrev pub mul_div_up : ℕ → ℕ → ℕ → ℕ
+mul_div_up x num den = (x * num + (den - 1)) / den
+
+-- Shares minted for a deposit of `assets` into a funded vault (rounded down).
+abbrev pub deposit_shares : ℕ → ℕ → ℕ → ℕ
+deposit_shares assets total_assets total_shares = mul_div_down assets total_shares total_assets
+
+-- Assets charged to mint `shares` in a funded vault (rounded up).
+abbrev pub mint_assets : ℕ → ℕ → ℕ → ℕ
+mint_assets shares total_assets total_shares = mul_div_up shares total_assets total_shares
+
+-- Shares burned to withdraw `assets` (rounded up).
+abbrev pub withdraw_shares : ℕ → ℕ → ℕ → ℕ
+withdraw_shares assets total_assets total_shares = mul_div_up assets total_shares total_assets
+
+-- Assets paid out for redeeming `shares` (rounded down).
+abbrev pub redeem_assets : ℕ → ℕ → ℕ → ℕ
+redeem_assets shares total_assets total_shares = mul_div_down shares total_assets total_shares
+
+-- ---------------------------------------------------------------------------
+-- Escrow time locks. `now` is the parent ledger's close time.
+-- ---------------------------------------------------------------------------
+
+-- rippled's `after(now, mark)`: strictly later.
+abbrev pub after : ℕ → ℕ → Bool
+after now mark = ltb mark now
+
+-- The FinishAfter lock has opened (an absent lock is open).
+abbrev pub matured : ℕ → Option ℕ → Bool
+matured now None = true
+matured now (Some finish_after) = after now finish_after
+
+-- The CancelAfter time has passed (an absent one never passes).
+abbrev pub expired : ℕ → Option ℕ → Bool
+expired now None = false
+expired now (Some cancel_after) = after now cancel_after
+
+-- EscrowFinish's time check.
+abbrev pub can_finish : ℕ → Option ℕ → Option ℕ → Bool
+can_finish now finish_after cancel_after = matured now finish_after && not (expired now cancel_after)
+
+-- EscrowCancel's time check.
+abbrev pub can_cancel : ℕ → Option ℕ → Bool
+can_cancel now cancel_after = expired now cancel_after
+
+-- EscrowCreate's preflight on the two times: at least one, and FinishAfter < CancelAfter.
+abbrev pub ordered : Option ℕ → Option ℕ → Bool
+ordered None None = false
+ordered None (Some cancel_after) = true
+ordered (Some finish_after) None = true
+ordered (Some finish_after) (Some cancel_after) = ltb finish_after cancel_after

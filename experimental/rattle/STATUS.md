@@ -7,6 +7,8 @@ their own status files).
 
 Last verified 2026-12-19 on an x86-64 Linux host (Rattle checkout
 `3237c1496`, Bazel 9.3.1); `cargo` parts on Linux build host with rustc 1.100.0. Log: `results/bazel-final.log`.
+`xrpl-light-rattle/` was verified again on 2026-12-20, after its functional theorems were closed (Milestone 3).
+Log: `results/light-merkle-final.log`.
 
 ## Results
 
@@ -20,7 +22,8 @@ Last verified 2026-12-19 on an x86-64 Linux host (Rattle checkout
 | Codec differential | `diff-harness/run-codec.sh`, `codec_cli`, `compare.py` | 1,007,477 cases, **0 mismatches** |
 | Light differential | `diff-harness/run-light.sh`, `light_cli`, `compare-light.py` | 56,627 cases, **0 mismatches**, for the Rattle build and for the rustc build |
 | Planted bugs, codec | 14 one-line bugs in `.rt` code | all 14 refused by the proof build |
-| Planted bugs, light | 15 one-line bugs | 9 safety/termination bugs refused by the proof build; the 6 functional ones pass the proofs and fail the tests (see Milestone 3) |
+| Planted bugs, light | 26 functional bugs, one at a time, in `src/kernel.rs` | all 26 refused by the proof build (see Milestone 3). Before 2026-12-20 the functional ones passed the proofs |
+| `rust/lib.rs` is current | `cd xrpl-light-rattle && python3 rust/gen.py --check` | exit 0 |
 
 ## Milestone 1: `vl` and `field_id` (`crates/xrpl-codec/src/{vl,field}.rs`)
 
@@ -94,35 +97,97 @@ Not proved or not done in Milestones 1 and 2:
 
 ## Milestone 3: light-client proof verifier (`crates/xrpl-light-core`, `crates/xrpl-shamap`)
 
-Layout: `src/kernel.rs` is plain `no_std` Rust (no allocation, no `unsafe`, no dependency) holding SHA-512-Half,
-`verify_inclusion`, `verify_state_proof`, `verify_tx_proof`, `decode_ledger_header` and `verify_ledger_header`.
-The same file is compiled by Rattle, as a module of the `#![total]` crate rooted at `src/lib.rt`, and by rustc
-through `rust/lib.rs` and `Cargo.toml`. `src/lib.rt` holds the contract-bearing wrappers; `proofs/Invariants.antt`
-holds an invariant and a measure for each of the kernel's 18 loops.
+**The functional theorems are closed** (2026-12-20). The verifier is proved to accept exactly the Merkle
+commitments of the specification, the header check exactly the trusted headers, and SHA-512-Half is proved equal
+to FIPS 180-4, with no `axioms`, no `unproved` and no `proved = False`.
 
-What is proved:
+Layout: `src/kernel.rs` is plain `no_std` Rust (no allocation, no `unsafe`, no dependency). It is one
+`impl KernelSpec for Kernel` of 26 functions, and free functions with the old names that only call them. The same
+file is compiled by Rattle, as a module of the `#![total]` crate rooted at `src/lib.rt`, and by rustc through
+`rust/lib.rs`. The contracts are the `ensures` clauses of the trait `KernelSpec` in `src/lib.rt`, which the impl
+owes: this is the trait-clause pattern of `xrpl-shamap-rattle`, and it is what lets a `.rs` file be proved against
+a functional spec. `rust/gen.py` writes `rust/lib.rs` from `src/lib.rt` (the same trait without its clauses), so
+both compilers check the one impl against their copy of the trait.
 
-- **Totality of the whole kernel.** Every function in `kernel.rs`, SHA-512 included, returns on every input
-  with no panic, no overflow, no out-of-bounds index and no endless loop. This is a proof about the very text
-  that rustc compiles (rustc's own compilation is not verified).
-- `verify_state_proof`, `verify_tx_proof` (wrappers): `Ok d → 1 ≤ d ≤ 64`, the leaf is not empty, and
-  `36 * d ≤ length proof_nodes`.
-- `verify_ledger_header` (wrapper): `Ok h → length bytes ≡ 118`.
+Specifications (`specs/`, 350 lines of AnTT):
 
-What is **not** proved, and why. A `.rs` file cannot carry contracts, and a caller sees a `.rs` function only
-through its type. So the wrappers can promise only what they re-check themselves, and the theorem that matters
-(an accepted proof means the leaf is committed under the root, given collision resistance; an accepted header
-hashes to the trusted hash) is **open**. So is SHA-512's agreement with FIPS 180-4. Closing them needs either
-the walk and the hash in `.rt` with a functional spec (giving up the single dual-compiled file) or contract
-support for `.rs`. Until then functional correctness rests on the tests and the differential run. The planted-bug
-run shows the boundary: removing the root comparison, skipping the branch check, swapping key nibbles, a wrong
-round constant, the wrong leaf prefix and allowing a zero-hash entry all pass the proof build, and all fail the
-tests.
+- `Sha512.antt`: FIPS 180-4 SHA-512 over lists of bytes. Constants, message schedule, 80 rounds, compression,
+  padding, and `sha512_half m`, the first 32 bytes of the digest. It is concrete, not a parameter: no property of
+  the hash is assumed.
+- `Merkle.antt`: `nibble key depth`; `decode_inner`, what a wire node decodes to (full: 512 bytes, not all zero;
+  compressed: 1 to 16 entries `hash || branch`, branches below 16 and strictly ascending, no zero hash);
+  `framed n proof` (exactly `n` length-prefixed frames); `linked key depth hash proof` (the first frame is whole,
+  the hash isn't zero, the node decodes, and its child in branch `nibble key depth` is the hash);
+  `climb n key hash proof`, the hash at the top of `n` nodes; and
+
+  ```
+  Included root key prefix leaf proof depth =
+    (all_zero root ≡ false) × (1 ≤ length leaf) × (1 ≤ depth) × (depth ≤ 64)
+    × (climb depth key (sha512_half (prefix ++ leaf ++ key)) proof ≡ Some root)
+  ```
+- `Header.antt`: `Decodes bytes header` (each of the 10 fields, by offset) and
+  `Trusted bytes hash = (length bytes ≡ 118) × (sha512_half (LWR\0 ++ bytes) ≡ hash)`.
+
+What is proved, about the very text that rustc compiles (rustc's own compilation is not verified):
+
+| Function | Contract |
+|---|---|
+| `verify_state_proof(root, key, leaf, proof)` | `Ok d → Included root key MLN\0 leaf proof d`, and `Err e → ∀ d. ¬ Included root key MLN\0 leaf proof d`. So it accepts **if and only if** the leaf's hash `sha512_half(MLN\0 ++ leaf ++ key)` climbs through well-formed inner nodes at the nibbles of `key` to exactly `root`, in 1 to 64 steps, and it returns that depth |
+| `verify_tx_proof` | the same with `SND\0` |
+| `verify_ledger_header(bytes, trusted)` | `Ok h → Trusted bytes trusted × Decodes bytes h`, and `Err e → ¬ Trusted bytes trusted`. So `Ok(h)` if and only if the bytes are 118 and hash to `trusted`, and `h` is what they decode to |
+| `sha512_half(prefix, first, second)` | equals `specs.sha.sha512_half (prefix ++ first ++ second)` |
+| `sha512_half_plain(data)` | equals `specs.sha.sha512_half data` |
+| `select_branch`, `decode_inner`, `count_nodes`, `climb`, `decode_ledger_header` and the other 15 | each equals its part of the spec (`src/lib.rt`) |
+| all 26 | total: returns on every input, with no panic, overflow, out-of-bounds index or endless loop |
+
+The three entry points carry these contracts twice: as trait clauses, and on the functions of the same names at the
+root of `src/lib.rt`, which a Rattle caller (`cli/`, `checks/`) uses.
+
+Proofs: `proofs/Invariants.antt` (an invariant and a measure for each of the 18 loops), `proofs/Lib.antt` (57 goals
+answered by hand; the default tactic proves the rest), and lemmas about the specs alone in `ShaLemmas.antt`,
+`Words.antt` and `MerkleLemmas.antt` (102 lemmas; among them `climb_framed`, only a proof of exactly `n` frames
+climbs to a hash, and `framed_unique`, a proof is at most one number of frames, which give the "only if" half).
+
+Planted bugs, each alone in `src/kernel.rs`, then `bazel build //xrpl-light-rattle:xrpl_light`. All 26 are
+refused (exit 1), and the build passes again once each is reverted:
+
+- the four asked for: wrong nibble (halves of the byte swapped; depth off by one), wrong domain prefix (leaf,
+  inner node, state prefix used for transactions, header), root check skipped, depth above 64 accepted
+  (`MAX_DEPTH = 65`; `>` for `>=` in `count_nodes`);
+- others: branch check skipped or made against the leaf hash; zero running hash accepted; trailing bytes after
+  the last node accepted; compressed node with descending or repeated branches; all-zero full node; wire type 3
+  decoded as a full node, or with its type byte in the body; frame length read little-endian; leaf hash without
+  the key; header hash check skipped; header field at the wrong offset; wrong rotation in the SHA-512 schedule.
+
+For 7 of the 26 the first error is that a hand-written answer names a goal or a fact that the changed code no
+longer has, not that a goal was tried and failed. The build refuses those too, but that shows less. So for each
+of them the list has a variant that is refused on the theorem itself: one that keeps the code's shape, or, for
+`MAX_DEPTH = 65`, the same bug with the answers renamed to the new goal names, where `omega` then reports the
+counterexample `count = 65`.
+
+Limits, stated plainly:
+
+- **No cryptographic claim.** The theorem is about SHA-512 as specified. That an accepted proof binds the root
+  to one leaf needs collision resistance, which is not stated or proved here.
+- The SHA-512 spec was written by hand. Its constants were checked against the cube and square roots of the
+  primes, and since the code is proved equal to it, the NIST known answers in `checks/src/tests.rs` and the 529
+  differential cases test the spec too. It was not compared with another formal SHA-512.
+- **64-bit only.** The crate has `#![targets("x86_64-linux")]`, the only target Rattle has, and every goal is
+  proved for a 64-bit `usize`. The file also builds with rustc for wasm32 and armv7, but the proofs say nothing
+  about a 32-bit `usize`.
+- `sha512_half`'s contract has the premise `4 + length first + length second < 2^64`. Every call in the kernel
+  discharges it (a slice is shorter than 2^63 bytes), so the entry points have no such premise.
+- `verify_inclusion`'s test `count > MAX_DEPTH` and `climb`'s test `proof_nodes.len() < pos` can never be true
+  (the proofs show it). They were left in.
+- Which `ProofError` comes back on a refusal is not specified, only that there is one.
+- The step from rippled's proof form (a list of wire blobs, root first) to the kernel's is an unverified adapter
+  in `cli/src/main.rs`.
 
 Differences from the reference: the kernel takes the leaf payload and the inner nodes (leaf's parent first, each
 behind a 2-byte length) instead of rippled's list of wire blobs, and walks from the leaf up; it proves inclusion
 only (no exclusion proofs); it takes 118-byte headers only (the reference also takes 150 bytes with the hash
-appended); it does not decode the proven leaf; there is no UNL, validation or quorum logic.
+appended); it does not decode the proven leaf; there is no UNL, validation or quorum logic (Phase 2 of
+`xrpl-light-rattle/SPEC.md` is not started beyond the header).
 
 ## Differential checks
 
@@ -155,7 +220,8 @@ driven as `xrpl-light-core`'s private `verify_shamap_path` drives it (copied int
 | The same with inner nodes re-encoded full ↔ compressed | 2,638 | 2,638 |
 | Forgeries: root, key, leaf, tree kind, nodes dropped/added/reordered, another key's proof, inner bytes, exclusion proofs | 39,891 | 564 (still-valid re-encodings) |
 
-Accept or refuse, and the depth, are identical on all 56,627 lines for both builds of the kernel. Refusal reasons
+Accept or refuse, and the depth, are identical on all 56,627 lines for both builds of the kernel. This was run
+again on 2026-12-20 against the restructured kernel, with the same result. Refusal reasons
 are not compared (the reference has one error type). The step from rippled's proof form to the kernel's is an
 unverified adapter in `cli/src/main.rs`, mirrored in `light_cases.rs`.
 
@@ -163,7 +229,8 @@ unverified adapter in `cli/src/main.rs`, mirrored in `light_cases.rs`.
 
 - `MODULE.bazel`, `.bazelrc`, `.bazelversion`: Bazel workspace, Rattle at `../rattle/rattle`.
 - `xrpl-codec-rattle/`: `src/*.rt`, `src/tests.rs`, `specs/`, `proofs/`, `cli/` (differential driver).
-- `xrpl-light-rattle/`: `src/kernel.rs`, `src/lib.rt`, `proofs/`, `checks/` (tests, a crate of their own because a
-  test may panic and the main crate is `#![total]`), `cli/`, `rust/lib.rs` and `Cargo.toml` (rustc build).
+- `xrpl-light-rattle/`: `src/kernel.rs`, `src/lib.rt`, `specs/`, `proofs/`, `checks/` (tests, a crate of their own
+  because a test may panic and the main crate is `#![total]`), `cli/`, `rust/gen.py`, `rust/lib.rs` and `Cargo.toml`
+  (rustc build).
 - `diff-harness/`: a Cargo workspace of its own with path dependencies on the reference crates; `out/` is ignored.
-- `results/`: final build log and differential reports.
+- `results/`: final build logs and differential reports.

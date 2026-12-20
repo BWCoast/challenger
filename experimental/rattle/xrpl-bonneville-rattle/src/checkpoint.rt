@@ -1,0 +1,38 @@
+//! Crash-recovery replay watermark. Mirrors how `crates/xrpl-bonneville/src/recover.rs` restores
+//! the durable ledger sequence: load `checkpoint.bin` (state as of `ckpt_seq`), then replay the
+//! journal entries that chain onto it (`entry.prev_seq == durable`), skipping entries the
+//! checkpoint already covers and stopping at the first gap.
+
+/// Adopts a checkpoint taken at `ckpt_seq`: the durable watermark never moves backwards.
+#[total]
+pub fn apply_checkpoint(durable: u32, ckpt_seq: u32) -> u32
+    ensures { result ≡ specs.checkpoint.apply durable ckpt_seq }
+{
+    if ckpt_seq > durable { ckpt_seq } else { durable }
+}
+
+/// Replays journal entries `(prev_seq, seq)` in journal order on top of `durable`.
+#[total]
+pub fn replay(durable: u32, entries: &[(u32, u32)]) -> u32
+    ensures { result ≡ specs.checkpoint.replay durable entries.now }
+{
+    let mut d = durable;
+    for &e in entries {
+        if e.1 > d {
+            if e.0 == d {
+                d = e.1;
+            } else {
+                return d;
+            }
+        }
+    }
+    d
+}
+
+/// Full recovery: adopt the checkpoint, then replay the journal.
+#[total]
+pub fn recover(durable: u32, ckpt_seq: u32, entries: &[(u32, u32)]) -> u32
+    ensures { result ≡ specs.checkpoint.recover durable ckpt_seq entries.now }
+{
+    replay(apply_checkpoint(durable, ckpt_seq), entries)
+}

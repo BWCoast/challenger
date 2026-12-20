@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.xrpl_bonneville.crate.given use
+    checkpoint-replay-given, retention-is_prunable_all-given, wal-crc32c-given, wal-encode_frame-given,
+    wal-scan-given
+from Rattle.xrpl_bonneville.specs.Checkpoint use replay
+from Rattle.xrpl_bonneville.specs.Retention use pinned_by
+from Rattle.xrpl_bonneville.specs.Wal use Chain, crc32c, crc_fold, header
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub wal-crc32c {𝓁} : wal-crc32c-given {𝓁, _}
+wal-crc32c = record {
+  loop-b = λ now. crc_fold now.c now.b-iterator ≡ crc_fold 4294967295 now.body.now;
+}
+
+abbrev pub wal-encode_frame {𝓁} : wal-encode_frame-given {𝓁, _}
+wal-encode_frame = record {
+  loop-b = λ now. now.out ++ now.b-iterator ≡ header (length now.body.now) ++ now.body.now;
+}
+
+abbrev pub wal-scan {𝓁} : wal-scan-given {𝓁, _}
+wal-scan = record {
+  loop-bytes = λ now. Chain now.bytes.now now.count now.pos × (now.pos ≤ length now.bytes.now) × (now.count ≤ now.pos);
+  loop-bytes-measure = λ now. length now.bytes - now.pos;
+}
+
+abbrev pub retention-is_prunable_all {𝓁} : retention-is_prunable_all-given {𝓁, _}
+retention-is_prunable_all = record {
+  loop-p = λ now. pinned_by now.p-iterator now.seq ≡ pinned_by now.pins.now now.seq;
+}
+
+abbrev pub checkpoint-replay {𝓁} : checkpoint-replay-given {𝓁, _}
+checkpoint-replay = record {
+  loop-e = λ now. replay now.d now.e-iterator ≡ replay now.durable now.entries.now;
+}

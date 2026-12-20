@@ -1,0 +1,36 @@
+//! Exact rational comparison of offer qualities. Mirrors the order that
+//! `crates/xrpl-tx-engine/src/tx/flow/mod.rs` (`Quality::is_at_least`, `Quality::is_better_than`)
+//! puts on rates, but on the amounts themselves, so nothing is rounded.
+
+/// The full 128-bit product of two 64-bit amounts. It can't overflow.
+#[total]
+pub fn wide_mul(a: u64, b: u64) -> u128
+    ensures { result ≡ a * b }
+{
+    (a as u128) * (b as u128)
+}
+
+/// `true` iff offer `a` is at least as good as offer `b`: `a_pays / a_gets <= b_pays / b_gets`,
+/// decided exactly as `a_pays * b_gets <= b_pays * a_gets`.
+#[total]
+pub fn quality_le(a_pays: u64, a_gets: u64, b_pays: u64, b_gets: u64) -> bool
+    ensures { result ≡ specs.quality.le a_pays a_gets b_pays b_gets }
+{
+    wide_mul(a_pays, b_gets) <= wide_mul(b_pays, a_gets)
+}
+
+/// `true` iff offer `a` is strictly better than offer `b`: `a_pays * b_gets < b_pays * a_gets`.
+#[total]
+pub fn quality_lt(a_pays: u64, a_gets: u64, b_pays: u64, b_gets: u64) -> bool
+    ensures { result ≡ specs.quality.lt a_pays a_gets b_pays b_gets }
+{
+    wide_mul(a_pays, b_gets) < wide_mul(b_pays, a_gets)
+}
+
+/// `true` iff the two offers have the same rate: `a_pays * b_gets == b_pays * a_gets`.
+#[total]
+pub fn quality_eq(a_pays: u64, a_gets: u64, b_pays: u64, b_gets: u64) -> bool
+    ensures { result ≡ specs.quality.same a_pays a_gets b_pays b_gets }
+{
+    wide_mul(a_pays, b_gets) == wide_mul(b_pays, a_gets)
+}

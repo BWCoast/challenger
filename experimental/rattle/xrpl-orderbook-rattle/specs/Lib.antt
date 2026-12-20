@@ -1,0 +1,7 @@
+-- Specification vocabulary for xrpl-orderbook-rattle contracts.
+pub mod Crossing
+pub mod Fill
+pub mod Quality
+pub use Rattle.xrpl_orderbook.specs.Crossing as crossing
+pub use Rattle.xrpl_orderbook.specs.Fill as fill
+pub use Rattle.xrpl_orderbook.specs.Quality as quality

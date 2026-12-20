@@ -1,0 +1,249 @@
+-- What `Encodes` means: how the encoder's output satisfies it, that it fits its buffers, and that
+-- it relates each byte string to exactly one text and each text to at most one byte string.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_base58.crate.proofs.Alphabet use all_below, all_below_sound, dig_enc, dig_zero, enc_dig
+from Rattle.xrpl_base58.crate.proofs.Arith use pow_lt_inv
+from Rattle.xrpl_base58.crate.proofs.Digits use
+    all_lt_append, all_lt_bad_head, all_lt_drop_lead, all_lt_head, all_lt_tail, all_lt_zeros, and_false, lead_drop_lead,
+    lead_le, lead_replicate_append, lead_split, val_append, val_drop_lead, val_ge, val_injective, val_lt, val_prefix,
+    val_zeros, window_next
+from Rattle.xrpl_base58.specs use Encodes, Roomy, all_lt, chars, dig, digs, enc, lead, val
+from native.List use length-drop, take-append-drop
+from native.Nat use pow-le-pow_right
+
+-- ---- `digs` and `chars`
+
+pub digs_append : (xs ys : List ℕ) → digs (xs ++ ys) ≡ digs xs ++ digs ys
+digs_append [] ys = refl
+digs_append (x ∷ xs) ys = ap (λ l. dig x ∷ l) (digs_append xs ys)
+
+pub chars_append : (xs ys : List ℕ) → chars (xs ++ ys) ≡ chars xs ++ chars ys
+chars_append [] ys = refl
+chars_append (x ∷ xs) ys = ap (λ l. enc x ∷ l) (chars_append xs ys)
+
+pub length_digs : (s : List ℕ) → length (digs s) ≡ length s
+length_digs [] = refl
+length_digs (x ∷ xs) = ap suc (length_digs xs)
+
+-- Digits to characters and back.
+pub digs_chars : (ds : List ℕ) → all_lt 58 ds ≡ true → digs (chars ds) ≡ ds
+digs_chars [] h = refl
+digs_chars (d ∷ ds) h =
+  let head : dig (enc d) ≡ d = dig_enc d (all_lt_head 58 d ds h) in
+  let tail : digs (chars ds) ≡ ds = digs_chars ds (all_lt_tail 58 d ds h) in
+  ap (λ l. dig (enc d) ∷ l) tail ∙ ap (λ n. n ∷ ds) head
+
+-- Characters of the alphabet to digits and back.
+pub chars_digs : (s : List ℕ) → all_lt 58 (digs s) ≡ true → chars (digs s) ≡ s
+chars_digs [] h = refl
+chars_digs (c ∷ s) h =
+  let head : enc (dig c) ≡ c = enc_dig c (all_lt_head 58 (dig c) (digs s) h) in
+  let tail : chars (digs s) ≡ s = chars_digs s (all_lt_tail 58 (dig c) (digs s) h) in
+  ap (λ l. enc (dig c) ∷ l) tail ∙ ap (λ n. n ∷ s) head
+
+-- `r`s are zeros.
+pub digs_rs : (z : ℕ) → digs (replicate z 114) ≡ replicate z 0
+unfolding replicate
+digs_rs zero = refl
+digs_rs (suc z) = ap (λ l. 0 ∷ l) (digs_rs z)
+
+-- Leading `r`s are leading zero digits.
+pub lead_digs : (s : List ℕ) → lead 0 (digs s) ≡ lead 114 s
+lead_digs [] = refl
+lead_digs (c ∷ s) =
+  ap (λ t. cond t (suc (lead 0 (digs s))) 0) (dig_zero c) ∙ ap (λ n. cond (eqb c 114) (suc n) 0) (lead_digs s)
+
+-- A text with a byte that is no character of the alphabet isn't all digits.
+pub digs_bad : (s : List ℕ) (i c : ℕ) → get_elem? s i ≡ Some c → 58 ≤ dig c → all_lt 58 (digs s) ≡ false
+digs_bad s i c h bad =
+  let split : s ≡ take i s ++ (c ∷ drop (i + 1) s) =
+    sym (take-append-drop i s) ∙ ap (λ l. take i s ++ l) (drop_next s i h) in
+  let parts : digs (take i s ++ (c ∷ drop (i + 1) s)) ≡ digs (take i s) ++ (dig c ∷ digs (drop (i + 1) s)) =
+    digs_append (take i s) (c ∷ drop (i + 1) s) in
+  let both : all_lt 58 (digs (take i s) ++ (dig c ∷ digs (drop (i + 1) s)))
+      ≡ (all_lt 58 (digs (take i s)) && all_lt 58 (dig c ∷ digs (drop (i + 1) s))) =
+    all_lt_append 58 (digs (take i s)) (dig c ∷ digs (drop (i + 1) s)) in
+  let back : all_lt 58 (dig c ∷ digs (drop (i + 1) s)) ≡ false = all_lt_bad_head 58 (dig c) (digs (drop (i + 1) s)) bad in
+  ap (λ l. all_lt 58 (digs l)) split ∙ ap (all_lt 58) parts ∙ both
+    ∙ ap (λ t. all_lt 58 (digs (take i s)) && t) back ∙ and_false (all_lt 58 (digs (take i s)))
+
+-- One more character read, and one more digit written.
+pub digs_next : (s : List ℕ) (i : ℕ) {c : ℕ} → get_elem? s i ≡ Some c → digs (take (i + 1) s) ≡ digs (take i s) ++ [ dig c ]
+digs_next s i {c} h = ap digs (take_next s i h) ∙ digs_append (take i s) [ c ]
+
+pub chars_next : (D : List ℕ) (f k : ℕ) {d : ℕ} → get_elem? D (f + k) ≡ Some d
+  → chars (take (k + 1) (drop f D)) ≡ chars (take k (drop f D)) ++ [ enc d ]
+chars_next D f k {d} h = ap chars (window_next D f k h) ∙ chars_append (take k (drop f D)) [ d ]
+
+-- The digits read so far stand for no more than all of them.
+pub val_digs_take : (s : List ℕ) (n : ℕ) → val 58 (digs (take n s)) ≤ val 58 (digs s)
+val_digs_take s n =
+  let p58 : 0 < 58 = omega in
+  let parts : digs (take n s ++ drop n s) ≡ digs (take n s) ++ digs (drop n s) = digs_append (take n s) (drop n s) in
+  let whole : digs (take n s) ++ digs (drop n s) ≡ digs s = sym parts ∙ ap digs (take-append-drop n s) in
+  subst (λ l. val 58 (digs (take n s)) ≤ val 58 l) whole (val_prefix 58 (digs (take n s)) (digs (drop n s)) p58)
+
+-- ---- The encoder's output
+
+-- `r`s for the leading zero bytes, then the characters of the digits from the first non-zero one:
+-- that is a Base58 form of the bytes, if the digits are their number.
+pub encodes_built : (b D : List ℕ) → all_lt 58 D ≡ true → val 58 D ≡ val 256 b
+  → Encodes b (replicate (lead 0 b) 114 ++ chars (drop (lead 0 D) D))
+encodes_built b D hD e =
+  let z : ℕ = lead 0 b in
+  let T : List ℕ = drop (lead 0 D) D in
+  let p58 : 0 < 58 = omega in
+  let hT : all_lt 58 T ≡ true = all_lt_drop_lead 58 D hD in
+  let ds : digs (replicate z 114 ++ chars T) ≡ replicate z 0 ++ T =
+    digs_append (replicate z 114) (chars T) ∙ ap (λ l. l ++ digs (chars T)) (digs_rs z)
+      ∙ ap (λ l. replicate z 0 ++ l) (digs_chars T hT) in
+  let az : all_lt 58 (replicate z 0) ≡ true = all_lt_zeros 58 z p58 in
+  let a : all_lt 58 (replicate z 0 ++ T) ≡ true =
+    all_lt_append 58 (replicate z 0) T ∙ ap (λ t. t && all_lt 58 T) az ∙ hT in
+  let va : val 58 (replicate z 0 ++ T) ≡ val 58 (replicate z 0) * 58 ^ length T + val 58 T = val_append 58 (replicate z 0) T in
+  let zp : val 58 (replicate z 0) * 58 ^ length T ≡ 0 * 58 ^ length T = ap (λ n. n * 58 ^ length T) (val_zeros 58 z) in
+  let vd : val 58 T ≡ val 58 D = val_drop_lead 58 D in
+  let v : val 58 (replicate z 0 ++ T) ≡ val 256 b = omega (va, zp, vd, e) in
+  let l1 : lead 114 (replicate z 114 ++ chars T) ≡ lead 0 (digs (replicate z 114 ++ chars T)) =
+    sym (lead_digs (replicate z 114 ++ chars T)) in
+  let l2 : lead 0 (digs (replicate z 114 ++ chars T)) ≡ lead 0 (replicate z 0 ++ T) = ap (lead 0) ds in
+  let l3 : lead 0 (replicate z 0 ++ T) ≡ z + lead 0 T = lead_replicate_append 0 z T in
+  let l4 : lead 0 T ≡ 0 = lead_drop_lead 0 D in
+  let l : lead 114 (replicate z 114 ++ chars T) ≡ z = omega (l1, l2, l3, l4) in
+  (ap (all_lt 58) ds ∙ a, l, ap (val 58) ds ∙ v)
+
+-- The output's length: leading zeros cost one character each, and the rest is short enough by
+-- the bound on the bytes' number.
+pub encoded_fits : (b D : List ℕ) (nc : ℕ) → all_lt 256 b ≡ true → val 58 D ≡ val 256 b → length b ≤ nc
+  → ((z : ℕ) → z ≤ length b → 256 ^ (length b - z) ≤ 58 ^ (nc - z))
+  → lead 0 b + (length D - lead 0 D) ≤ nc
+encoded_fits b D nc hb e room each =
+  let z : ℕ = lead 0 b in
+  let T : List ℕ = drop (lead 0 D) D in
+  let zl : z ≤ length b = lead_le 0 b in
+  let lt : length T ≡ length D - lead 0 D = length-drop (lead 0 D) D in
+  let cases : (length T ≡ 0) ⊎ (0 < length T) = omega in
+  elim cases
+    [ inl none ↦ omega (zl, lt, none, room)
+    | inr some ↦
+        let p58 : 0 < 58 = omega in
+        let lo : 58 ^ (length T - 1) ≤ val 58 T = val_ge 58 T (lead_drop_lead 0 D) some in
+        let vd : val 58 T ≡ val 58 D = val_drop_lead 58 D in
+        let vb : val 256 (drop z b) ≡ val 256 b = val_drop_lead 256 b in
+        let hi : val 256 (drop z b) < 256 ^ length (drop z b) = val_lt 256 (drop z b) (all_lt_drop_lead 256 b hb) in
+        let ld : length (drop z b) ≡ length b - z = length-drop z b in
+        let hi2 : val 256 (drop z b) < 256 ^ (length b - z) = subst (λ n. val 256 (drop z b) < 256 ^ n) ld hi in
+        let cap : 256 ^ (length b - z) ≤ 58 ^ (nc - z) = each z zl in
+        let pw : 58 ^ (length T - 1) < 58 ^ (nc - z) = omega (lo, vd, vb, hi2, cap, e) in
+        let short : length T - 1 < nc - z = pow_lt_inv 58 (length T - 1) (nc - z) p58 pw in
+        omega (short, some, zl, lt, room)
+    ]
+
+-- So a Base58 form of `b` is no longer than the room for `length b` bytes.
+pub encoded_len : (b s : List ℕ) (nc : ℕ) → all_lt 256 b ≡ true → Encodes b s → length b ≤ nc
+  → ((z : ℕ) → z ≤ length b → 256 ^ (length b - z) ≤ 58 ^ (nc - z))
+  → length s ≤ nc
+encoded_len b s nc hb e room each =
+  let fit : lead 0 b + (length (digs s) - lead 0 (digs s)) ≤ nc = encoded_fits b (digs s) nc hb e.2 room each in
+  let same : lead 0 (digs s) ≡ lead 114 s = lead_digs s in
+  let le : lead 0 (digs s) ≤ length (digs s) = lead_le 0 (digs s) in
+  let len : length (digs s) ≡ length s = length_digs s in
+  omega (fit, same, le, len, e.1)
+
+-- ---- Uniqueness
+
+-- Decoding has one answer: byte strings of one length with the same Base58 form are equal.
+pub decodes_once : (b c s : List ℕ) → length b ≡ length c → all_lt 256 b ≡ true → all_lt 256 c ≡ true
+  → Encodes b s → Encodes c s → b ≡ c
+decodes_once b c s len hb hc eb ec = val_injective 256 b c len hb hc (sym eb.2 ∙ ec.2)
+
+-- Digits with the same number of leading zeros that stand for the same number are equal.
+pub canonical : (base : ℕ) (xs ys : List ℕ) → 0 < base → all_lt base xs ≡ true → all_lt base ys ≡ true
+  → lead 0 xs ≡ lead 0 ys → val base xs ≡ val base ys → xs ≡ ys
+canonical base xs ys bp hx hy le e =
+  let tx : List ℕ = drop (lead 0 xs) xs in
+  let ty : List ℕ = drop (lead 0 ys) ys in
+  let htx : all_lt base tx ≡ true = all_lt_drop_lead base xs hx in
+  let hty : all_lt base ty ≡ true = all_lt_drop_lead base ys hy in
+  let vx : val base tx ≡ val base xs = val_drop_lead base xs in
+  let vy : val base ty ≡ val base ys = val_drop_lead base ys in
+  let ux : val base tx < base ^ length tx = val_lt base tx htx in
+  let uy : val base ty < base ^ length ty = val_lt base ty hty in
+  let cases : (length tx < length ty) ⊎ ((length tx ≡ length ty) ⊎ (length ty < length tx)) = omega in
+  elim cases
+    [ inl shorter ↦
+        let some : 0 < length ty = omega in
+        let lo : base ^ (length ty - 1) ≤ val base ty = val_ge base ty (lead_drop_lead 0 ys) some in
+        let fit : length tx ≤ length ty - 1 = omega in
+        let mono : base ^ length tx ≤ base ^ (length ty - 1) = pow-le-pow_right bp fit in
+        absurd (omega (lo, mono, ux, vx, vy, e))
+    | inr rest ↦
+        elim rest
+          [ inl same ↦
+              let tails : tx ≡ ty = val_injective base tx ty same htx hty (vx ∙ e ∙ sym vy) in
+              lead_split 0 xs ∙ ap (λ n. replicate n 0 ++ tx) le ∙ ap (λ l. replicate (lead 0 ys) 0 ++ l) tails
+                ∙ sym (lead_split 0 ys)
+          | inr longer ↦
+              let some : 0 < length tx = omega in
+              let lo : base ^ (length tx - 1) ≤ val base tx = val_ge base tx (lead_drop_lead 0 xs) some in
+              let fit : length ty ≤ length tx - 1 = omega in
+              let mono : base ^ length ty ≤ base ^ (length tx - 1) = pow-le-pow_right bp fit in
+              absurd (omega (lo, mono, uy, vx, vy, e))
+          ]
+    ]
+
+-- Encoding has one answer: two Base58 forms of the same bytes are equal.
+pub encodes_once : (b s t : List ℕ) → Encodes b s → Encodes b t → s ≡ t
+encodes_once b s t es et =
+  let p58 : 0 < 58 = omega in
+  let le : lead 0 (digs s) ≡ lead 0 (digs t) = lead_digs s ∙ es.1 ∙ sym et.1 ∙ sym (lead_digs t) in
+  let same : digs s ≡ digs t = canonical 58 (digs s) (digs t) p58 es.0 et.0 le (es.2 ∙ sym et.2) in
+  sym (chars_digs s es.0) ∙ ap chars same ∙ chars_digs t et.0
+
+-- ---- The two fixed sizes
+
+pub address_checked : all_below (λ z. leb (256 ^ (25 - z)) (58 ^ (35 - z))) 26 ≡ true
+address_checked = refl
+
+-- 35 characters hold any 25 bytes.
+pub address_room : (z : ℕ) → z ≤ 25 → 256 ^ (25 - z) ≤ 58 ^ (35 - z)
+address_room z le =
+  let lt : z < 26 = omega in
+  let ok : leb (256 ^ (25 - z)) (58 ^ (35 - z)) ≡ true =
+    all_below_sound (λ k. leb (256 ^ (25 - k)) (58 ^ (35 - k))) 26 address_checked z lt in
+  grind
+
+pub seed_checked : all_below (λ z. leb (256 ^ (23 - z)) (58 ^ (32 - z))) 24 ≡ true
+seed_checked = refl
+
+-- 32 characters hold any 23 bytes.
+pub seed_room : (z : ℕ) → z ≤ 23 → 256 ^ (23 - z) ≤ 58 ^ (32 - z)
+seed_room z le =
+  let lt : z < 24 = omega in
+  let ok : leb (256 ^ (23 - z)) (58 ^ (32 - z)) ≡ true =
+    all_below_sound (λ k. leb (256 ^ (23 - k)) (58 ^ (32 - k))) 24 seed_checked z lt in
+  grind
+
+pub address_roomy : (nb nd nc : ℕ) → nb ≡ 25 → nd ≡ 35 → nc ≡ 35 → Roomy nb nd nc
+address_roomy nb nd nc e1 e2 e3 =
+  let zero_le : 0 ≤ 25 = omega in
+  let base : Roomy 25 35 35 = (address_room 0 zero_le, omega, address_room) in
+  subst (λ n. Roomy n nd nc) (sym e1) (subst (λ n. Roomy 25 n nc) (sym e2) (subst (λ n. Roomy 25 35 n) (sym e3) base))
+
+pub seed_roomy : (nb nd nc : ℕ) → nb ≡ 23 → nd ≡ 32 → nc ≡ 32 → Roomy nb nd nc
+seed_roomy nb nd nc e1 e2 e3 =
+  let zero_le : 0 ≤ 23 = omega in
+  let base : Roomy 23 32 32 = (seed_room 0 zero_le, omega, seed_room) in
+  subst (λ n. Roomy n nd nc) (sym e1) (subst (λ n. Roomy 23 n nc) (sym e2) (subst (λ n. Roomy 23 32 n) (sym e3) base))

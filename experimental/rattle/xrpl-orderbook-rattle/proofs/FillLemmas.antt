@@ -1,0 +1,61 @@
+-- Arithmetic behind the fill (`specs/Fill.antt`): rounding up, and the two ways a fill is limited.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Nat use
+    div-add-mod', div-lt_iff_lt-mul, div-mul-le_self, le_of_mul-le-mul_right, lt-div-mul-add,
+    lt_of_mul-lt-mul_right, mod-lt, mul-le-mul_right
+from Rattle.xrpl_orderbook.specs.Fill use ceil_div, dead, inp, out
+
+-- `ceil_div n d` is the least `k` with `n ≤ k * d`.
+pub ceil_upper : (n d : ℕ) → 0 < d → n ≤ ceil_div n d * d
+ceil_upper n d live = grind (div-add-mod' n d, mod-lt n live)
+
+pub ceil_tight : (n d : ℕ) → 0 < d → ceil_div n d * d < n + d
+ceil_tight n d live = grind (div-add-mod' n d, mod-lt n live)
+
+pub ceil_le : (n d k : ℕ) → 0 < d → n ≤ k * d → ceil_div n d ≤ k
+ceil_le n d k live fits =
+  let below : ceil_div n d * d < (k + 1) * d = omega (ceil_tight n d live, fits) in
+  omega (lt_of_mul-lt-mul_right d below)
+
+pub ceil_pos : (n d : ℕ) → 0 < d → 0 < n → 0 < ceil_div n d
+ceil_pos n d live some =
+  let cases : (ceil_div n d ≡ 0) ⊎ (0 < ceil_div n d) = omega in
+  elim cases
+    [ inl none ↦
+        let flat : ceil_div n d * d ≡ 0 * d = ap (λ c. c * d) none in
+        absurd (omega (ceil_upper n d live, flat, some))
+    | inr above ↦ above
+    ]
+
+-- Paying for at most the whole funded offer costs at most what the maker asks.
+pub cost_le_asked : (w mg mp : ℕ) → 0 < mg → w ≤ mg → ceil_div (w * mp) mg ≤ mp
+cost_le_asked w mg mp live small = ceil_le (w * mp) mg mp live (omega (mul-le-mul_right mp small))
+
+-- The whole funded offer costs exactly what the maker asks.
+pub cost_of_all : (mg mp : ℕ) → 0 < mg → ceil_div (mg * mp) mg ≡ mp
+cost_of_all mg mp live =
+  let upper : mg * mp ≤ ceil_div (mg * mp) mg * mg = ceil_upper (mg * mp) mg live in
+  let flip : mp * mg ≤ ceil_div (mg * mp) mg * mg = omega upper in
+  omega (cost_le_asked mg mg mp live omega, le_of_mul-le-mul_right flip live)
+
+-- A taker who can't pay for `w` buys less than `w`.
+pub limited_lt : (tg w mg mp : ℕ) → 0 < mg → 0 < mp → tg < ceil_div (w * mp) mg → tg * mg / mp < w
+limited_lt tg w mg mp live_g live_p short =
+  let next : tg + 1 ≤ ceil_div (w * mp) mg = omega short in
+  let scaled : (tg + 1) * mg ≤ ceil_div (w * mp) mg * mg = mul-le-mul_right mg next in
+  let under : tg * mg < w * mp = omega (scaled, ceil_tight (w * mp) mg live_g) in
+  (div-lt_iff_lt-mul live_p).1 under
+
+-- The three shapes of a fill: nothing, all that is wanted and funded, or all that the taker can pay for.
+pub fill_cases : (tg tp mg mp : ℕ) →
+    ((mg ≡ 0) ⊎ (mp ≡ 0)) × (out tg tp mg mp ≡ 0) × (inp tg tp mg mp ≡ 0)
+  ⊎ ( (0 < mg) × (0 < mp) × (out tg tp mg mp ≡ min tp mg)
+      × (inp tg tp mg mp ≡ ceil_div (min tp mg * mp) mg) × (ceil_div (min tp mg * mp) mg ≤ tg)
+    ⊎ (0 < mg) × (0 < mp) × (out tg tp mg mp ≡ tg * mg / mp)
+      × (inp tg tp mg mp ≡ ceil_div (tg * mg / mp * mp) mg) × (tg < ceil_div (min tp mg * mp) mg) )
+fill_cases tg tp mg mp = grind
