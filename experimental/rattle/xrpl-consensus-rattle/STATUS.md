@@ -3,7 +3,7 @@
 Experimental, research-only. Rattle (`.rt`) kernels of four pure pieces of `crates/xrpl-consensus`, with AnTT
 specifications and machine-checked proofs. Not part of the Cargo workspace; nothing here is wired into Challenger.
 
-Last verified: 2026-12-19 16:12 UTC, in the `rattle-dev` container on the Mac Pro (`/work/experimental-consensus`,
+Last verified: 2026-12-19 16:12 UTC, on an x86-64 Linux host (
 Rattle checkout `3237c1496`, Bazel 9.3.1, isolated `--output_base=/tmp/bazel-consensus`).
 
 ## Results
@@ -164,13 +164,13 @@ is a stand-alone Cargo package (own `[workspace]`, own lock file) that depends o
 ## Reproduce
 
 ```sh
-# in the rattle-dev container
-cd /work/experimental-consensus
+# on x86-64 Linux with Rattle
+cd experimental/rattle/xrpl-consensus-rattle
 bazel --output_base=/tmp/bazel-consensus build //:xrpl_consensus     # proofs
 bazel --output_base=/tmp/bazel-consensus test //...                  # run-time tests
 bazel --output_base=/tmp/bazel-consensus run //:xrpl_consensus.dev   # incremental check while editing
 
-# on the host
+# differential check against production xrpl-consensus
 python3 tools/mirror.py
 cd differential && CARGO_TARGET_DIR=/tmp/xrpl-consensus-rattle-target cargo test --offline
 ```

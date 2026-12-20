@@ -3,6 +3,6 @@
 **/MODULE.bazel.lock
 **/target/
 /diff-harness/out/
-/fable-*.log
-/run-fable*.sh
+/*.log
+/run-*.sh
 /results/

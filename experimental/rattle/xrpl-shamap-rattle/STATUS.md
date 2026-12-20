@@ -100,8 +100,8 @@ and `proofs/Lists.antt` (`at_shift`, `window_next`, `window_nonzero`, `all_zero_
 
 ## `bazel test` result
 
-In the `rattle-dev` container, `/work/experimental-shamap`, Bazel 9.3.1, Rattle at
-`/work/rattle/rattle`:
+On an x86-64 Linux host, Bazel 9.3.1, Rattle at
+`../rattle/rattle`:
 
 ```
 $ bazel --output_base=/tmp/bazel-shamap test //... --test_output=all --nocache_test_results
@@ -121,7 +121,7 @@ Executed 1 out of 1 test: 1 test passes.
 ```
 
 Exit status 0. The build is what checks the proofs (`Checking the theorem of //:xrpl_shamap`).
-The final sources were rebuilt after the last edit, and the local and container trees have the same
+The final sources were rebuilt after the last edit, and all checked-in sources have the same
 SHA-256 over `src/ specs/ proofs/ rust/ BUILD.bazel`.
 
 ### The build refuses broken code
@@ -180,14 +180,12 @@ as modules of `rust/lib.rs` rather than as stand-alone crate roots.
 
 - `rustup target add aarch64-apple-ios aarch64-linux-android wasm32-wasip1 aarch64-apple-darwin`
   on the host toolchain, needed for the portability check.
-- Bazel output base `/tmp/bazel-shamap` in the container; scratch files under `/tmp/shamap-w` on
-  the host.
 
 ## Reproduce
 
 ```sh
-# Proofs and tests (inside the rattle-dev container)
-cd /work/experimental-shamap && bazel --output_base=/tmp/bazel-shamap test //...
+# Proofs and tests (x86-64 Linux with Rattle)
+cd experimental/rattle/xrpl-shamap-rattle && bazel test //...
 # Fast iteration on open goals
 bazel --output_base=/tmp/bazel-shamap run //:xrpl_shamap.dev -- --only inner
 # rustc portability (on the host, from this directory)

@@ -4,7 +4,7 @@ Verified XRPL transaction-engine arithmetic kernel, in pure Rattle (`.rt`) with 
 Research-only; not part of the Cargo workspace.
 
 - **State:** every goal proved. No axioms, no `proved = False`, no `unproved` modules.
-- **Checked:** 2026-12-19, in the `rattle-dev` container at `/work/experimental-txengine/`, with
+- **Checked:** 2026-12-19, on an x86-64 Linux host with
   `bazel --output_base=/tmp/bazel-txengine`.
 - **Target:** `#![targets("x86_64-linux")]`. Every function is `#[total]`: it never panics, never
   overflows, never divides by zero, and terminates.
@@ -156,7 +156,7 @@ including every overflow, cast and division goal, are closed by the default tact
 ## Reproduce
 
 ```sh
-cd /work/experimental-txengine
+cd experimental/rattle/xrpl-txengine-rattle
 bazel --output_base=/tmp/bazel-txengine build //...
 bazel --output_base=/tmp/bazel-txengine test //...
 ```

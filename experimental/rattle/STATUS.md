@@ -5,7 +5,7 @@ committed or pushed. This file covers `xrpl-codec-rattle/`, `xrpl-light-rattle/`
 sibling `xrpl-consensus-rattle/`, `xrpl-shamap-rattle/`, `xrpl-txengine-rattle/` come from other runs and have
 their own status files).
 
-Last verified 2026-12-19 in the `rattle-dev` container on the Mac Pro (`/work/experimental`, Rattle checkout
+Last verified 2026-12-19 on an x86-64 Linux host (Rattle checkout
 `3237c1496`, Bazel 9.3.1); `cargo` parts on Linux build host with rustc 1.100.0. Log: `results/bazel-final.log`.
 
 ## Results
