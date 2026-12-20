@@ -762,7 +762,9 @@ impl RelayNodeTelemetry {
         if self.proofs_served == 0 {
             None
         } else {
-            Some(hits.min(self.proofs_served).saturating_mul(100) / self.proofs_served)
+            let clamped = u128::from(hits.min(self.proofs_served));
+            let served = u128::from(self.proofs_served);
+            Some((clamped * 100 / served) as u64)
         }
     }
 
@@ -809,21 +811,53 @@ pub(crate) struct MeshManifest {
 /// Maximum length (in chars) kept from untrusted directory strings such as `label`.
 const MESH_TEXT_MAX_CHARS: usize = 64;
 
-/// Sanitizes an untrusted directory string for terminal display: drops control characters
-/// (ESC, newline, tab, C1 controls, ...) and caps the length at [`MESH_TEXT_MAX_CHARS`]
-/// (ending in `…` when truncated). Returns `None` if nothing printable remains.
-fn sanitize_mesh_text(raw: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+/// Maximum length (in chars) kept from untrusted manifest poll error strings.
+const MESH_ERROR_MAX_CHARS: usize = 120;
+
+/// Hard upper bound on relay entries parsed from a single `/network.json` manifest.
+const MAX_MESH_MANIFEST_RELAYS: usize = 512;
+
+/// Upper bound on manifest `ttl_secs` so an untrusted manifest cannot suppress expiry indefinitely.
+const MESH_MAX_TTL_SECS: u64 = 86_400;
+
+fn is_unsafe_terminal_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Sanitizes an untrusted string for terminal display: drops control and bidi-override
+/// characters and caps length at `max_chars` (ending in `…` when truncated).
+fn sanitize_terminal_text(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !is_unsafe_terminal_char(*c))
+        .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.chars().count() <= MESH_TEXT_MAX_CHARS {
+    if trimmed.chars().count() <= max_chars {
         return Some(trimmed.to_owned());
     }
-    let mut out: String = trimmed.chars().take(MESH_TEXT_MAX_CHARS - 1).collect();
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     Some(out)
+}
+
+/// Sanitizes an untrusted directory string for terminal display: drops control characters
+/// (ESC, newline, tab, C1 controls, ...) and caps the length at [`MESH_TEXT_MAX_CHARS`]
+/// (ending in `…` when truncated). Returns `None` if nothing printable remains.
+fn sanitize_mesh_text(raw: &str) -> Option<String> {
+    sanitize_terminal_text(raw, MESH_TEXT_MAX_CHARS)
+}
+
+/// Sanitizes an untrusted manifest poll error string before storing or rendering it.
+fn sanitize_mesh_error(raw: &str) -> String {
+    sanitize_terminal_text(raw, MESH_ERROR_MAX_CHARS)
+        .unwrap_or_else(|| "manifest poll error".to_owned())
 }
 
 fn relay_opt_str(node: &Value, key: &str) -> Option<String> {
@@ -859,8 +893,8 @@ pub(crate) fn parse_mesh_manifest_full(body: &str) -> Result<MeshManifest, Strin
         .and_then(Value::as_array)
         .ok_or_else(|| "mesh manifest missing `nodes` array".to_owned())?;
 
-    let mut out = Vec::with_capacity(nodes.len());
-    for item in nodes {
+    let mut out = Vec::with_capacity(nodes.len().min(MAX_MESH_MANIFEST_RELAYS));
+    for item in nodes.iter().take(MAX_MESH_MANIFEST_RELAYS) {
         if !item.is_object() {
             continue;
         }
@@ -1004,23 +1038,32 @@ pub struct MeshFleetStatus {
 
 impl MeshFleetStatus {
     /// Records a successful poll.
+    ///
+    /// If the manifest's `generated_at` is unchanged from the previous poll, preserve the
+    /// initial `fetched_at` so a stuck or future-dated manifest continues aging monotonically
+    /// (including across clock crossover) until a genuinely newer manifest is published.
     fn record_ok(&mut self, manifest: &MeshManifest, now: u64) {
+        let same_manifest = manifest.generated_at.is_some()
+            && self.generated_at == manifest.generated_at
+            && self.fetched_at.is_some();
         self.generated_at = manifest.generated_at;
         self.ttl_secs = manifest.ttl_secs;
-        self.fetched_at = Some(now);
+        if !same_manifest {
+            self.fetched_at = Some(now);
+        }
         self.last_error = None;
     }
 
     /// Records a failed poll; previously fetched rows and metadata are kept.
     fn record_err(&mut self, err: String) {
-        self.last_error = Some(err);
+        self.last_error = Some(sanitize_mesh_error(&err));
     }
 }
 
 /// State sent from the background manifest poller to the render loop.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MeshFleetState {
-    relays: Vec<RelayNodeTelemetry>,
+    relays: std::sync::Arc<[RelayNodeTelemetry]>,
     status: MeshFleetStatus,
 }
 
@@ -1033,24 +1076,31 @@ enum MeshStaleness {
     Expired { age_secs: u64, ttl_secs: u64 },
 }
 
-/// Age of the manifest in seconds: `now - generated_at` when published, otherwise the time
-/// since the last successful local fetch. If `generated_at` is ahead of the local clock
-/// (clock skew between this host and the directory), the local fetch time is used instead.
+/// Age of the manifest in seconds: `now - min(generated_at, fetched_at)` when `generated_at`
+/// is published and `<= now` (preventing a future-dated manifest from becoming fresh again at
+/// clock crossover), otherwise the time since the initial local fetch.
 /// `None` if nothing was ever fetched.
 fn mesh_manifest_age_secs(status: &MeshFleetStatus, now: u64) -> Option<u64> {
-    match status.generated_at {
-        Some(generated) if generated <= now => Some(now - generated),
-        _ => status.fetched_at.map(|t| now.saturating_sub(t)),
+    match (status.generated_at, status.fetched_at) {
+        (Some(generated), Some(fetched)) if generated <= now => {
+            Some(now.saturating_sub(generated.min(fetched)))
+        }
+        (Some(generated), None) if generated <= now => Some(now - generated),
+        (_, Some(fetched)) => Some(now.saturating_sub(fetched)),
+        _ => None,
     }
 }
 
 /// Returns the staleness reason, if any. A failed poll wins over an expired manifest.
 fn mesh_staleness(status: &MeshFleetStatus, now: u64) -> Option<MeshStaleness> {
     if let Some(err) = &status.last_error {
-        return Some(MeshStaleness::PollFailed(err.clone()));
+        return Some(MeshStaleness::PollFailed(sanitize_mesh_error(err)));
     }
     let age = mesh_manifest_age_secs(status, now)?;
-    let ttl = status.ttl_secs.unwrap_or(MESH_DEFAULT_TTL_SECS);
+    let ttl = status
+        .ttl_secs
+        .unwrap_or(MESH_DEFAULT_TTL_SECS)
+        .min(MESH_MAX_TTL_SECS);
     (age > ttl).then_some(MeshStaleness::Expired {
         age_secs: age,
         ttl_secs: ttl,
@@ -1923,7 +1973,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
             match fetch_mesh_manifest(&mesh_url).await {
                 Ok(manifest) => {
                     state.status.record_ok(&manifest, unix_now_secs());
-                    state.relays = manifest.relays;
+                    state.relays = std::sync::Arc::from(manifest.relays);
                 }
                 Err(err) => state.status.record_err(err),
             }
@@ -2030,7 +2080,7 @@ pub async fn run_tui(args: &TuiArgs) -> Result<(), ValidatorError> {
     loop {
         if mesh_rx.has_changed().unwrap_or(false) {
             let state = mesh_rx.borrow_and_update().clone();
-            view.mesh_relays = state.relays;
+            view.mesh_relays = state.relays.to_vec();
             view.mesh_status = state.status;
             need_redraw = true;
         }
@@ -2555,10 +2605,12 @@ pub fn render_frame_with_state(
             ));
         }
 
-        // 4b. Compact 1-line Challenger Mesh Relay Fleet summary when live data is available
-        if !view.mesh_relays.is_empty() {
+        // 4b. Compact 1-line Challenger Mesh Relay Fleet summary when live data or poll error is present
+        if !view.mesh_relays.is_empty() || view.mesh_status.last_error.is_some() {
             out_lines.push(render_mesh_fleet_summary_line(
                 &view.mesh_relays,
+                &view.mesh_status,
+                unix_now_secs(),
                 width,
                 palette,
             ));
@@ -3745,39 +3797,66 @@ fn node_validated_seq(node: &NodeState) -> Option<u64> {
 
 /// Aggregate cache hit percentage over relays that report cache hits, or `None`.
 fn mesh_aggregate_cache_pct(relays: &[RelayNodeTelemetry]) -> Option<u64> {
-    let mut hits = 0u64;
-    let mut served = 0u64;
+    let mut hits = 0u128;
+    let mut served = 0u128;
     for r in relays {
         if let Some(h) = r.proof_cache_hits {
-            hits = hits.saturating_add(h.min(r.proofs_served));
-            served = served.saturating_add(r.proofs_served);
+            hits = hits.saturating_add(u128::from(h.min(r.proofs_served)));
+            served = served.saturating_add(u128::from(r.proofs_served));
         }
     }
-    hits.saturating_mul(100).checked_div(served)
+    hits.saturating_mul(100)
+        .checked_div(served)
+        .map(|pct| pct as u64)
 }
 
 fn render_mesh_fleet_summary_line(
     relays: &[RelayNodeTelemetry],
+    status: &MeshFleetStatus,
+    now: u64,
     width: usize,
     palette: ThemePalette,
 ) -> String {
+    let stale = mesh_staleness(status, now);
+    if relays.is_empty() {
+        let label = if stale.is_some() {
+            format!("{}⚠ OFFLINE{RESET}", palette.danger)
+        } else {
+            format!("{}awaiting telemetry{RESET}", palette.muted)
+        };
+        let line = format!(
+            " {BOLD}{}MESH FLEET{RESET} {}│{RESET} {label} {BOLD}{}[m]{RESET}",
+            palette.accent, palette.border, palette.bright,
+        );
+        return truncate_visible(&line, width);
+    }
+
     let total = relays.len();
     let live = relays.iter().filter(|r| r.healthy).count();
-    let total_clients: u64 = relays.iter().map(|r| r.clients).sum();
-    let total_hedged: u64 = relays.iter().map(|r| r.proof_hedged).sum();
+    let total_clients: u64 = relays.iter().fold(0u64, |acc, r| acc.saturating_add(r.clients));
+    let total_hedged: u64 = relays
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.proof_hedged));
 
     let cache_str = mesh_aggregate_cache_pct(relays)
         .map_or_else(|| "n/a cache".to_owned(), |pct| format!("{pct}% cache"));
-    let health_color = if live == total && total > 0 {
+    let health_color = if stale.is_some() {
+        palette.warn
+    } else if live == total && total > 0 {
         palette.primary
     } else if live > 0 {
         palette.warn
     } else {
         palette.danger
     };
+    let stale_badge = if stale.is_some() {
+        format!(" {}·{RESET} {BOLD}{}⚠ STALE{RESET}", palette.muted, palette.warn)
+    } else {
+        String::new()
+    };
 
     let line = format!(
-        " {BOLD}{}MESH FLEET{RESET} {}│{RESET} {health_color}{live}/{total} relays{RESET} {}·{RESET} {}{} clients{RESET} {}·{RESET} {}{cache_str}{RESET} {}·{RESET} {}{} hedged{RESET} {BOLD}{}[m]{RESET}",
+        " {BOLD}{}MESH FLEET{RESET} {}│{RESET} {health_color}{live}/{total} relays{RESET}{stale_badge} {}·{RESET} {}{} clients{RESET} {}·{RESET} {}{cache_str}{RESET} {}·{RESET} {}{} hedged{RESET} {BOLD}{}[m]{RESET}",
         palette.accent,
         palette.border,
         palette.muted,
@@ -3822,9 +3901,13 @@ fn render_mesh_fleet_card(
 
     let total = relays.len();
     let live = relays.iter().filter(|r| r.healthy).count();
-    let total_clients: u64 = relays.iter().map(|r| r.clients).sum();
-    let total_proofs: u64 = relays.iter().map(|r| r.proofs_served).sum();
-    let total_hedged: u64 = relays.iter().map(|r| r.proof_hedged).sum();
+    let total_clients: u64 = relays.iter().fold(0u64, |acc, r| acc.saturating_add(r.clients));
+    let total_proofs: u64 = relays
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.proofs_served));
+    let total_hedged: u64 = relays
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.proof_hedged));
     let agg_cache_str =
         mesh_aggregate_cache_pct(relays).map_or_else(|| "n/a".to_owned(), |pct| format!("{pct}%"));
     let age_str = age.map_or_else(|| "n/a".to_owned(), format_mesh_duration);
@@ -6801,6 +6884,133 @@ mod tests {
         for line in card.lines() {
             assert!(visible_width(line) <= 80, "{line}");
         }
+    }
+
+    #[test]
+    fn mesh_poll_errors_are_sanitized_and_capped() {
+        let mut st = MeshFleetStatus::default();
+        st.record_err(
+            "\u{1b}[31mHTTP 502\u{1b}[0m\n\r\u{061C}\u{200E}\u{200F}\u{202E}\u{2066}spoof"
+                .to_owned(),
+        );
+        let saved = st.last_error.as_deref().unwrap();
+        for forbidden in [
+            '\u{1b}', '\n', '\r', '\u{061C}', '\u{200E}', '\u{200F}', '\u{202E}', '\u{2066}',
+        ] {
+            assert!(!saved.contains(forbidden), "{saved:?}");
+        }
+        assert!(saved.contains("HTTP 502"), "{saved}");
+
+        // Direct construction with control chars is also sanitized by mesh_staleness.
+        let raw_st = MeshFleetStatus {
+            last_error: Some("bad\x1b[2Jstatus\n".to_owned()),
+            ..MeshFleetStatus::default()
+        };
+        let Some(MeshStaleness::PollFailed(clean)) = mesh_staleness(&raw_st, 1_000) else {
+            panic!("expected PollFailed");
+        };
+        assert!(!clean.contains('\x1b') && !clean.contains('\n'), "{clean:?}");
+
+        // Overlong error strings are capped.
+        st.record_err("e".repeat(MESH_ERROR_MAX_CHARS + 50));
+        assert_eq!(
+            st.last_error.as_deref().unwrap().chars().count(),
+            MESH_ERROR_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn mesh_repeated_future_manifest_still_expires_after_ttl() {
+        let mut st = MeshFleetStatus::default();
+        let future = MeshManifest {
+            generated_at: Some(11_000),
+            ttl_secs: Some(300),
+            ..MeshManifest::default()
+        };
+        st.record_ok(&future, 10_000);
+        // Repeatedly polling the same future-dated manifest must not reset fetched_at.
+        st.record_ok(&future, 10_200);
+        assert_eq!(st.fetched_at, Some(10_000));
+        st.record_ok(&future, 10_301);
+        assert_eq!(
+            mesh_staleness(&st, 10_301),
+            Some(MeshStaleness::Expired {
+                age_secs: 301,
+                ttl_secs: 300,
+            })
+        );
+        // Even once local clock crosses generated_at (11_000), the same manifest stays expired.
+        st.record_ok(&future, 11_000);
+        assert_eq!(
+            mesh_staleness(&st, 11_000),
+            Some(MeshStaleness::Expired {
+                age_secs: 1_000,
+                ttl_secs: 300,
+            })
+        );
+        // A genuinely newer manifest resets freshness.
+        let newer = MeshManifest {
+            generated_at: Some(11_005),
+            ttl_secs: Some(300),
+            ..MeshManifest::default()
+        };
+        st.record_ok(&newer, 11_010);
+        assert_eq!(mesh_manifest_age_secs(&st, 11_010), Some(5));
+        assert_eq!(mesh_staleness(&st, 11_010), None);
+    }
+
+    #[test]
+    fn mesh_manifest_caps_relay_count_and_handles_u64_max_cache() {
+        let nodes: Vec<Value> = (0..(MAX_MESH_MANIFEST_RELAYS + 10))
+            .map(|i| json!({ "id": format!("r-{i}"), "region": "eu" }))
+            .collect();
+        let body = json!({ "nodes": nodes }).to_string();
+        let parsed = parse_mesh_manifest_full(&body).unwrap();
+        assert_eq!(parsed.relays.len(), MAX_MESH_MANIFEST_RELAYS);
+
+        let maxed = RelayNodeTelemetry {
+            proofs_served: u64::MAX,
+            proof_cache_hits: Some(u64::MAX),
+            ..RelayNodeTelemetry::default()
+        };
+        assert_eq!(maxed.cache_hit_pct(), Some(100));
+        assert_eq!(
+            mesh_aggregate_cache_pct(&[maxed.clone(), maxed]),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn mesh_compact_summary_shows_stale_and_offline() {
+        let m = live_mesh_manifest();
+        let now = 1_797_505_805;
+        let stale_st = MeshFleetStatus {
+            generated_at: Some(now - 900),
+            ttl_secs: Some(300),
+            fetched_at: Some(now),
+            last_error: None,
+        };
+        let line = strip_for_test(&render_mesh_fleet_summary_line(
+            &m.relays,
+            &stale_st,
+            now,
+            120,
+            TuiTheme::default().palette(),
+        ));
+        assert!(line.contains("STALE"), "{line}");
+
+        let offline_st = MeshFleetStatus {
+            last_error: Some("connection refused".to_owned()),
+            ..MeshFleetStatus::default()
+        };
+        let offline = strip_for_test(&render_mesh_fleet_summary_line(
+            &[],
+            &offline_st,
+            now,
+            120,
+            TuiTheme::default().palette(),
+        ));
+        assert!(offline.contains("OFFLINE"), "{offline}");
     }
 
     #[test]
