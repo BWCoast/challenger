@@ -1,0 +1,47 @@
+-- Theorems about the amount words of `specs/Amount.antt`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_codec.specs.Amount use Canonical, InRange, IsWord, value, xrp_value, xrp_word, zero_value
+from Rattle.xrpl_codec.types use CodecError, InvalidAmount, amount-IouValue as IouValue
+
+-- XRP round trip: a word that the encoder gives decodes to the same drops, and to the same sign
+-- unless the amount is zero, whose sign is always positive.
+pub xrp_roundtrip : (drops : ℕ) (negative : Bool) (w : ℕ) → xrp_word drops negative ≡ Ok w
+  → xrp_value w ≡ Ok (drops, negative && not (eqb drops 0))
+xrp_roundtrip drops true w h = grind
+xrp_roundtrip drops false w h = grind
+
+-- XRP canonicality: an accepted word is the encoder's word for what it decodes to.
+pub xrp_canonical : (w drops : ℕ) (negative : Bool) → xrp_value w ≡ Ok (drops, negative)
+  → xrp_word drops negative ≡ Ok w
+xrp_canonical w drops true h = grind
+xrp_canonical w drops false h = grind
+
+-- An XRP word never has the IOU bit, and its drops are below 2^61.
+pub xrp_word_bounds : (drops : ℕ) (negative : Bool) (w : ℕ) → xrp_word drops negative ≡ Ok w
+  → (w < 9223372036854775808) × (drops < 2305843009213693952)
+xrp_word_bounds drops true w h = grind
+xrp_word_bounds drops false w h = grind
+
+-- IOU: a canonical value has at most one wire word.
+pub iou_word_unique : (v : IouValue) (w1 w2 : ℕ) → IsWord v w1 → IsWord v w2 → w1 ≡ w2
+iou_word_unique v w1 w2 (inl a) (inl b) = grind
+iou_word_unique v w1 w2 (inl a) (inr b) = absurd (omega (a.0, b.0.0))
+iou_word_unique v w1 w2 (inr a) (inl b) = absurd (omega (a.0.0, b.0))
+iou_word_unique v w1 w2 (inr a) (inr b) = grind
+
+-- IOU: an IOU word always has bit 63, so it is never an XRP word.
+pub iou_word_is_issued : (v : IouValue) (w : ℕ) → IsWord v w → 9223372036854775808 ≤ w
+iou_word_is_issued v w (inl a) = omega a.1
+iou_word_is_issued v w (inr a) = omega (a.1.2)

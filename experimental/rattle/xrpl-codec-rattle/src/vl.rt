@@ -1,0 +1,71 @@
+//! Variable-length (VL) prefix encoding and decoding (`0..=918_744` bytes).
+//!
+//! Mirrors `crates/xrpl-codec/src/vl.rs` (`encode_vl_len` / `decode_vl_len`), which in turn
+//! matches `rippled`'s `Serializer::addEncoded` / `SerialIter::getVLDataLength`.
+
+use crate::CodecError;
+
+/// Maximum byte length representable by a 3-byte XRPL VL prefix.
+pub const MAX_VL_LEN: usize = 918_744;
+
+/// Appends the canonical VL length prefix of `len` to `out`.
+#[total]
+pub fn encode_vl(len: usize, out: &mut Vec<u8>) -> Result<(), CodecError>
+    ensures bytes { out.new ≡ out.old ++ specs.vl.encode len }
+    ensures status { result ≡ specs.vl.encode_status len }
+{
+    if len <= 192 {
+        out.push(len as u8);
+    } else if len <= 12_480 {
+        let adjusted = len - 193;
+        out.push(193 + (adjusted >> 8) as u8);
+        out.push((adjusted & 0xFF) as u8);
+    } else if len <= MAX_VL_LEN {
+        let adjusted = len - 12_481;
+        out.push(241 + (adjusted >> 16) as u8);
+        out.push(((adjusted >> 8) & 0xFF) as u8);
+        out.push((adjusted & 0xFF) as u8);
+    } else {
+        return Err(CodecError::VlLengthTooLarge);
+    }
+    Ok(())
+}
+
+/// Decodes a VL length prefix at `buf[pos..]`. Returns `(len, prefix_len)`.
+///
+/// Rejects `0xFF`, lengths above `918_744`, and truncated input, for any `buf` and `pos`.
+#[total]
+pub fn decode_vl(buf: &[u8], pos: usize) -> Result<(usize, usize), CodecError>
+    ensures { result ≡ specs.vl.decode (drop pos buf.now) }
+    ensures bounds {
+        (len n : ℕ) → result ≡ Ok (len, n)
+        → (len ≤ 918744) × (1 ≤ n) × (n ≤ 3) × (pos + n ≤ length buf.now)
+    }
+{
+    if pos >= buf.len() {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let b0 = buf[pos] as usize;
+    if b0 <= 192 {
+        Ok((b0, 1))
+    } else if b0 <= 240 {
+        if buf.len() - pos < 2 {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let b1 = buf[pos + 1] as usize;
+        Ok((193 + (b0 - 193) * 256 + b1, 2))
+    } else if b0 <= 254 {
+        if buf.len() - pos < 3 {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let b1 = buf[pos + 1] as usize;
+        let b2 = buf[pos + 2] as usize;
+        let len = 12_481 + (b0 - 241) * 65_536 + b1 * 256 + b2;
+        if len > MAX_VL_LEN {
+            return Err(CodecError::VlLengthTooLarge);
+        }
+        Ok((len, 3))
+    } else {
+        Err(CodecError::InvalidVlLength)
+    }
+}

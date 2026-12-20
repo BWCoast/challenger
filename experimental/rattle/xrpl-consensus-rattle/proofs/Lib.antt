@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod CanonicalLemmas
+pub mod CanonicalTheorems
+pub mod DisputeTheorems
+pub mod QuorumLemmas
+pub mod QuorumTheorems
+pub mod TimingTheorems
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
+from Rattle.xrpl_consensus.crate.proofs.CanonicalLemmas use xor_take_next
+from Rattle.xrpl_consensus.crate.proofs.QuorumLemmas use
+    count_done, count_fresh, count_le, count_mark, count_unseen, replicate_next, step_marked, step_outside,
+    step_repeat
+from Rattle.xrpl_consensus.crate.needs use quorum-tally-loop-s-preserved-goal
+from Rattle.xrpl_consensus.specs.Quorum use count, either, flag, member
+
+pub ruleset default_tactic = (with_elements, append-nil, append_assoc, drop_next, written_next, xor_take_next,
+  replicate_next, count_unseen, count_fresh, count_done, count_le)
+
+-- Each signer is out of range, already marked, or newly marked: `step_outside`, `step_repeat`, `step_marked`.
+pub quorum-tally-loop-s-preserved {𝓁} : quorum-tally-loop-s-preserved-goal {𝓁}
+quorum-tally-loop-s-preserved known =
+  elim known.if-s-unl_size.branch
+    [ inl way ↦
+        elim way.if-not-deref.branch
+          [ inl fresh ↦
+              grind (with_elements,
+                count_mark known.args.unl_size known.loop-s.seen known.in-Some.field-0.now,
+                step_marked known.args.unl_size known.loop-s.seen known.in-Some.field-0.now known.borrow-next.new)
+          | inr again ↦
+              grind (with_elements,
+                step_repeat known.args.unl_size (flag known.loop-s.seen) known.in-Some.field-0.now known.borrow-next.new)
+          ]
+    | inr way ↦
+        grind (with_elements,
+          step_outside known.args.unl_size (flag known.loop-s.seen) known.in-Some.field-0.now known.borrow-next.new)
+    ]

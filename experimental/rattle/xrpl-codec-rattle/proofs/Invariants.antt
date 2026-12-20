@@ -1,0 +1,81 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.xrpl_codec.crate.given use
+    amount-normalize_iou-given,
+    ser-all_zero-given, ser-pathset_len-given, ser-scan_object-given, ser-serialize_fields-given,
+    ser-skip_container-given
+from Rattle.xrpl_codec.specs.Amount use InRange, max_mantissa, min_mantissa
+from Rattle.xrpl_codec.specs.Ser use Ascending, Chain, Indexed, encode, keys, span_keys
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What is written so far, followed by what the remaining fields encode to, is the whole object;
+-- and the keys still to come continue an ascending run from the last key written.
+abbrev pub ser-serialize_fields {𝓁} : ser-serialize_fields-given {𝓁, _}
+ser-serialize_fields = record {
+  loop-field = λ now.
+    (now.out.old ++ encode now.for_signing now.field-iterator
+      ≡ now.args.out.old ++ encode now.args.for_signing now.args.fields.now)
+    × (now.for_signing ≡ now.args.for_signing)
+    × (Ascending now.prev (keys now.for_signing now.field-iterator)
+      → Ascending 0 (keys now.args.for_signing now.args.fields.now));
+}
+
+abbrev pub ser-all_zero {𝓁} : ser-all_zero-given {𝓁, _}
+ser-all_zero = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub ser-pathset_len {𝓁} : ser-pathset_len-given {𝓁, _}
+ser-pathset_len = record {
+  elements = λ now. (now.pos ≤ now.p) × (now.p ≤ length now.buf.now);
+  elements-measure = λ now. length now.buf - now.p;
+}
+
+-- The stack of open containers is never empty and never deeper than `MAX_DEPTH`.
+abbrev pub ser-skip_container {𝓁} : ser-skip_container-given {𝓁, _}
+ser-skip_container = record {
+  items = λ now.
+    (now.pos ≤ now.p) × (now.p ≤ length now.buf.now) × (1 ≤ now.depth) × (now.depth ≤ 10)
+    × (length now.kinds ≡ 10) × (length now.prevs ≡ 10);
+  items-measure = λ now. length now.buf - now.p;
+}
+
+-- The spans found so far index `buf[0..pos]`, and their keys ascend up to `prev`.
+abbrev pub ser-scan_object {𝓁} : ser-scan_object-given {𝓁, _}
+ser-scan_object = record {
+  fields = λ now.
+    (now.pos ≤ length now.buf.now)
+    × Indexed now.buf.now 0 now.pos now.spans
+    × Chain 0 (span_keys now.spans) now.prev;
+  fields-measure = λ now. length now.buf - now.pos;
+}
+
+-- Scaling up keeps the mantissa positive; scaling down keeps it at least 10^15 and the dropped
+-- digit a digit. A mantissa and exponent that start in range are never touched, which gives the
+-- fixed-point clause.
+abbrev pub amount-normalize_iou {𝓁} : amount-normalize_iou-given {𝓁, _}
+amount-normalize_iou = record {
+  up = λ now.
+    (1 ≤ now.m)
+    × (InRange now.args.mantissa now.args.exponent → (now.m ≡ now.args.mantissa) × (now.e ≡ now.args.exponent));
+  up-measure = λ now. min_mantissa - now.m;
+  down = λ now.
+    (min_mantissa ≤ now.m) × (now.last_dropped < 10)
+    × (InRange now.args.mantissa now.args.exponent
+      → (now.m ≡ now.args.mantissa) × (now.e ≡ now.args.exponent) × (now.last_dropped ≡ 0) × (now.sticky ≡ false));
+  down-measure = λ now. now.m;
+}

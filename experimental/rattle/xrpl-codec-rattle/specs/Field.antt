@@ -1,0 +1,54 @@
+-- XRPL field ID header: the mathematical encoder/decoder and sort key that the code is proved equal to.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_codec.types use CodecError, InvalidFieldHeader, UnexpectedEof
+
+abbrev pub sort_key : ℕ → ℕ → ℕ
+sort_key type_code field_code = type_code * 65536 + field_code
+
+-- The canonical header of `(t, f)`; empty when either code is zero.
+abbrev pub encode : ℕ → ℕ → List ℕ
+encode t f =
+  cond (eqb t 0 || eqb f 0) []
+    (cond (ltb t 16)
+      (cond (ltb f 16) [ t * 16 + f ] [ t * 16, f ])
+      (cond (ltb f 16) [ f, t ] [ 0, t, f ]))
+
+abbrev pub encode_status : ℕ → ℕ → Result ⊤ CodecError
+encode_status t f = cond (eqb t 0 || eqb f 0) (Err InvalidFieldHeader) (Ok tt)
+
+-- First byte has a field nibble `f` but no type nibble: the type follows.
+abbrev pub uncommon_type : ℕ → List ℕ → Result (ℕ × ℕ × ℕ) CodecError
+uncommon_type f [] = Err UnexpectedEof
+uncommon_type f (t ∷ _) = cond (ltb t 16) (Err InvalidFieldHeader) (Ok (t, f, 2))
+
+-- First byte has a type nibble `t` but no field nibble: the field follows.
+abbrev pub uncommon_field : ℕ → List ℕ → Result (ℕ × ℕ × ℕ) CodecError
+uncommon_field t [] = Err UnexpectedEof
+uncommon_field t (f ∷ _) = cond (ltb f 16) (Err InvalidFieldHeader) (Ok (t, f, 2))
+
+-- First byte is zero: type, then field.
+abbrev pub uncommon_both : List ℕ → Result (ℕ × ℕ × ℕ) CodecError
+uncommon_both [] = Err UnexpectedEof
+uncommon_both (t ∷ []) = cond (ltb t 16) (Err InvalidFieldHeader) (Err UnexpectedEof)
+uncommon_both (t ∷ f ∷ _) =
+  cond (ltb t 16) (Err InvalidFieldHeader) (cond (ltb f 16) (Err InvalidFieldHeader) (Ok (t, f, 3)))
+
+-- Decodes the header at the head of a byte string: `(type_code, field_code, header length)`.
+abbrev pub decode : List ℕ → Result (ℕ × ℕ × ℕ) CodecError
+decode [] = Err UnexpectedEof
+decode (b0 ∷ rest) =
+  cond (eqb (b0 / 16) 0)
+    (cond (eqb (b0 % 16) 0) (uncommon_both rest) (uncommon_type (b0 % 16) rest))
+    (cond (eqb (b0 % 16) 0) (uncommon_field (b0 / 16) rest) (Ok (b0 / 16, b0 % 16, 1)))

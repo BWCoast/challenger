@@ -1,0 +1,143 @@
+-- Theorems about the `CanonicalTXSet` account-key order (`specs/Canonical.antt`).
+-- `src/canonical.rt` is proved equal to `xor_bytes`, `lex_lt` and `less`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Bits use bit_xor_cancel_right
+from Rattle.xrpl_consensus.specs.Canonical use less, lex_lt, xor_bytes
+
+-- The bytewise order is a strict total order on byte strings.
+pub lex_irreflexive : (a : List ℕ) → lex_lt a a ≡ false
+lex_irreflexive [] = refl
+lex_irreflexive (x ∷ xs) = grind only (lex_irreflexive xs)
+
+pub lex_asymmetric : (a b : List ℕ) → lex_lt a b ≡ true → lex_lt b a ≡ false
+lex_asymmetric [] [] h = refl
+lex_asymmetric [] (y ∷ ys) h = refl
+lex_asymmetric (x ∷ xs) [] h = absurd (grind only h)
+lex_asymmetric (x ∷ xs) (y ∷ ys) h = grind only (h, lex_asymmetric xs ys)
+
+pub lex_transitive : (a b c : List ℕ) → lex_lt a b ≡ true → lex_lt b c ≡ true → lex_lt a c ≡ true
+lex_transitive [] [] c h1 h2 = absurd (grind only h1)
+lex_transitive [] (y ∷ ys) [] h1 h2 = absurd (grind only h2)
+lex_transitive [] (y ∷ ys) (z ∷ zs) h1 h2 = refl
+lex_transitive (x ∷ xs) [] c h1 h2 = absurd (grind only h1)
+lex_transitive (x ∷ xs) (y ∷ ys) [] h1 h2 = absurd (grind only h2)
+lex_transitive (x ∷ xs) (y ∷ ys) (z ∷ zs) h1 h2 = grind only (h1, h2, lex_transitive xs ys zs)
+
+-- Two strings that neither way are smaller are the same string.
+pub lex_connected : (a b : List ℕ) → lex_lt a b ≡ false → lex_lt b a ≡ false → a ≡ b
+lex_connected [] [] h1 h2 = refl
+lex_connected [] (y ∷ ys) h1 h2 = absurd (grind only h1)
+lex_connected (x ∷ xs) [] h1 h2 = absurd (grind only h2)
+lex_connected (x ∷ xs) (y ∷ ys) h1 h2 =
+  let heads : x ≡ y = grind only (h1, h2) in
+  let tails : xs ≡ ys = lex_connected xs ys (grind only (h1, h2)) (grind only (h1, h2)) in
+  grind only (heads, tails)
+
+-- Salting is its own inverse, so it never merges two accounts.
+pub xor_involutive : (a s : List ℕ) → length a ≤ length s → xor_bytes (xor_bytes a s) s ≡ a
+xor_involutive [] s fits = refl
+xor_involutive (x ∷ xs) [] fits = absurd (grind only fits)
+xor_involutive (x ∷ xs) (y ∷ ys) fits =
+  grind only (bit_xor_cancel_right x y, xor_involutive xs ys (grind only fits))
+
+pub xor_injective : (a b s : List ℕ) → length a ≤ length s → length b ≤ length s
+    → xor_bytes a s ≡ xor_bytes b s → a ≡ b
+xor_injective a b s fits_a fits_b same =
+  sym (xor_involutive a s fits_a) ∙ ap (λ k. xor_bytes k s) same ∙ xor_involutive b s fits_b
+
+pub xor_length : (a s : List ℕ) → length a ≡ length s → length (xor_bytes a s) ≡ length a
+xor_length [] s same = refl
+xor_length (x ∷ xs) [] same = absurd (grind only same)
+xor_length (x ∷ xs) (y ∷ ys) same = grind only (xor_length xs ys (grind only same))
+
+-- The comparator `less salt` is a strict order for every salt: irreflexive, asymmetric, transitive.
+pub less_irreflexive : (salt a : List ℕ) → less salt a a ≡ false
+less_irreflexive salt a = lex_irreflexive (xor_bytes a salt)
+
+pub less_asymmetric : (salt a b : List ℕ) → less salt a b ≡ true → less salt b a ≡ false
+less_asymmetric salt a b = lex_asymmetric (xor_bytes a salt) (xor_bytes b salt)
+
+pub less_transitive : (salt a b c : List ℕ) → less salt a b ≡ true → less salt b c ≡ true → less salt a c ≡ true
+less_transitive salt a b c = lex_transitive (xor_bytes a salt) (xor_bytes b salt) (xor_bytes c salt)
+
+-- It is total on accounts no longer than the salt: unordered accounts are equal.
+pub less_connected : (salt a b : List ℕ) → length a ≤ length salt → length b ≤ length salt
+    → less salt a b ≡ false → less salt b a ≡ false → a ≡ b
+less_connected salt a b fits_a fits_b h1 h2 =
+  xor_injective a b salt fits_a fits_b (lex_connected (xor_bytes a salt) (xor_bytes b salt) h1 h2)
+
+pub less_trichotomy : (salt a b : List ℕ) → length a ≤ length salt → length b ≤ length salt
+    → (less salt a b ≡ true) ⊎ ((a ≡ b) ⊎ (less salt b a ≡ true))
+less_trichotomy salt a b fits_a fits_b = go (less salt a b) refl (less salt b a) refl
+  where
+    go : (u : Bool) → less salt a b ≡ u → (v : Bool) → less salt b a ≡ v
+        → (less salt a b ≡ true) ⊎ ((a ≡ b) ⊎ (less salt b a ≡ true))
+    go true e v f = inl e
+    go false e true f = inr (inr f)
+    go false e false f = inr (inl (less_connected salt a b fits_a fits_b e f))
+
+-- Determinism of the canonical order. `Sorted salt xs`: each account sorts strictly before all later ones.
+abbrev pub Below : List ℕ → List ℕ → List (List ℕ) → Type 0
+Below salt k [] = ⊤
+Below salt k (x ∷ xs) = (less salt k x ≡ true) × Below salt k xs
+
+abbrev pub Sorted : List ℕ → List (List ℕ) → Type 0
+Sorted salt [] = ⊤
+Sorted salt (x ∷ xs) = Below salt x xs × Sorted salt xs
+
+abbrev pub In : List ℕ → List (List ℕ) → Type 0
+In k [] = ⊥
+In k (x ∷ xs) = (k ≡ x) ⊎ In k xs
+
+pub below_in : (salt k : List ℕ) (xs : List (List ℕ)) (j : List ℕ) → Below salt k xs → In j xs → less salt k j ≡ true
+below_in salt k [] j below inside = absurd inside
+below_in salt k (x ∷ xs) j below inside =
+  elim inside
+    [ inl here ↦ subst (λ v. less salt k v ≡ true) (sym here) below.0
+    | inr later ↦ below_in salt k xs j below.1 later
+    ]
+
+-- Two sorted listings of the same set of accounts are the same list: the order of a transaction set
+-- under a given salt is unique, whatever order the transactions arrived in.
+pub sorted_unique : (salt : List ℕ) (xs ys : List (List ℕ)) → Sorted salt xs → Sorted salt ys
+    → ((k : List ℕ) → In k xs → In k ys) → ((k : List ℕ) → In k ys → In k xs) → xs ≡ ys
+sorted_unique salt [] [] sx sy f g = refl
+sorted_unique salt [] (y ∷ ys) sx sy f g = absurd (g y (inl refl))
+sorted_unique salt (x ∷ xs) [] sx sy f g = absurd (f x (inl refl))
+sorted_unique salt (x ∷ xs) (y ∷ ys) sx sy f g =
+  let heads : x ≡ y =
+    elim (f x (inl refl))
+      [ inl e ↦ e
+      | inr x_later ↦
+          elim (g y (inl refl))
+            [ inl e2 ↦ sym e2
+            | inr y_later ↦
+                absurd (grind only (below_in salt y ys x sy.0 x_later, below_in salt x xs y sx.0 y_later,
+                  less_asymmetric salt x y))
+            ]
+      ] in
+  let tails : xs ≡ ys =
+    sorted_unique salt xs ys sx.1 sy.1
+      (λ k k_in.
+        elim (f k (inr k_in))
+          [ inl e ↦ absurd (grind only (below_in salt x xs k sx.0 k_in, e, heads, less_irreflexive salt x))
+          | inr ok ↦ ok
+          ])
+      (λ k k_in.
+        elim (g k (inr k_in))
+          [ inl e3 ↦ absurd (grind only (below_in salt y ys k sy.0 k_in, e3, heads, less_irreflexive salt y))
+          | inr ok2 ↦ ok2
+          ]) in
+  grind only (heads, tails)

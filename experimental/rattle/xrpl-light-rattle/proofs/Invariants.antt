@@ -1,0 +1,100 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.xrpl_light.crate.given use
+    kernel-absorb-given, kernel-child_is-given, kernel-compress-given, kernel-count_nodes-given,
+    kernel-decode_inner-given, kernel-finish_half-given, kernel-framing_is_sound-given,
+    kernel-hash_at-given, kernel-is_zero_hash-given, kernel-same_hash-given,
+    kernel-verify_inclusion-given
+from RattleGenerated.Prelude use length, ⊤, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+
+-- Every loop of `kernel.rs` gets an invariant (what keeps its indexing in bounds) and a measure
+-- (a number that drops on every pass, which is why it ends).
+
+abbrev pub kernel-compress {𝓁} : kernel-compress-given {𝓁, _}
+kernel-compress = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+  -- The schedule reads `w[j - 16]`.
+  loop-j = λ now. 16 ≤ now.j;
+  loop-j-measure = λ now. 80 - now.j;
+  loop-r = λ now. ⊤;
+  loop-r-measure = λ now. 80 - now.r;
+}
+
+-- The block is never full between two bytes, and the range fed lies inside `data`.
+abbrev pub kernel-absorb {𝓁} : kernel-absorb-given {𝓁, _}
+kernel-absorb = record {
+  loop-i = λ now.
+    (now.used < 128) × (now.from ≤ length now.data.now)
+    × (now.count ≤ length now.data.now - now.from);
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub kernel-finish_half {𝓁} : kernel-finish_half-given {𝓁, _}
+kernel-finish_half = record {
+  loop-used = λ now. now.used ≤ 128;
+  loop-used-measure = λ now. 128 - now.used;
+  loop-used-2 = λ now. now.used ≤ 112;
+  loop-used-2-measure = λ now. 112 - now.used;
+  loop-word = λ now. ⊤;
+  loop-word-measure = λ now. 4 - now.word;
+}
+
+abbrev pub kernel-is_zero_hash {𝓁} : kernel-is_zero_hash-given {𝓁, _}
+kernel-is_zero_hash = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub kernel-same_hash {𝓁} : kernel-same_hash-given {𝓁, _}
+kernel-same_hash = record {
+  loop-i = λ now. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+-- `base` is the start of one of the 16 child slots.
+abbrev pub kernel-child_is {𝓁} : kernel-child_is-given {𝓁, _}
+kernel-child_is = record {
+  loop-i = λ now. now.base ≤ 480;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+-- Full node: the 512 bytes of body and the type byte lie inside `data`. Compressed node: so do
+-- its `count` entries of 33 bytes, there are at most 16 of them, and each fills one child slot.
+abbrev pub kernel-decode_inner {𝓁} : kernel-decode_inner-given {𝓁, _}
+kernel-decode_inner = record {
+  loop-i = λ now. now.from + 512 < length now.data.now;
+  loop-i-measure = λ now. 512 - now.i;
+  loop-z = λ now. ⊤;
+  loop-z-measure = λ now. 512 - now.z;
+  loop-entry = λ now. (now.from + now.count * 33 < length now.data.now) × (now.count ≤ 16);
+  loop-entry-measure = λ now. now.count - now.entry;
+  loop-k = λ now. (now.at + 33 ≤ length now.data.now) × (now.base ≤ 480);
+  loop-k-measure = λ now. 32 - now.k;
+}
+
+abbrev pub kernel-count_nodes {𝓁} : kernel-count_nodes-given {𝓁, _}
+kernel-count_nodes = record {
+  loop-pos = λ now. (now.pos ≤ length now.nodes.now) × (now.count ≤ 64);
+  loop-pos-measure = λ now. length now.nodes - now.pos;
+}
+
+abbrev pub kernel-framing_is_sound {𝓁} : kernel-framing_is_sound-given {𝓁, _}
+kernel-framing_is_sound = record {
+  loop-pos = λ now. now.pos ≤ length now.nodes.now;
+  loop-pos-measure = λ now. length now.nodes - now.pos;
+}
+
+-- The walk re-checks the framing at every node, so it needs no invariant to be safe.
+abbrev pub kernel-verify_inclusion {𝓁} : kernel-verify_inclusion-given {𝓁, _}
+kernel-verify_inclusion = record {
+  loop-index = λ now. ⊤;
+  loop-index-measure = λ now. now.count - now.index;
+}
+
+abbrev pub kernel-hash_at {𝓁} : kernel-hash_at-given {𝓁, _}
+kernel-hash_at = record {
+  loop-i = λ now. now.at + 32 ≤ length now.data.now;
+  loop-i-measure = λ now. 32 - now.i;
+}

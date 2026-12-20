@@ -1,0 +1,85 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The nibble of `key` at `depth`: the high half of byte `depth / 2` when `depth` is even, else its
+-- low half. Depths past the 64 nibbles of a 256-bit key read as 0.
+abbrev pub nibble_at : List ℕ → ℕ → ℕ
+nibble_at key d =
+  cond (ltb d 64)
+    (cond (eqb (d % 2) 0) (get_or key (d / 2) 0 / 16) (get_or key (d / 2) 0 % 16))
+    0
+
+-- Bit `i` of a branch mask, as 0 or 1.
+abbrev pub bit : ℕ → ℕ → ℕ
+bit mask i = mask / 2 ^ i % 2
+
+-- The number of set bits of `mask` below position `n`.
+abbrev pub rank : ℕ → ℕ → ℕ
+rank mask zero = 0
+rank mask (suc n) = rank mask n + bit mask n
+
+-- `HashPrefix::InnerNode`, the bytes `MIN\0`.
+abbrev pub inner_prefix : List ℕ
+inner_prefix = [ 77, 73, 78, 0 ]
+
+-- Whether every byte is zero: an empty branch's hash.
+abbrev pub all_zero : List ℕ → Bool
+all_zero [] = true
+all_zero (x ∷ xs) = eqb x 0 && all_zero xs
+
+-- `n` zero bytes.
+abbrev pub zeros : ℕ → List ℕ
+zeros n = replicate n 0
+
+-- Child hash `i` of a 512-byte body.
+abbrev pub chunk : List ℕ → ℕ → List ℕ
+chunk body i = take 32 (drop (32 * i) body)
+
+-- The mask of the non-empty branches below `n`.
+abbrev pub mask_upto : List ℕ → ℕ → ℕ
+mask_upto body zero = 0
+mask_upto body (suc n) = cond (all_zero (chunk body n)) (mask_upto body n) (bit_or (mask_upto body n) (2 ^ n))
+
+-- The non-empty hashes below branch `n`, end to end.
+abbrev pub packed_upto : List ℕ → ℕ → List ℕ
+packed_upto body zero = []
+packed_upto body (suc n) = packed_upto body n ++ cond (all_zero (chunk body n)) [] (chunk body n)
+
+-- The sparse form of a body: its mask, big-endian, then its non-empty hashes.
+abbrev pub compress : List ℕ → List ℕ
+compress body = [ mask_upto body 16 / 256, mask_upto body 16 % 256 ] ++ packed_upto body 16
+
+-- The mask that a sparse node starts with.
+abbrev pub wire_mask : List ℕ → ℕ
+wire_mask bs = get_or bs 0 0 * 256 + get_or bs 1 0
+
+-- The hash that a sparse node `bs` with mask `m` holds for the set branch `i`.
+abbrev pub slot : ℕ → List ℕ → ℕ → List ℕ
+slot m bs i = take 32 (drop (2 + 32 * rank m i) bs)
+
+-- The first `n` child hashes that a sparse node expands to.
+abbrev pub unpack_upto : ℕ → List ℕ → ℕ → List ℕ
+unpack_upto m bs zero = []
+unpack_upto m bs (suc n) = unpack_upto m bs n ++ cond (eqb (bit m n) 1) (slot m bs n) (replicate 32 0)
+
+-- The body that a sparse node expands to.
+abbrev pub unpack : List ℕ → List ℕ
+unpack bs = unpack_upto (wire_mask bs) bs 16
+
+-- A canonical sparse node: one hash per set branch and nothing more, none of them empty.
+abbrev pub Valid : List ℕ → Type 0
+Valid bs =
+  (2 ≤ length bs)
+  × (length bs ≡ 2 + 32 * rank (wire_mask bs) 16)
+  × ((i : ℕ) → i < 16 → bit (wire_mask bs) i ≡ 1 → all_zero (slot (wire_mask bs) bs i) ≡ false)

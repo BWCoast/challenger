@@ -1,0 +1,75 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Bits
+pub mod VlTheorems
+pub mod AmountTheorems
+pub mod FieldTheorems
+pub mod SerLemmas
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_codec.crate.proofs.Bits use mask4, mask8, or16, or4
+from Rattle.xrpl_codec.crate.proofs.SerLemmas use chain_ascending, chain_snoc, indexed_snoc, span_keys_snoc
+from native.List use drop_of_length-le
+from Rattle.xrpl_codec.crate.needs use
+    field-encode_field_id-returns-clause-bytes-goal, field-sort_key-returns-goal,
+    ser-scan_object-fields-preserved-goal
+from Rattle.xrpl_codec.specs.Ser use Ascending, Chain, Indexed, span_keys
+from Rattle.xrpl_codec.types use ser-FieldSpan as FieldSpan
+
+pub ruleset default_tactic = (auto, drop_next, drop_of_length-le, append_assoc, append-nil, mask8, mask4, or4, or16,
+  chain_ascending, chain_snoc, indexed_snoc, span_keys_snoc)
+
+pub field-sort_key-returns {𝓁} : field-sort_key-returns-goal {𝓁}
+field-sort_key-returns known =
+  let fits : (known.args.type_code * 2 ^ 16) % 2 ^ 32 ≡ known.args.type_code * 65536 = omega known.ranges.type_code in
+  grind only (fits, or16 known.args.type_code known.args.field_code known.ranges.field_code)
+
+pub field-encode_field_id-returns-clause-bytes {𝓁} : field-encode_field_id-returns-clause-bytes-goal {𝓁}
+field-encode_field_id-returns-clause-bytes known =
+  elim known.if-type_code-lt16.branch
+    [ inl way ↦
+        let fits : (known.args.type_code * 2 ^ 4) % 2 ^ 8 ≡ known.args.type_code * 16 = omega way.if-type_code-lt16.is in
+        elim way.if-field_code-lt16.branch
+          [ inl low ↦ grind (fits, or4 known.args.type_code known.args.field_code low.if-field_code-lt16.is, low.push.ensures.value)
+          | inr high ↦ grind (fits, append_assoc, high.push-else-field_code-lt16.ensures.value, high.push-else-field_code-lt16-2.ensures.value)
+          ]
+    | inr way ↦
+        elim way.if-field_code-lt16-else-type_code-lt16.branch
+          [ inl low ↦ grind (append_assoc, low.push-then-field_code-lt16.ensures.value, low.push-then-field_code-lt16-2.ensures.value)
+          | inr high ↦ grind (append_assoc, high.push-else-field_code-lt16-3.ensures.value, high.push-else-field_code-lt16-4.ensures.value, high.push-else-field_code-lt16-5.ensures.value)
+          ]
+    ]
+
+-- One more span keeps the index and the ascending run: `indexed_snoc` and `chain_snoc`.
+pub ser-scan_object-fields-preserved {𝓁} : ser-scan_object-fields-preserved-goal {𝓁}
+ser-scan_object-fields-preserved known =
+  let s : FieldSpan = record {
+    type_code = known.in-Ok.field-0.0;
+    field_code = known.in-Ok.field-0.1;
+    start = known.fields.pos;
+    value = known.value.result;
+    end = known.if-t-eq14-2.end;
+  } in
+  let one : Indexed known.args.buf.now known.fields.pos known.if-t-eq14-2.end [ s ] =
+    (refl, known.prove-3, known.prove-2, known.prove.0, known.prove.1, refl) in
+  let idx : Indexed known.args.buf.now 0 known.if-t-eq14-2.end (known.fields.spans ++ [ s ]) =
+    indexed_snoc known.args.buf.now 0 known.fields.pos known.fields.spans s known.fields.invariant.1 one in
+  let ch : Chain 0 (span_keys known.fields.spans ++ [ known.sort_key-key.result ]) known.sort_key-key.result =
+    chain_snoc 0 known.fields.prev known.sort_key-key.result (span_keys known.fields.spans)
+      known.fields.invariant.2 known.if-key-prev.is in
+  grind only (idx, ch, known.push.ensures.value, span_keys_snoc known.fields.spans s,
+    known.sort_key-key.ensures.value, known.prove.1)

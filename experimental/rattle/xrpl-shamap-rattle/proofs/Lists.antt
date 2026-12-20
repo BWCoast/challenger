@@ -1,0 +1,65 @@
+-- List facts for the loops of `inner.rs`: 32-byte windows, zero runs, and one more step of each spec.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, written_next
+from native.List use drop-drop, take-append-drop, replicate-append-replicate
+from Rattle.xrpl_shamap.specs use all_zero, bit, chunk, mask_upto, packed_upto, rank, slot, unpack_upto, zeros
+
+-- Element `k` of the window that starts at `s`.
+pub at_shift : (l : List ℕ) (s k : ℕ) → get_elem? (drop s l) k ≡ get_elem? l (s + k)
+at_shift l s k = grind (at_drop (drop s l) k, at_drop l (s + k), drop-drop k s l)
+
+-- One more byte of a window.
+pub window_next : (l : List ℕ) (s k : ℕ) {x : ℕ} → get_elem? l (s + k) ≡ Some x
+  → take (k + 1) (drop s l) ≡ take k (drop s l) ++ [ x ]
+window_next l s k {x} h =
+  let here : get_elem? (drop s l) k ≡ Some x = at_shift l s k ∙ h in
+  take_next (drop s l) k here
+
+pub all_zero_append : (xs ys : List ℕ) → all_zero (xs ++ ys) ≡ (all_zero xs && all_zero ys)
+all_zero_append [] ys = refl
+all_zero_append (x ∷ xs) ys = grind (all_zero_append xs ys)
+
+pub all_zero_snoc : (xs : List ℕ) (x : ℕ) → all_zero (xs ++ [ x ]) ≡ (all_zero xs && eqb x 0)
+all_zero_snoc xs x = grind (all_zero_append xs [ x ])
+
+-- A list with a non-zero element isn't all zero.
+pub all_zero_nonzero : (xs : List ℕ) (k : ℕ) {x : ℕ} → get_elem? xs k ≡ Some x → x ≢ 0 → all_zero xs ≡ false
+all_zero_nonzero xs k {x} h nz =
+  let split : xs ≡ take k xs ++ (x ∷ drop (k + 1) xs) = grind (take-append-drop k xs, drop_next xs k h) in
+  let parts : all_zero (take k xs ++ (x ∷ drop (k + 1) xs)) ≡ false = grind (all_zero_append (take k xs) (x ∷ drop (k + 1) xs)) in
+  ap all_zero split ∙ parts
+
+-- A window with a non-zero byte isn't all zero.
+pub window_nonzero : (l : List ℕ) (s k : ℕ) {x : ℕ} → k < 32 → get_elem? l (s + k) ≡ Some x → x ≢ 0
+  → all_zero (take 32 (drop s l)) ≡ false
+window_nonzero l s k {x} small h nz =
+  let here : get_elem? (take 32 (drop s l)) k ≡ Some x = at_take (drop s l) 32 k small ∙ at_shift l s k ∙ h in
+  all_zero_nonzero (take 32 (drop s l)) k here nz
+
+pub zeros_next : (k : ℕ) → zeros (k + 1) ≡ zeros k ++ [ 0 ]
+unfolding replicate
+zeros_next k = sym (replicate-append-replicate k 1 0)
+
+pub packed_next : (body : List ℕ) (i : ℕ)
+  → packed_upto body (i + 1) ≡ packed_upto body i ++ cond (all_zero (chunk body i)) [] (chunk body i)
+packed_next body i = let next : i + 1 ≡ suc i = omega in ap (λ n. packed_upto body n) next
+
+pub mask_next : (body : List ℕ) (i : ℕ)
+  → mask_upto body (i + 1) ≡ cond (all_zero (chunk body i)) (mask_upto body i) (bit_or (mask_upto body i) (2 ^ i))
+mask_next body i = let next : i + 1 ≡ suc i = omega in ap (λ n. mask_upto body n) next
+
+pub unpack_next : (m : ℕ) (bs : List ℕ) (i : ℕ)
+  → unpack_upto m bs (i + 1) ≡ unpack_upto m bs i ++ cond (eqb (bit m i) 1) (slot m bs i) (zeros 32)
+unpack_next m bs i = let next : i + 1 ≡ suc i = omega in ap (λ n. unpack_upto m bs n) next

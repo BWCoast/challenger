@@ -1,0 +1,8 @@
+/bazel-*
+/MODULE.bazel.lock
+**/MODULE.bazel.lock
+**/target/
+/diff-harness/out/
+/fable-*.log
+/run-fable*.sh
+/results/

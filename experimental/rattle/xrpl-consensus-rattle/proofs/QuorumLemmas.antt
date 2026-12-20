@@ -1,0 +1,126 @@
+-- Counting lemmas behind the deduplicated tally of `src/quorum.rt`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use get_or-replicate, get_or-set-ne, get_or-set_same, replicate-append-replicate
+from Rattle.xrpl_consensus.specs.Quorum use both, count, either, flag, member
+
+pub count_le : (n : ℕ) (p : ℕ → Bool) → count n p ≤ n
+count_le zero p = omega
+count_le (suc k) p = grind (count_le k p)
+
+-- Counting only looks at validators below `n`.
+pub count_ext : (n : ℕ) (p q : ℕ → Bool) → ((i : ℕ) → i < n → p i ≡ q i) → count n p ≡ count n q
+count_ext zero p q same = refl
+count_ext (suc k) p q same =
+  let rest : count k p ≡ count k q = count_ext k p q (λ i below. same i (omega only below)) in
+  let last : p k ≡ q k = same k omega in
+  grind only (rest, last)
+
+pub count_mono : (n : ℕ) (p q : ℕ → Bool) → ((i : ℕ) → i < n → p i ≡ true → q i ≡ true) → count n p ≤ count n q
+count_mono zero p q sub = omega
+count_mono (suc k) p q sub =
+  let rest : count k p ≤ count k q = count_mono k p q (λ i below. sub i (omega only below)) in
+  let last : p k ≡ true → q k ≡ true = sub k omega in
+  grind only (rest, last)
+
+-- Inclusion and exclusion.
+pub count_union : (n : ℕ) (p q : ℕ → Bool) → count n p + count n q ≡ count n (either p q) + count n (both p q)
+count_union zero p q = refl
+count_union (suc k) p q = grind (count_union k p q)
+
+-- Setting one more validator's flag raises the count by exactly one.
+pub count_bump : (n : ℕ) (p q : ℕ → Bool) (s : ℕ) → s < n → p s ≡ false → q s ≡ true
+    → ((i : ℕ) → i < n → i ≢ s → q i ≡ p i) → count n q ≡ count n p + 1
+count_bump zero p q s below was now same = absurd (omega only below)
+count_bump (suc k) p q s below was now same =
+  let cases : (s ≡ k) ⊎ (s < k) = omega only below in
+  elim cases
+    [ inl here ↦
+        let rest : count k q ≡ count k p = count_ext k q p (λ i lt. same i (omega only lt) (λ e. absurd (omega only (lt, here, e)))) in
+        grind only (here, was, now, rest)
+    | inr lower ↦
+        let rest : count k q ≡ count k p + 1 = count_bump k p q s lower was now (λ i lt ne. same i (omega only lt) ne) in
+        let last : q k ≡ p k = same k omega (λ e. absurd (omega only (lower, e))) in
+        grind only (rest, last)
+    ]
+
+pub replicate_next : (k : ℕ) → replicate k false ++ [ false ] ≡ replicate (k + 1) false
+unfolding replicate
+replicate_next k = replicate-append-replicate k 1 false
+
+-- A fresh bitmap marks nobody.
+pub count_unseen : (n m : ℕ) → n ≤ m → count n (flag (replicate m false)) ≡ 0
+count_unseen zero m le = refl
+count_unseen (suc k) m le =
+  let rest : count k (flag (replicate m false)) ≡ 0 = count_unseen k m (omega only le) in
+  let last : get_or (replicate m false) k false ≡ false = get_or-replicate false false {i = k} m (omega only le) in
+  grind only (rest, last)
+
+pub count_fresh : (n : ℕ) (xs : List ℕ) → count n (either (flag (replicate n false)) (member xs)) ≡ count n (member xs)
+count_fresh n xs =
+  count_ext n (either (flag (replicate n false)) (member xs)) (member xs)
+    (λ i below.
+      let off : get_or (replicate n false) i false ≡ false = get_or-replicate false false {i = i} n below in
+      grind only off)
+
+pub count_mark : (n : ℕ) (seen : List Bool) (s : ℕ) → s < n → s < length seen → flag seen s ≡ false
+    → count n (flag (set seen s true)) ≡ count n (flag seen) + 1
+count_mark n seen s below inside was =
+  count_bump n (flag seen) (flag (set seen s true)) s below was (get_or-set_same seen s true false inside)
+    (λ i lt ne. get_or-set-ne seen s i true false (λ e. ne (sym e)))
+
+-- Marking the signer `s` moves it from "still to come" to "seen".
+pub step_marked : (n : ℕ) (seen : List Bool) (s : ℕ) (rest : List ℕ) → s < length seen
+    → count n (either (flag (set seen s true)) (member rest)) ≡ count n (either (flag seen) (member (s ∷ rest)))
+step_marked n seen s rest inside =
+  count_ext n (either (flag (set seen s true)) (member rest)) (either (flag seen) (member (s ∷ rest)))
+    (λ i below.
+      let cases : (i ≡ s) ⊎ ((i < s) ⊎ (s < i)) = omega in
+      elim cases
+        [ inl same ↦
+            let on : get_or (set seen s true) s false ≡ true = get_or-set_same seen s true false inside in
+            grind only (same, on)
+        | inr apart ↦
+            let ne : s ≢ i = λ e. absurd (elim apart [ inl lo ↦ omega only (lo, e) | inr hi ↦ omega only (hi, e) ]) in
+            let kept : get_or (set seen s true) i false ≡ get_or seen i false = get_or-set-ne seen s i true false ne in
+            let off : eqb i s ≡ false = elim apart [ inl lo ↦ grind only lo | inr hi ↦ grind only hi ] in
+            grind only (kept, off)
+        ])
+
+-- A signer outside the UNL changes nothing.
+pub step_outside : (n : ℕ) (p : ℕ → Bool) (s : ℕ) (rest : List ℕ) → n ≤ s
+    → count n (either p (member rest)) ≡ count n (either p (member (s ∷ rest)))
+step_outside n p s rest out =
+  count_ext n (either p (member rest)) (either p (member (s ∷ rest)))
+    (λ i below.
+      let off : eqb i s ≡ false = grind only (below, out) in
+      grind only off)
+
+-- A signer that is already marked changes nothing.
+pub step_repeat : (n : ℕ) (p : ℕ → Bool) (s : ℕ) (rest : List ℕ) → p s ≡ true
+    → count n (either p (member rest)) ≡ count n (either p (member (s ∷ rest)))
+step_repeat n p s rest on =
+  count_ext n (either p (member rest)) (either p (member (s ∷ rest)))
+    (λ i below.
+      let cases : (i ≡ s) ⊎ ((i < s) ⊎ (s < i)) = omega in
+      elim cases
+        [ inl same ↦ grind only (same, on)
+        | inr apart ↦
+            let off : eqb i s ≡ false = elim apart [ inl lo ↦ grind only lo | inr hi ↦ grind only hi ] in
+            grind only off
+        ])
+
+-- With nothing left to come, the count is that of the bitmap.
+pub count_done : (n : ℕ) (p : ℕ → Bool) → count n (either p (member [])) ≡ count n p
+count_done n p = count_ext n (either p (member [])) p (λ i below. grind)

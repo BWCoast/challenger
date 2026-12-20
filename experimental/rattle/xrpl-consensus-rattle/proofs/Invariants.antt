@@ -1,0 +1,59 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.xrpl_consensus.crate.given use
+    canonical-account_key-given, canonical-canonical_less-given, canonical-key_less-given, quorum-tally-given
+from Rattle.xrpl_consensus.specs.Canonical use less, lex_lt, xor_bytes
+from Rattle.xrpl_consensus.specs.Quorum use count, either, flag, member
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The first `i` bytes of the key are already the XOR of the first `i` bytes of the inputs.
+abbrev pub canonical-account_key {𝓁} : canonical-account_key-given {𝓁, _}
+canonical-account_key = record {
+  loop-i = λ now.
+    (now.i ≤ 20) × (length now.key ≡ 20)
+    × (take now.i now.key ≡ xor_bytes (take now.i now.account.now) (take now.i now.salt.now));
+  loop-i-measure = λ now. 20 - now.i;
+}
+
+-- The first `i` bytes agree, so the answer is that of the remaining suffixes.
+abbrev pub canonical-key_less {𝓁} : canonical-key_less-given {𝓁, _}
+canonical-key_less = record {
+  loop-i = λ now.
+    (now.i ≤ 20) × (lex_lt (drop now.i now.a.now) (drop now.i now.b.now) ≡ lex_lt now.a.now now.b.now);
+  loop-i-measure = λ now. 20 - now.i;
+}
+
+abbrev pub canonical-canonical_less {𝓁} : canonical-canonical_less-given {𝓁, _}
+canonical-canonical_less = record {
+  loop-i = λ now.
+    (now.i ≤ 20)
+    × (lex_lt (xor_bytes (drop now.i now.a.now) (drop now.i now.salt.now))
+              (xor_bytes (drop now.i now.b.now) (drop now.i now.salt.now))
+       ≡ less now.salt.now now.a.now now.b.now);
+  loop-i-measure = λ now. 20 - now.i;
+}
+
+-- `seen` marks exactly the validators counted so far; those plus the ones still to come are all signers.
+abbrev pub quorum-tally {𝓁} : quorum-tally-given {𝓁, _}
+quorum-tally = record {
+  loop-k = λ now. (now.k ≤ now.unl_size) × (now.seen ≡ replicate now.k false);
+  loop-k-measure = λ now. now.unl_size - now.k;
+  loop-s = λ now.
+    (length now.seen ≡ now.unl_size)
+    × (now.votes ≡ count now.unl_size (flag now.seen))
+    × (count now.unl_size (either (flag now.seen) (member now.s-iterator))
+       ≡ count now.unl_size (member now.args.signers.now));
+}

@@ -1,0 +1,47 @@
+-- UNL quorum arithmetic and counting of distinct validators.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ceil(0.8 * n), as `rippled` writes it.
+abbrev pub quorum : ℕ → ℕ
+quorum n = (n * 80 + 99) / 100
+
+-- `rippled::ValidatorList::calculateQuorum` (no saturation: ℕ is unbounded).
+abbrev pub calculate : ℕ → ℕ → ℕ
+calculate unl effective =
+  cond (eqb unl 0) 0 (max 1 (max ((effective * 80 + 99) / 100) ((unl * 60 + 99) / 100)))
+
+-- How many validators `i < n` satisfy `p`.
+abbrev pub count : ℕ → (ℕ → Bool) → ℕ
+count zero p = 0
+count (suc k) p = count k p + cond (p k) 1 0
+
+-- Whether validator `i` appears in a list of signers.
+abbrev pub member : List ℕ → ℕ → Bool
+member [] i = false
+member (x ∷ xs) i = eqb i x || member xs i
+
+-- The `seen` bitmap as a predicate.
+abbrev pub flag : List Bool → ℕ → Bool
+flag seen i = get_or seen i false
+
+abbrev pub either : (ℕ → Bool) → (ℕ → Bool) → ℕ → Bool
+either p q i = p i || q i
+
+abbrev pub both : (ℕ → Bool) → (ℕ → Bool) → ℕ → Bool
+both p q i = p i && q i
+
+-- The ledger signed by `signers` has reached the 80% quorum of an `n`-validator UNL.
+abbrev pub met : ℕ → List ℕ → Bool
+met n signers = leb (quorum n) (count n (member signers))

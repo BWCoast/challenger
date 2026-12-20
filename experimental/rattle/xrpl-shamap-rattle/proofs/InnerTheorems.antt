@@ -1,0 +1,330 @@
+-- Theorems about the inner-node specifications (`specs/Lib.antt`). `src/inner.rs` is proved equal
+-- to these functions, so each theorem is a theorem about the compiled code.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Bits use
+    eq_of_test_bit-eq, test_bit, test_bit-bit_or, test_bit-mod-two-pow, test_bit-two-pow, test_bit_def,
+    zero-test_bit
+from native.List use
+    drop-append_of_le, drop-drop, drop-eq-get_or-cons, drop_left, ext_get_or, get_or-replicate, length-append,
+    length-drop, length-replicate, length-take, take-add, take-append_of_le, take-length, take_left,
+    take_of_length-le
+from Rattle.xrpl_shamap.specs use
+    Valid, all_zero, bit, chunk, compress, mask_upto, packed_upto, rank, slot, unpack, unpack_upto, wire_mask, zeros
+from Rattle.xrpl_shamap.crate.proofs.Bits use rank_le, rank_mono, rank_next, rank_set_lt
+from Rattle.xrpl_shamap.crate.proofs.Lists use all_zero_nonzero, all_zero_snoc, zeros_next
+
+pub bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+-- A 32-byte window that lies in the front of an append.
+pub window_front : (s t : List ℕ) (k : ℕ) → k + 32 ≤ length s → take 32 (drop k (s ++ t)) ≡ take 32 (drop k s)
+window_front s t k fits =
+  let le : k ≤ length s = omega (fits) in
+  let moved : drop k (s ++ t) ≡ drop k s ++ t = drop-append_of_le k s t le in
+  let size : length (drop k s) ≡ length s - k = length-drop k s in
+  let room : 32 ≤ length (drop k s) = omega (fits, size) in
+  ap (take 32) moved ∙ take-append_of_le 32 (drop k s) t room
+
+-- The 32-byte window that is the back of an append.
+pub window_back : (s t : List ℕ) (k : ℕ) → k ≡ length s → length t ≡ 32 → take 32 (drop k (s ++ t)) ≡ t
+window_back s t k at len =
+  let moved : drop k (s ++ t) ≡ t = ap (λ n. drop n (s ++ t)) at ∙ drop_left s t in
+  let whole : take 32 t ≡ t = ap (λ n. take n t) (sym len) ∙ take-length t in
+  ap (take 32) moved ∙ whole
+
+pub bit_of_test : (m i : ℕ) → bit m i ≡ cond (test_bit m i) 1 0
+bit_of_test m i = grind (test_bit_def m i)
+
+-- Bit `i` of the mask is set exactly for a non-empty branch.
+pub mask_test : (c : List ℕ) (n i : ℕ) → test_bit (mask_upto c n) i ≡ (ltb i n && not (all_zero (chunk c i)))
+mask_test c zero i = grind (zero-test_bit i)
+mask_test c (suc n) i =
+  grind (mask_test c n i, test_bit-bit_or (mask_upto c n) (2 ^ n) i, test_bit-two-pow n i)
+
+pub mask_bit : (c : List ℕ) (n i : ℕ) → i < n → bit (mask_upto c n) i ≡ cond (all_zero (chunk c i)) 0 1
+mask_bit c n i lt = grind (bit_of_test (mask_upto c n) i, mask_test c n i)
+
+pub chunk_len : (c : List ℕ) (i : ℕ) → length c ≡ 512 → i < 16 → length (chunk c i) ≡ 32
+chunk_len c i len lt =
+  let dropped : length (drop (32 * i) c) ≡ length c - 32 * i = length-drop (32 * i) c in
+  let taken : length (take 32 (drop (32 * i) c)) ≡ min 32 (length (drop (32 * i) c)) = length-take 32 (drop (32 * i) c) in
+  omega (len, lt, dropped, taken)
+
+-- The packed hashes take 32 bytes per set branch.
+pub packed_len : (c : List ℕ) (n : ℕ) → length c ≡ 512 → n ≤ 16
+  → length (packed_upto c n) ≡ 32 * rank (mask_upto c 16) n
+packed_len c zero len le = refl
+packed_len c (suc n) len le =
+  let n16 : n < 16 = omega (le) in
+  let nle : n ≤ 16 = omega (le) in
+  let below : length (packed_upto c n) ≡ 32 * rank (mask_upto c 16) n = packed_len c n len nle in
+  grind (lengths, below, mask_bit c 16 n n16, chunk_len c n len n16)
+
+-- The hash of a non-empty branch `i` sits at its slot among the packed hashes.
+pub packed_slot : (c : List ℕ) (n i : ℕ) → length c ≡ 512 → n ≤ 16 → i < n → all_zero (chunk c i) ≡ false
+  → take 32 (drop (32 * rank (mask_upto c 16) i) (packed_upto c n)) ≡ chunk c i
+packed_slot c zero i len le lt full = let no : ⊥ = omega (lt) in absurd no
+packed_slot c (suc n) i len le lt full =
+  let n16 : n < 16 = omega (le) in
+  let nle : n ≤ 16 = omega (le) in
+  let plen : length (packed_upto c n) ≡ 32 * rank (mask_upto c 16) n = packed_len c n len nle in
+  let cases : (i < n) ⊎ (i ≡ n) = omega (lt) in
+  elim cases
+    [ inl below ↦
+        let i16 : i < 16 = omega (below, n16) in
+        let seti : bit (mask_upto c 16) i ≡ 1 = grind (mask_bit c 16 i i16, full) in
+        let room : rank (mask_upto c 16) i < rank (mask_upto c 16) n = rank_set_lt (mask_upto c 16) i n below seti in
+        let fits : 32 * rank (mask_upto c 16) i + 32 ≤ length (packed_upto c n) = omega (room, plen) in
+        window_front (packed_upto c n) (cond (all_zero (chunk c n)) [] (chunk c n)) (32 * rank (mask_upto c 16) i) fits
+          ∙ packed_slot c n i len nle below full
+    | inr here ↦
+        let fulln : all_zero (chunk c n) ≡ false = subst (λ k. all_zero (chunk c k) ≡ false) here full in
+        let last : packed_upto c (suc n) ≡ packed_upto c n ++ chunk c n = grind (fulln) in
+        let back : take 32 (drop (32 * rank (mask_upto c 16) n) (packed_upto c n ++ chunk c n)) ≡ chunk c n =
+          window_back (packed_upto c n) (chunk c n) (32 * rank (mask_upto c 16) n) (sym plen) (chunk_len c n len n16) in
+        grind only (here, last, back)
+    ]
+
+-- A sparse node starts with its mask.
+pub wire_mask_compress : (c : List ℕ) → wire_mask (compress c) ≡ mask_upto c 16
+wire_mask_compress c = grind (elements)
+
+pub slot_compress : (c : List ℕ) (i : ℕ) → length c ≡ 512 → i < 16 → all_zero (chunk c i) ≡ false
+  → slot (mask_upto c 16) (compress c) i ≡ chunk c i
+slot_compress c i len lt full =
+  let k : ℕ = 32 * rank (mask_upto c 16) i in
+  let head : List ℕ = [ mask_upto c 16 / 256, mask_upto c 16 % 256 ] in
+  let past : drop 2 (compress c) ≡ packed_upto c 16 = drop_left head (packed_upto c 16) in
+  let moved : drop (2 + k) (compress c) ≡ drop k (packed_upto c 16) =
+    sym (drop-drop k 2 (compress c)) ∙ ap (drop k) past in
+  let le : 16 ≤ 16 = omega in
+  ap (take 32) moved ∙ packed_slot c 16 i len le lt full
+
+pub all_zero_get : (xs : List ℕ) (i : ℕ) → all_zero xs ≡ true → i < length xs → get_or xs i 0 ≡ 0
+all_zero_get xs i az lt =
+  let some : get_elem? xs i ≡ Some (get_or xs i 0) = get_elem?-eq-get_or xs 0 lt in
+  let cases : (get_or xs i 0 ≡ 0) ⊎ (0 < get_or xs i 0) = omega in
+  elim cases
+    [ inl zero_here ↦ zero_here
+    | inr positive ↦
+        let bad : all_zero xs ≡ false =
+          all_zero_nonzero xs i some (λ eq. let no : ⊥ = omega (eq, positive) in no) in
+        let no : ⊥ = grind only (az, bad) in
+        absurd no
+    ]
+
+-- An all-zero list is the zeros of its length.
+pub all_zero_is_zeros : (xs : List ℕ) → all_zero xs ≡ true → xs ≡ zeros (length xs)
+all_zero_is_zeros xs az =
+  ext_get_or 0 xs (replicate (length xs) 0) (sym (length-replicate (length xs) 0))
+    (λ i lt. all_zero_get xs i az lt ∙ sym (get_or-replicate 0 0 (length xs) lt))
+
+-- Expanding the sparse form of `c` rebuilds `c`, 32 bytes at a time.
+pub unpack_take : (c : List ℕ) (n : ℕ) → length c ≡ 512 → n ≤ 16
+  → unpack_upto (mask_upto c 16) (compress c) n ≡ take (32 * n) c
+unpack_take c zero len le = refl
+unpack_take c (suc n) len le =
+  let n16 : n < 16 = omega (le) in
+  let nle : n ≤ 16 = omega (le) in
+  let below : unpack_upto (mask_upto c 16) (compress c) n ≡ take (32 * n) c = unpack_take c n len nle in
+  let more : 32 * suc n ≡ 32 * n + 32 = omega in
+  let split : take (32 * suc n) c ≡ take (32 * n) c ++ chunk c n =
+    ap (λ k. take k c) more ∙ take-add (32 * n) 32 c in
+  let size : length (chunk c n) ≡ 32 = chunk_len c n len n16 in
+  let bitn : bit (mask_upto c 16) n ≡ cond (all_zero (chunk c n)) 0 1 = mask_bit c 16 n n16 in
+  elim (bool_cases (all_zero (chunk c n)))
+    [ inl empty ↦
+        let blank : chunk c n ≡ zeros 32 = all_zero_is_zeros (chunk c n) empty ∙ ap zeros size in
+        grind only (below, split, bitn, empty, blank)
+    | inr full ↦
+        let kept : slot (mask_upto c 16) (compress c) n ≡ chunk c n = slot_compress c n len n16 full in
+        grind only (below, split, bitn, full, kept)
+    ]
+
+-- Round trip, first half: expanding the sparse form of a body gives the body back.
+pub unpack_compress : (c : List ℕ) → length c ≡ 512 → unpack (compress c) ≡ c
+unpack_compress c len =
+  let le : 16 ≤ 16 = omega in
+  let all : unpack_upto (mask_upto c 16) (compress c) 16 ≡ take (32 * 16) c = unpack_take c 16 len le in
+  let fits : length c ≤ 32 * 16 = omega (len) in
+  let whole : take (32 * 16) c ≡ c = take_of_length-le c fits in
+  ap (λ m. unpack_upto m (compress c) 16) (wire_mask_compress c) ∙ all ∙ whole
+
+-- The sparse form of every body is canonical, so `decompress_inner` accepts it.
+pub compress_valid : (c : List ℕ) → length c ≡ 512 → Valid (compress c)
+compress_valid c len =
+  let m : wire_mask (compress c) ≡ mask_upto c 16 = wire_mask_compress c in
+  let le : 16 ≤ 16 = omega in
+  let plen : length (packed_upto c 16) ≡ 32 * rank (mask_upto c 16) 16 = packed_len c 16 len le in
+  let size : length (compress c) ≡ 2 + length (packed_upto c 16) =
+    length-append [ mask_upto c 16 / 256, mask_upto c 16 % 256 ] (packed_upto c 16) in
+  let v1 : 2 ≤ length (compress c) = omega (size) in
+  let v2 : length (compress c) ≡ 2 + 32 * rank (wire_mask (compress c)) 16 =
+    subst (λ w. length (compress c) ≡ 2 + 32 * rank w 16) (sym m) (size ∙ ap (λ k. 2 + k) plen) in
+  let v3 : (i : ℕ) → i < 16 → bit (mask_upto c 16) i ≡ 1 → all_zero (slot (mask_upto c 16) (compress c) i) ≡ false =
+    λ i lt set.
+      let bitn : bit (mask_upto c 16) i ≡ cond (all_zero (chunk c i)) 0 1 = mask_bit c 16 i lt in
+      elim (bool_cases (all_zero (chunk c i)))
+        [ inl empty ↦ let no : ⊥ = grind only (bitn, empty, set) in absurd no
+        | inr full ↦ ap all_zero (slot_compress c i len lt full) ∙ full
+        ] in
+  (v1, v2, subst (λ w. (i : ℕ) → i < 16 → bit w i ≡ 1 → all_zero (slot w (compress c) i) ≡ false) (sym m) v3)
+
+-- What a sparse node holds for branch `n`: its hash if the branch is set, else an empty branch.
+abbrev pub piece : ℕ → List ℕ → ℕ → List ℕ
+piece m bs n = cond (eqb (bit m n) 1) (slot m bs n) (zeros 32)
+
+pub bit_cases : (m i : ℕ) → (bit m i ≡ 1) ⊎ (bit m i ≡ 0)
+bit_cases m i = omega
+
+pub slot_len : (m : ℕ) (bs : List ℕ) (i : ℕ) → length bs ≡ 2 + 32 * rank m 16 → i < 16 → bit m i ≡ 1
+  → length (slot m bs i) ≡ 32
+slot_len m bs i len lt set =
+  let room : rank m i < rank m 16 = rank_set_lt m i 16 lt set in
+  let dropped : length (drop (2 + 32 * rank m i) bs) ≡ length bs - (2 + 32 * rank m i) =
+    length-drop (2 + 32 * rank m i) bs in
+  let taken : length (take 32 (drop (2 + 32 * rank m i) bs)) ≡ min 32 (length (drop (2 + 32 * rank m i) bs)) =
+    length-take 32 (drop (2 + 32 * rank m i) bs) in
+  omega (len, room, dropped, taken)
+
+pub piece_len : (m : ℕ) (bs : List ℕ) (n : ℕ) → length bs ≡ 2 + 32 * rank m 16 → n < 16
+  → length (piece m bs n) ≡ 32
+piece_len m bs n len lt =
+  let blank : length (zeros 32) ≡ 32 = length-replicate 32 0 in
+  elim (bit_cases m n)
+    [ inl set ↦ grind only (set, slot_len m bs n len lt set)
+    | inr clear ↦ grind only (clear, blank)
+    ]
+
+pub unpack_len : (m : ℕ) (bs : List ℕ) (n : ℕ) → length bs ≡ 2 + 32 * rank m 16 → n ≤ 16
+  → length (unpack_upto m bs n) ≡ 32 * n
+unpack_len m bs zero len le = refl
+unpack_len m bs (suc n) len le =
+  let n16 : n < 16 = omega (le) in
+  let nle : n ≤ 16 = omega (le) in
+  let below : length (unpack_upto m bs n) ≡ 32 * n = unpack_len m bs n len nle in
+  let last : length (piece m bs n) ≡ 32 = piece_len m bs n len n16 in
+  let step : length (unpack_upto m bs (suc n)) ≡ length (unpack_upto m bs n) + length (piece m bs n) =
+    length-append (unpack_upto m bs n) (piece m bs n) in
+  omega (below, last, step)
+
+-- Child hash `i` of what a sparse node expands to.
+pub chunk_unpack : (m : ℕ) (bs : List ℕ) (n i : ℕ) → length bs ≡ 2 + 32 * rank m 16 → n ≤ 16 → i < n
+  → chunk (unpack_upto m bs n) i ≡ piece m bs i
+chunk_unpack m bs zero i len le lt = let no : ⊥ = omega (lt) in absurd no
+chunk_unpack m bs (suc n) i len le lt =
+  let n16 : n < 16 = omega (le) in
+  let nle : n ≤ 16 = omega (le) in
+  let ulen : length (unpack_upto m bs n) ≡ 32 * n = unpack_len m bs n len nle in
+  let cases : (i < n) ⊎ (i ≡ n) = omega (lt) in
+  elim cases
+    [ inl below ↦
+        let fits : 32 * i + 32 ≤ length (unpack_upto m bs n) = omega (below, ulen) in
+        window_front (unpack_upto m bs n) (piece m bs n) (32 * i) fits ∙ chunk_unpack m bs n i len nle below
+    | inr here ↦
+        let back : chunk (unpack_upto m bs (suc n)) n ≡ piece m bs n =
+          window_back (unpack_upto m bs n) (piece m bs n) (32 * n) (sym ulen) (piece_len m bs n len n16) in
+        subst (λ k. chunk (unpack_upto m bs (suc n)) k ≡ piece m bs k) (sym here) back
+    ]
+
+pub all_zero_zeros : (n : ℕ) → all_zero (zeros n) ≡ true
+unfolding replicate
+all_zero_zeros zero = grind
+all_zero_zeros (suc n) =
+  let next : suc n ≡ n + 1 = omega in
+  grind (next, all_zero_zeros n, zeros_next n, all_zero_snoc (zeros n) 0)
+
+-- The low `n + 1` bits of a mask, from its low `n` bits and bit `n`.
+pub mod_set : (m n : ℕ) → bit m n ≡ 1 → bit_or (m % 2 ^ n) (2 ^ n) ≡ m % 2 ^ suc n
+mod_set m n set =
+  eq_of_test_bit-eq (bit_or (m % 2 ^ n) (2 ^ n)) (m % 2 ^ suc n) (λ i.
+    grind (test_bit-bit_or (m % 2 ^ n) (2 ^ n) i, test_bit-mod-two-pow n m i, test_bit-two-pow n i,
+      test_bit-mod-two-pow (suc n) m i, test_bit_def m n, set))
+
+pub mod_clear : (m n : ℕ) → bit m n ≡ 0 → m % 2 ^ n ≡ m % 2 ^ suc n
+mod_clear m n clear =
+  eq_of_test_bit-eq (m % 2 ^ n) (m % 2 ^ suc n) (λ i.
+    grind (test_bit-mod-two-pow n m i, test_bit-mod-two-pow (suc n) m i, test_bit_def m n, clear))
+
+-- Recomputing the mask of what a canonical sparse node expands to gives the node's own mask.
+pub mask_unpack : (m : ℕ) (bs : List ℕ) (n : ℕ) → length bs ≡ 2 + 32 * rank m 16
+  → ((i : ℕ) → i < 16 → bit m i ≡ 1 → all_zero (slot m bs i) ≡ false)
+  → n ≤ 16 → mask_upto (unpack_upto m bs 16) n ≡ m % 2 ^ n
+mask_unpack m bs zero len full le = grind
+mask_unpack m bs (suc n) len full le =
+  let n16 : n < 16 = omega (le) in
+  let nle : n ≤ 16 = omega (le) in
+  let all : 16 ≤ 16 = omega in
+  let below : mask_upto (unpack_upto m bs 16) n ≡ m % 2 ^ n = mask_unpack m bs n len full nle in
+  let ch : chunk (unpack_upto m bs 16) n ≡ piece m bs n = chunk_unpack m bs 16 n len all n16 in
+  elim (bit_cases m n)
+    [ inl set ↦
+        let kept : all_zero (slot m bs n) ≡ false = full n n16 set in
+        grind only (below, ch, set, kept, mod_set m n set)
+    | inr clear ↦
+        let blank : all_zero (zeros 32) ≡ true = all_zero_zeros 32 in
+        grind only (below, ch, clear, blank, mod_clear m n clear)
+    ]
+
+-- Repacking what a canonical sparse node expands to gives the node's own hashes.
+pub packed_unpack : (m : ℕ) (bs : List ℕ) (n : ℕ) → length bs ≡ 2 + 32 * rank m 16
+  → ((i : ℕ) → i < 16 → bit m i ≡ 1 → all_zero (slot m bs i) ≡ false)
+  → n ≤ 16 → packed_upto (unpack_upto m bs 16) n ≡ take (32 * rank m n) (drop 2 bs)
+packed_unpack m bs zero len full le = refl
+packed_unpack m bs (suc n) len full le =
+  let n16 : n < 16 = omega (le) in
+  let nle : n ≤ 16 = omega (le) in
+  let all : 16 ≤ 16 = omega in
+  let below : packed_upto (unpack_upto m bs 16) n ≡ take (32 * rank m n) (drop 2 bs) =
+    packed_unpack m bs n len full nle in
+  let ch : chunk (unpack_upto m bs 16) n ≡ piece m bs n = chunk_unpack m bs 16 n len all n16 in
+  elim (bit_cases m n)
+    [ inl set ↦
+        let kept : all_zero (slot m bs n) ≡ false = full n n16 set in
+        let more : 32 * rank m (suc n) ≡ 32 * rank m n + 32 = omega (set) in
+        let split : take (32 * rank m (suc n)) (drop 2 bs) ≡ take (32 * rank m n) (drop 2 bs) ++ slot m bs n =
+          ap (λ k. take k (drop 2 bs)) more ∙ take-add (32 * rank m n) 32 (drop 2 bs)
+            ∙ ap (λ t. take (32 * rank m n) (drop 2 bs) ++ take 32 t) (drop-drop (32 * rank m n) 2 bs) in
+        grind only (below, ch, set, kept, split)
+    | inr clear ↦
+        let blank : all_zero (zeros 32) ≡ true = all_zero_zeros 32 in
+        let same : 32 * rank m (suc n) ≡ 32 * rank m n = omega (clear) in
+        let kept : take (32 * rank m (suc n)) (drop 2 bs) ≡ take (32 * rank m n) (drop 2 bs) =
+          ap (λ k. take k (drop 2 bs)) same in
+        grind only (below, ch, clear, blank, kept, append-nil)
+    ]
+
+-- Round trip, second half: a canonical sparse node is the sparse form of what it expands to. So
+-- no two canonical nodes expand to the same body, and `compress` reaches every canonical node.
+pub compress_unpack : (bs : List ℕ) → get_or bs 0 0 < 256 → get_or bs 1 0 < 256 → Valid bs
+  → compress (unpack bs) ≡ bs
+compress_unpack bs b0 b1 valid =
+  let m : ℕ = wire_mask bs in
+  let all : 16 ≤ 16 = omega in
+  let msk : mask_upto (unpack bs) 16 ≡ m % 2 ^ 16 = mask_unpack m bs 16 valid.1 valid.2 all in
+  let small : m % 2 ^ 16 ≡ m = omega (b0, b1) in
+  let pk : packed_upto (unpack bs) 16 ≡ take (32 * rank m 16) (drop 2 bs) = packed_unpack m bs 16 valid.1 valid.2 all in
+  let dl : length (drop 2 bs) ≡ length bs - 2 = length-drop 2 bs in
+  let fits : length (drop 2 bs) ≤ 32 * rank m 16 = omega (dl, valid.1) in
+  let whole : take (32 * rank m 16) (drop 2 bs) ≡ drop 2 bs = take_of_length-le (drop 2 bs) fits in
+  let hi : m / 256 ≡ get_or bs 0 0 = omega (b0, b1) in
+  let lo : m % 256 ≡ get_or bs 1 0 = omega (b0, b1) in
+  let has0 : 0 < length bs = omega (valid.0) in
+  let has1 : 1 < length bs = omega (valid.0) in
+  let h0 : drop 0 bs ≡ get_or bs 0 0 ∷ drop 1 bs = drop-eq-get_or-cons bs 0 0 has0 in
+  let h1 : drop 1 bs ≡ get_or bs 1 0 ∷ drop 2 bs = drop-eq-get_or-cons bs 1 0 has1 in
+  let d0 : drop 0 bs ≡ bs = refl in
+  grind only (msk, small, pk, whole, hi, lo, h0, h1, d0)

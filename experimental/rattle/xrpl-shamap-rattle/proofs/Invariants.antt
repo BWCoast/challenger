@@ -1,0 +1,122 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.xrpl_shamap.crate.given use
+    nibble-impl-NibbleSpec-for-Nibbles-shared_prefix_len-given,
+    nibble-impl-NibbleSpec-for-Nibbles-slot_index-given,
+    nibble-impl-NibbleSpec-for-Nibbles-nth_branch-given,
+    inner-impl-InnerSpec-for-InnerNodes-range_is_zero-given,
+    inner-impl-InnerSpec-for-InnerNodes-push_range-given,
+    inner-impl-InnerSpec-for-InnerNodes-push_zeros-given,
+    inner-impl-InnerSpec-for-InnerNodes-to_body-given,
+    inner-impl-InnerSpec-for-InnerNodes-serialize_inner-given,
+    inner-impl-InnerSpec-for-InnerNodes-parse_inner-given,
+    inner-impl-InnerSpec-for-InnerNodes-branch_mask-given,
+    inner-impl-InnerSpec-for-InnerNodes-compress_inner-given,
+    inner-impl-InnerSpec-for-InnerNodes-decompress_inner-given
+from Rattle.xrpl_shamap.specs use
+    all_zero, bit, chunk, inner_prefix, mask_upto, nibble_at, packed_upto, rank, slot, unpack_upto
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub nibble-impl-NibbleSpec-for-Nibbles-shared_prefix_len {𝓁} : nibble-impl-NibbleSpec-for-Nibbles-shared_prefix_len-given {𝓁, _}
+nibble-impl-NibbleSpec-for-Nibbles-shared_prefix_len = record {
+  loop-depth = λ now.
+    (now.depth ≤ 64)
+    × ((j : ℕ) → j < now.depth → nibble_at now.a.now j ≡ nibble_at now.b.now j);
+  loop-depth-measure = λ now. 64 - now.depth;
+}
+
+abbrev pub nibble-impl-NibbleSpec-for-Nibbles-slot_index {𝓁} : nibble-impl-NibbleSpec-for-Nibbles-slot_index-given {𝓁, _}
+nibble-impl-NibbleSpec-for-Nibbles-slot_index = record {
+  loop-i = λ now. (now.i ≤ now.limit) × (now.limit ≤ 16) × (now.count ≡ rank now.mask now.i) × (now.count ≤ now.i);
+  loop-i-measure = λ now. now.limit - now.i;
+}
+
+abbrev pub nibble-impl-NibbleSpec-for-Nibbles-nth_branch {𝓁} : nibble-impl-NibbleSpec-for-Nibbles-nth_branch-given {𝓁, _}
+nibble-impl-NibbleSpec-for-Nibbles-nth_branch = record {
+  loop-i = λ now. (now.i ≤ 16) × (now.seen ≡ rank now.mask now.i) × (now.seen ≤ now.slot) × (now.seen ≤ now.i);
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub inner-impl-InnerSpec-for-InnerNodes-range_is_zero {𝓁} : inner-impl-InnerSpec-for-InnerNodes-range_is_zero-given {𝓁, _}
+inner-impl-InnerSpec-for-InnerNodes-range_is_zero = record {
+  loop-k = λ now.
+    (now.k ≤ 32) × (now.start + 32 ≤ length now.bytes.now)
+    × (all_zero (take now.k (drop now.start now.bytes.now)) ≡ true);
+  loop-k-measure = λ now. 32 - now.k;
+}
+
+abbrev pub inner-impl-InnerSpec-for-InnerNodes-push_range {𝓁} : inner-impl-InnerSpec-for-InnerNodes-push_range-given {𝓁, _}
+inner-impl-InnerSpec-for-InnerNodes-push_range = record {
+  loop-k = λ now.
+    (now.k ≤ 32) × (now.start + 32 ≤ length now.bytes.now)
+    × (now.out.old ≡ now.args.out.old ++ take now.k (drop now.start now.bytes.now));
+  loop-k-measure = λ now. 32 - now.k;
+}
+
+abbrev pub inner-impl-InnerSpec-for-InnerNodes-push_zeros {𝓁} : inner-impl-InnerSpec-for-InnerNodes-push_zeros-given {𝓁, _}
+inner-impl-InnerSpec-for-InnerNodes-push_zeros = record {
+  loop-k = λ now. (now.k ≤ 32) × (now.out.old ≡ now.args.out.old ++ replicate now.k 0);
+  loop-k-measure = λ now. 32 - now.k;
+}
+
+abbrev pub inner-impl-InnerSpec-for-InnerNodes-to_body {𝓁} : inner-impl-InnerSpec-for-InnerNodes-to_body-given {𝓁, _}
+inner-impl-InnerSpec-for-InnerNodes-to_body = record {
+  loop-i = λ now.
+    (now.i ≤ 512) × (now.i ≤ length now.bytes.now) × (length now.out ≡ 512)
+    × (take now.i now.out ≡ take now.i now.bytes.now);
+  loop-i-measure = λ now. 512 - now.i;
+}
+
+abbrev pub inner-impl-InnerSpec-for-InnerNodes-serialize_inner {𝓁} : inner-impl-InnerSpec-for-InnerNodes-serialize_inner-given {𝓁, _}
+inner-impl-InnerSpec-for-InnerNodes-serialize_inner = record {
+  loop-i = λ now.
+    (now.i ≤ 512) × (length now.out ≡ 516)
+    × (take (4 + now.i) now.out ≡ inner_prefix ++ take now.i now.children.now);
+  loop-i-measure = λ now. 512 - now.i;
+}
+
+abbrev pub inner-impl-InnerSpec-for-InnerNodes-parse_inner {𝓁} : inner-impl-InnerSpec-for-InnerNodes-parse_inner-given {𝓁, _}
+inner-impl-InnerSpec-for-InnerNodes-parse_inner = record {
+  loop-i = λ now.
+    (now.i ≤ 512) × (length now.out ≡ 512)
+    × (take now.i now.out ≡ take now.i (drop 4 now.bytes.now));
+  loop-i-measure = λ now. 512 - now.i;
+}
+
+abbrev pub inner-impl-InnerSpec-for-InnerNodes-branch_mask {𝓁} : inner-impl-InnerSpec-for-InnerNodes-branch_mask-given {𝓁, _}
+inner-impl-InnerSpec-for-InnerNodes-branch_mask = record {
+  loop-i = λ now. (now.i ≤ 16) × (now.mask ≡ mask_upto now.children.now now.i) × (now.mask < 2 ^ now.i);
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub inner-impl-InnerSpec-for-InnerNodes-compress_inner {𝓁} : inner-impl-InnerSpec-for-InnerNodes-compress_inner-given {𝓁, _}
+inner-impl-InnerSpec-for-InnerNodes-compress_inner = record {
+  loop-i = λ now.
+    (now.i ≤ 16)
+    × (now.out ≡ [ now.mask / 256, now.mask % 256 ] ++ packed_upto now.children.now now.i);
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub inner-impl-InnerSpec-for-InnerNodes-decompress_inner {𝓁} : inner-impl-InnerSpec-for-InnerNodes-decompress_inner-given {𝓁, _}
+inner-impl-InnerSpec-for-InnerNodes-decompress_inner = record {
+  loop-i = λ now.
+    (now.i ≤ 16)
+    × (now.offset ≡ 2 + 32 * rank now.mask now.i)
+    × (now.body ≡ unpack_upto now.mask now.bytes.now now.i)
+    × (length now.body ≡ 32 * now.i)
+    × ((j : ℕ) → j < now.i → bit now.mask j ≡ 1 → all_zero (slot now.mask now.bytes.now j) ≡ false);
+  loop-i-measure = λ now. 16 - now.i;
+}

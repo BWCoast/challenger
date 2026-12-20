@@ -1,0 +1,60 @@
+-- XRP and IOU amounts: the canonical form and the 64-bit wire words.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_codec.types use CodecError, InvalidAmount, amount-IouValue as IouValue
+
+abbrev pub min_mantissa : ℕ
+min_mantissa = 1000000000000000
+
+abbrev pub max_mantissa : ℕ
+max_mantissa = 9999999999999999
+
+abbrev pub value : ℕ → ℤ → Bool → IouValue
+value m e negative = record { mantissa = m; exponent = e; negative = negative }
+
+-- The one representation of zero.
+abbrev pub zero_value : IouValue
+zero_value = value 0 (pos 0 -ℤ pos 100) false
+
+-- A mantissa of exactly 16 digits with an exponent in `-96..=80`.
+abbrev pub InRange : ℕ → ℤ → Type 0
+InRange m e =
+  (min_mantissa ≤ m) × (m ≤ max_mantissa) × ((pos 0 -ℤ pos 96) ≤ℤ e) × (e ≤ℤ pos 80)
+
+-- The normalization invariant.
+abbrev pub Canonical : IouValue → Type 0
+Canonical v = (v ≡ zero_value) ⊎ InRange v.mantissa v.exponent
+
+-- XRP: the drops (below 2^61), plus 2^62 unless negative and not zero.
+abbrev pub xrp_word : ℕ → Bool → Result ℕ CodecError
+xrp_word drops negative =
+  cond (leb 2305843009213693952 drops) (Err InvalidAmount)
+    (cond (eqb drops 0 || not negative) (Ok (drops + 4611686018427387904)) (Ok drops))
+
+abbrev pub xrp_value : ℕ → Result (ℕ × Bool) CodecError
+xrp_value word =
+  cond (leb 9223372036854775808 word) (Err InvalidAmount)
+    (cond (leb 4611686018427387904 word)
+      (cond (leb 2305843009213693952 (word - 4611686018427387904)) (Err InvalidAmount)
+        (Ok (word - 4611686018427387904, false)))
+      (cond (leb 2305843009213693952 word || eqb word 0) (Err InvalidAmount) (Ok (word, true))))
+
+-- IOU: `w` is the wire word of `v`. Zero is 2^63; otherwise the top ten bits are the IOU bit,
+-- the positive bit and `exponent + 97`, above a 54-bit mantissa.
+abbrev pub IsWord : IouValue → ℕ → Type 0
+IsWord v w =
+  ((v.mantissa ≡ 0) × (w ≡ 9223372036854775808))
+  ⊎ (InRange v.mantissa v.exponent
+    × ((biased : ℕ) × (pos biased ≡ v.exponent +ℤ pos 97)
+      × (w ≡ (512 + cond v.negative 0 256 + biased) * 18014398509481984 + v.mantissa)))

@@ -1,0 +1,199 @@
+#![dialect(Rust)]
+
+//! Run-time tests. Rust dialect: indices and arithmetic are checked as they run, and each test is
+//! `#[partial]`, since an `assert!` may fail. `rust/gen.py` copies this file to `rust/tests.rs`,
+//! so `rustc --test` runs the same vectors natively.
+
+use crate::inner::InnerNodes;
+use crate::nibble::Nibbles;
+use crate::{InnerSpec, NibbleSpec};
+
+/// `b92891fe4ef6cee585fdc6fda1e09eb4d386363158ec3321b8123e5a772c6ca8`, the key that
+/// `crates/xrpl-shamap/src/node_id.rs` tests with.
+fn sample_key() -> [u8; 32] {
+    [
+        0xb9, 0x28, 0x91, 0xfe, 0x4e, 0xf6, 0xce, 0xe5, 0x85, 0xfd, 0xc6, 0xfd, 0xa1, 0xe0, 0x9e, 0xb4,
+        0xd3, 0x86, 0x36, 0x31, 0x58, 0xec, 0x33, 0x21, 0xb8, 0x12, 0x3e, 0x5a, 0x77, 0x2c, 0x6c, 0xa8,
+    ]
+}
+
+#[partial]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A body whose branches 0, 5 and 15 hold the hashes `[1; 32]`, `[6; 32]` and `[16; 32]`.
+#[partial]
+fn sample_body() -> [u8; 512] {
+    let mut body = [0u8; 512];
+    let mut k = 0;
+    while k < 32 {
+        body[k] = 1;
+        body[5 * 32 + k] = 6;
+        body[15 * 32 + k] = 16;
+        k += 1;
+    }
+    body
+}
+
+#[test]
+#[partial]
+fn select_branch_matches_xrpl_shamap() {
+    let key = sample_key();
+    assert!(Nibbles::select_branch(&key, 0) == 0xB);
+    assert!(Nibbles::select_branch(&key, 1) == 0x9);
+    assert!(Nibbles::select_branch(&key, 2) == 0x2);
+    assert!(Nibbles::select_branch(&key, 63) == 0x8);
+    assert!(Nibbles::select_branch(&key, 64) == 0);
+    assert!(Nibbles::select_branch(&key, usize::MAX) == 0);
+}
+
+#[test]
+#[partial]
+fn shared_prefix_counts_nibbles() {
+    let key = sample_key();
+    assert!(Nibbles::shared_prefix_len(&key, &key) == 64);
+    let mut other = key;
+    other[0] = 0xb8;
+    assert!(Nibbles::shared_prefix_len(&key, &other) == 1);
+    other[0] = 0xa9;
+    assert!(Nibbles::shared_prefix_len(&key, &other) == 0);
+    let mut last = key;
+    last[31] = 0xa9;
+    assert!(Nibbles::shared_prefix_len(&key, &last) == 63);
+    last[31] = 0xb8;
+    assert!(Nibbles::shared_prefix_len(&key, &last) == 62);
+}
+
+#[test]
+#[partial]
+fn masks_count_and_index() {
+    let mask: u16 = (1 << 0) | (1 << 5) | (1 << 15);
+    assert!(Nibbles::branch_bit(5) == 32);
+    assert!(Nibbles::branch_bit(15) == 0x8000);
+    assert!(Nibbles::branch_bit(16) == 0);
+    assert!(Nibbles::has_branch(mask, 5));
+    assert!(!Nibbles::has_branch(mask, 4));
+    assert!(!Nibbles::has_branch(mask, 16));
+    assert!(Nibbles::popcount(mask) == 3);
+    assert!(Nibbles::popcount(0) == 0);
+    assert!(Nibbles::popcount(0xFFFF) == 16);
+    assert!(Nibbles::slot_index(mask, 0) == 0);
+    assert!(Nibbles::slot_index(mask, 5) == 1);
+    assert!(Nibbles::slot_index(mask, 15) == 2);
+    assert!(Nibbles::slot_index(mask, 200) == 3);
+    assert!(matches!(Nibbles::nth_branch(mask, 0), Some(0)));
+    assert!(matches!(Nibbles::nth_branch(mask, 1), Some(5)));
+    assert!(matches!(Nibbles::nth_branch(mask, 2), Some(15)));
+    assert!(matches!(Nibbles::nth_branch(mask, 3), None));
+}
+
+#[test]
+#[partial]
+fn slots_and_branches_are_inverse_for_every_branch() {
+    let mask: u16 = 0xA5C3;
+    let mut branch: u8 = 0;
+    while branch < 16 {
+        if Nibbles::has_branch(mask, branch) {
+            let slot = Nibbles::slot_index(mask, branch);
+            assert!(slot < Nibbles::popcount(mask));
+            match Nibbles::nth_branch(mask, slot) {
+                Some(back) => assert!(back == branch),
+                None => panic!(),
+            }
+        }
+        branch += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn inner_node_round_trips() {
+    let body = sample_body();
+    let wire = InnerNodes::serialize_inner(&body);
+    assert!(wire.len() == 516);
+    assert!(wire[0] == b'M' && wire[1] == b'I' && wire[2] == b'N' && wire[3] == 0);
+    assert!(same(&wire[4..], &body));
+    match InnerNodes::parse_inner(&wire) {
+        Some(back) => assert!(same(&back, &body)),
+        None => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn inner_node_rejects_other_bytes() {
+    let body = sample_body();
+    let mut wire = InnerNodes::serialize_inner(&body);
+    assert!(matches!(InnerNodes::parse_inner(&wire[..515]), None));
+    assert!(matches!(InnerNodes::parse_inner(&[]), None));
+    wire[2] = b'R';
+    assert!(matches!(InnerNodes::parse_inner(&wire), None));
+}
+
+#[test]
+#[partial]
+fn sparse_node_round_trips() {
+    let body = sample_body();
+    assert!(InnerNodes::branch_mask(&body) == 0x8021);
+    let sparse = InnerNodes::compress_inner(&body);
+    assert!(sparse.len() == 2 + 3 * 32);
+    assert!(sparse[0] == 0x80 && sparse[1] == 0x21);
+    assert!(sparse[2] == 1 && sparse[34] == 6 && sparse[66] == 16);
+    match InnerNodes::decompress_inner(&sparse) {
+        Some(back) => assert!(same(&back, &body)),
+        None => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn sparse_node_of_empty_and_full_bodies() {
+    let empty = [0u8; 512];
+    let sparse = InnerNodes::compress_inner(&empty);
+    assert!(same(&sparse, &[0, 0]));
+    match InnerNodes::decompress_inner(&sparse) {
+        Some(back) => assert!(same(&back, &empty)),
+        None => panic!(),
+    }
+    let full = [7u8; 512];
+    let sparse = InnerNodes::compress_inner(&full);
+    assert!(sparse.len() == 514);
+    assert!(sparse[0] == 0xFF && sparse[1] == 0xFF);
+    match InnerNodes::decompress_inner(&sparse) {
+        Some(back) => assert!(same(&back, &full)),
+        None => panic!(),
+    }
+}
+
+#[test]
+#[partial]
+fn sparse_node_rejects_what_is_not_canonical() {
+    let body = sample_body();
+    let mut sparse = InnerNodes::compress_inner(&body);
+    // Too short for its mask, and too short for any mask.
+    assert!(matches!(InnerNodes::decompress_inner(&sparse[..97]), None));
+    assert!(matches!(InnerNodes::decompress_inner(&[0x80]), None));
+    assert!(matches!(InnerNodes::decompress_inner(&[]), None));
+    // A set branch with an empty hash.
+    let mut k = 0;
+    while k < 32 {
+        sparse[34 + k] = 0;
+        k += 1;
+    }
+    assert!(matches!(InnerNodes::decompress_inner(&sparse), None));
+    // A mask that claims one more branch than the node holds.
+    let mut wrong = InnerNodes::compress_inner(&body);
+    wrong[1] = 0x23;
+    assert!(matches!(InnerNodes::decompress_inner(&wrong), None));
+}

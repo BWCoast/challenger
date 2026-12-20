@@ -1,0 +1,185 @@
+//! `XRPAmount` / `IOUAmount` normalization and 64-bit wire headers.
+//!
+//! Mirrors `crates/xrpl-codec/src/amount.rs`: `canonicalize_iou` (round to nearest, ties to
+//! even), and the value words of `STAmount::encode` / `STAmount::decode`.
+
+use crate::CodecError;
+
+pub const MIN_IOU_MANTISSA: u64 = 1_000_000_000_000_000;
+pub const MAX_IOU_MANTISSA: u64 = 9_999_999_999_999_999;
+pub const MIN_IOU_EXP: i32 = -96;
+pub const MAX_IOU_EXP: i32 = 80;
+/// The exponent that the canonical zero carries.
+pub const ZERO_IOU_EXP: i32 = -100;
+
+/// Canonical IOU scalar: zero (`mantissa == 0, exponent == -100, !negative`), or
+/// `10^15 <= mantissa <= 10^16 - 1` and `-96 <= exponent <= 80`.
+#[derive(Copy, Clone)]
+pub struct IouValue {
+    pub mantissa: u64,
+    pub exponent: i32,
+    pub negative: bool,
+}
+
+/// Canonicalizes `(negative, mantissa, exponent)`, meaning `±mantissa × 10^exponent`.
+///
+/// Scales the mantissa into `[10^15, 10^16 - 1]`, rounding to nearest with ties to even.
+/// A zero mantissa, or an exponent below `-96` after scaling, gives the canonical zero; an
+/// exponent above `80` is `AmountOverflow`.
+#[total]
+pub fn normalize_iou(negative: bool, mantissa: u64, exponent: i32) -> Result<IouValue, CodecError>
+    ensures canonical { (v : types.amount-IouValue) → result ≡ Ok v → specs.amount.Canonical v }
+    ensures sign {
+        (v : types.amount-IouValue) → result ≡ Ok v → v.mantissa ≢ 0 → v.negative ≡ negative
+    }
+    ensures fixed {
+        specs.amount.InRange mantissa exponent
+        → result ≡ Ok (specs.amount.value mantissa exponent negative)
+    }
+{
+    if mantissa == 0 {
+        return Ok(IouValue { mantissa: 0, exponent: ZERO_IOU_EXP, negative: false });
+    }
+    let mut m: u64 = mantissa;
+    let mut e: i64 = exponent as i64;
+    let mut last_dropped: u64 = 0;
+    let mut sticky = false;
+
+    'up: while m < MIN_IOU_MANTISSA {
+        m *= 10;
+        if e == i64::MIN {
+            return Err(CodecError::AmountOverflow);
+        }
+        e -= 1;
+    }
+    'down: while m > MAX_IOU_MANTISSA {
+        if last_dropped != 0 {
+            sticky = true;
+        }
+        last_dropped = m % 10;
+        m /= 10;
+        if e == i64::MAX {
+            return Err(CodecError::AmountOverflow);
+        }
+        e += 1;
+    }
+
+    let round_away = last_dropped > 5 || (last_dropped == 5 && (sticky || m % 2 == 1));
+    if round_away {
+        m += 1;
+        if m > MAX_IOU_MANTISSA {
+            m /= 10;
+            if e == i64::MAX {
+                return Err(CodecError::AmountOverflow);
+            }
+            e += 1;
+        }
+    }
+
+    if e > MAX_IOU_EXP as i64 {
+        return Err(CodecError::AmountOverflow);
+    }
+    if e < MIN_IOU_EXP as i64 {
+        return Ok(IouValue { mantissa: 0, exponent: ZERO_IOU_EXP, negative: false });
+    }
+    Ok(IouValue { mantissa: m, exponent: e as i32, negative })
+}
+
+/// Bit 63 of an amount word: set for an IOU.
+pub const K_ISSUED_CURRENCY: u64 = 0x8000_0000_0000_0000;
+/// Bit 62: set for a non-negative amount.
+pub const K_POSITIVE: u64 = 0x4000_0000_0000_0000;
+/// Bit 61: set for an MPT amount, so XRP drops stay below it.
+pub const K_MP_TOKEN: u64 = 0x2000_0000_0000_0000;
+const MANTISSA_SPAN: u64 = 0x0040_0000_0000_0000; // 2^54
+
+/// The 8-byte wire word of an XRP amount (`STAmount::encode`, `Xrp` arm): the drops, with the
+/// positive bit unless the amount is negative and not zero.
+#[total]
+pub fn encode_xrp(drops: u64, negative: bool) -> Result<u64, CodecError>
+    ensures { result ≡ specs.amount.xrp_word drops negative }
+{
+    if drops >= K_MP_TOKEN {
+        return Err(CodecError::InvalidAmount);
+    }
+    if drops == 0 || !negative {
+        Ok(drops + K_POSITIVE)
+    } else {
+        Ok(drops)
+    }
+}
+
+/// Reads an XRP wire word back as `(drops, negative)` (`STAmount::decode`, XRP arm). Refuses
+/// IOU and MPT words, and the non-canonical negative zero.
+#[total]
+pub fn decode_xrp(word: u64) -> Result<(u64, bool), CodecError>
+    ensures { result ≡ specs.amount.xrp_value word }
+{
+    if word >= K_ISSUED_CURRENCY {
+        return Err(CodecError::InvalidAmount);
+    }
+    if word >= K_POSITIVE {
+        let drops = word - K_POSITIVE;
+        if drops >= K_MP_TOKEN {
+            return Err(CodecError::InvalidAmount);
+        }
+        Ok((drops, false))
+    } else {
+        if word >= K_MP_TOKEN || word == 0 {
+            return Err(CodecError::InvalidAmount);
+        }
+        Ok((word, true))
+    }
+}
+
+/// The 8-byte wire word of an IOU value (`STAmount::encode`, `Iou` arm): `0x8000…` for zero,
+/// else `1 | sign | exponent + 97 | mantissa` in 1, 1, 8 and 54 bits.
+#[total]
+pub fn encode_iou(v: IouValue) -> Result<u64, CodecError>
+    ensures sound { (w : ℕ) → result ≡ Ok w → specs.amount.IsWord v w }
+    ensures complete { specs.amount.InRange v.mantissa v.exponent → (w : ℕ) × (result ≡ Ok w) }
+{
+    if v.mantissa == 0 {
+        return Ok(K_ISSUED_CURRENCY);
+    }
+    if v.mantissa < MIN_IOU_MANTISSA || v.mantissa > MAX_IOU_MANTISSA {
+        return Err(CodecError::InvalidAmount);
+    }
+    if v.exponent < MIN_IOU_EXP || v.exponent > MAX_IOU_EXP {
+        return Err(CodecError::InvalidAmount);
+    }
+    let biased = (v.exponent + 97) as u64;
+    let sign: u64 = if v.negative { 0 } else { 256 };
+    Ok((512 + sign + biased) * MANTISSA_SPAN + v.mantissa)
+}
+
+/// Reads an IOU wire word back (`STAmount::decode`, IOU arm). Refuses every word that
+/// `encode_iou` does not produce.
+#[total]
+pub fn decode_iou(word: u64) -> Result<IouValue, CodecError>
+    ensures sound { (v : types.amount-IouValue) → result ≡ Ok v → specs.amount.IsWord v word × specs.amount.Canonical v }
+    ensures complete {
+        (v : types.amount-IouValue) → specs.amount.Canonical v → specs.amount.IsWord v word → result ≡ Ok v
+    }
+{
+    if word < K_ISSUED_CURRENCY {
+        return Err(CodecError::InvalidAmount);
+    }
+    let top = word / MANTISSA_SPAN;
+    let mantissa = word % MANTISSA_SPAN;
+    if mantissa == 0 {
+        if top != 512 {
+            return Err(CodecError::InvalidAmount);
+        }
+        return Ok(IouValue { mantissa: 0, exponent: ZERO_IOU_EXP, negative: false });
+    }
+    let negative = (top / 256) % 2 == 0;
+    let exponent = (top % 256) as i32 - 97;
+    if mantissa < MIN_IOU_MANTISSA || mantissa > MAX_IOU_MANTISSA {
+        return Err(CodecError::InvalidAmount);
+    }
+    if exponent < MIN_IOU_EXP || exponent > MAX_IOU_EXP {
+        return Err(CodecError::InvalidAmount);
+    }
+    Ok(IouValue { mantissa, exponent, negative })
+}

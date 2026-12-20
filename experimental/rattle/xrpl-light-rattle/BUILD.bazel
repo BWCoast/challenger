@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# src/lib.rt (contracts) + src/kernel.rs (plain no_std Rust, also built by rustc: see Cargo.toml).
+rattle_library(
+    name = "xrpl_light",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+# The run-time tests are the crate in checks/: this crate is `#![total]`, and a test may panic.

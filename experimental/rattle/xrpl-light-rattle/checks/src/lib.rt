@@ -1,0 +1,6 @@
+#![targets("x86_64-linux")]
+
+//! Run-time tests of `xrpl_light`. `tests.rs` is also run by `cargo test` (see `../rust/lib.rs`).
+
+#[cfg(test)]
+mod tests;

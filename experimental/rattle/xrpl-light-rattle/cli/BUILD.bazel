@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Differential-test driver: reads cases on standard input, answers one line each.
+# See ../../diff-harness for the Rust side that writes the cases and the expected answers.
+rattle_binary(
+    name = "light_cli",
+    deps = [
+        "//xrpl-light-rattle:xrpl_light",
+        "@rattle//library/std",
+    ],
+)

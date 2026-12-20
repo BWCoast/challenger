@@ -1,0 +1,11 @@
+# `rustc` build of the verified kernel. A workspace of its own, outside the main Cargo workspace.
+[package]
+name = "xrpl-light-kernel"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "rust/lib.rs"

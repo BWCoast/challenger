@@ -1,0 +1,36 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Math
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.xrpl_txengine.crate.proofs.Math use fee_lowers, product_kept
+from Rattle.xrpl_txengine.crate.needs use
+    amm-swap_out-returns-clause-fee_costs-goal, amm-swap_out-returns-clause-no_value_created-goal
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ruleset default_tactic = (auto)
+
+pub amm-swap_out-returns-clause-no_value_created {𝓁} : amm-swap_out-returns-clause-no_value_created-goal {𝓁}
+amm-swap_out-returns-clause-no_value_created known =
+  let small : known.paid.result ≤ known.args.dx = omega (known.paid.is, known.after_fee.ensures.bounded) in
+  grind only (product_kept known.args.x known.args.y known.args.dx known.paid.result small,
+    known.numerator.is, known.denominator.is)
+
+pub amm-swap_out-returns-clause-fee_costs {𝓁} : amm-swap_out-returns-clause-fee_costs-goal {𝓁}
+amm-swap_out-returns-clause-fee_costs known =
+  let small : known.paid.result ≤ known.args.dx = omega (known.paid.is, known.after_fee.ensures.bounded) in
+  grind only (fee_lowers known.args.x known.args.y known.args.dx known.paid.result known.requires.pool_in small,
+    known.numerator.is, known.denominator.is)

@@ -1,0 +1,9 @@
+-- Specification vocabulary for xrpl-consensus-rattle contracts.
+pub mod Canonical
+pub mod Dispute
+pub mod Quorum
+pub mod Timing
+pub use Rattle.xrpl_consensus.specs.Canonical as canonical
+pub use Rattle.xrpl_consensus.specs.Dispute as dispute
+pub use Rattle.xrpl_consensus.specs.Quorum as quorum
+pub use Rattle.xrpl_consensus.specs.Timing as timing

@@ -1,0 +1,61 @@
+-- Theorems about the field ID specification (`specs/Field.antt`). The code in `src/field.rt` is
+-- proved equal to these functions.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_codec.specs.Bytes use IsBytes
+from Rattle.xrpl_codec.specs.Field use decode, encode, sort_key, uncommon_both, uncommon_field, uncommon_type
+from Rattle.xrpl_codec.types use CodecError, InvalidFieldHeader, UnexpectedEof
+
+abbrev pub IsCode : ℕ → Type 0
+IsCode c = (1 ≤ c) × (c ≤ 255)
+
+pub encode_length : (t f : ℕ) → IsCode t → IsCode f → (1 ≤ length (encode t f)) × (length (encode t f) ≤ 3)
+encode_length t f ht hf = grind
+
+pub encode_is_bytes : (t f : ℕ) → IsCode t → IsCode f → IsBytes (encode t f)
+encode_is_bytes t f ht hf = grind
+
+-- Round trip: decoding the header of `(t, f)`, followed by anything, gives back `(t, f)` and its size.
+pub roundtrip : (t f : ℕ) (rest : List ℕ) → IsCode t → IsCode f
+  → decode (encode t f ++ rest) ≡ Ok (t, f, length (encode t f))
+roundtrip t f rest ht hf = grind
+
+-- Canonicality: an accepted header is exactly the encoder's output for the codes that it decodes to,
+-- and those codes are in `1..=255`. So no pair of codes has two accepted spellings.
+pub canonical : (bs : List ℕ) (t f n : ℕ) → IsBytes bs → decode bs ≡ Ok (t, f, n)
+  → (take n bs ≡ encode t f) × IsCode t × IsCode f
+canonical [] t f n ok h = grind
+canonical (b0 ∷ []) t f n ok h = grind
+canonical (b0 ∷ b1 ∷ []) t f n ok h = grind
+canonical (b0 ∷ b1 ∷ b2 ∷ rest) t f n ok h = grind
+
+pub decode_bounds : (bs : List ℕ) (t f n : ℕ) → IsBytes bs → decode bs ≡ Ok (t, f, n)
+  → (1 ≤ n) × (n ≤ 3) × (n ≤ length bs)
+decode_bounds [] t f n ok h = grind
+decode_bounds (b0 ∷ []) t f n ok h = grind
+decode_bounds (b0 ∷ b1 ∷ []) t f n ok h = grind
+decode_bounds (b0 ∷ b1 ∷ b2 ∷ rest) t f n ok h = grind
+
+pub encode_injective : (t f t2 f2 : ℕ) → IsCode t → IsCode f → IsCode t2 → IsCode f2
+  → encode t f ≡ encode t2 f2 → (t ≡ t2) × (f ≡ f2)
+encode_injective t f t2 f2 ht hf ht2 hf2 same = grind (roundtrip t f [], roundtrip t2 f2 [])
+
+-- Canonical sort order: comparing sort keys is comparing `(type_code, field_code)` lexicographically.
+pub sort_key_order : (t f t2 f2 : ℕ) → f < 65536 → f2 < 65536
+  → (sort_key t f < sort_key t2 f2) ↔ ((t < t2) ⊎ ((t ≡ t2) × (f < f2)))
+sort_key_order t f t2 f2 hf hf2 = (λ lt. grind, λ lex. grind)
+
+pub sort_key_injective : (t f t2 f2 : ℕ) → f < 65536 → f2 < 65536
+  → sort_key t f ≡ sort_key t2 f2 → (t ≡ t2) × (f ≡ f2)
+sort_key_injective t f t2 f2 hf hf2 same = (omega, omega)

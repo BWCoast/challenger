@@ -1,0 +1,95 @@
+//! Field ID header (`(type_code, field_code)`) encoding, decoding and canonical sort key.
+//!
+//! Mirrors `crates/xrpl-codec/src/field.rs` (`encode_raw_header`, `decode_header`,
+//! `SField::sort_key`), which match `rippled`'s `Serializer::addFieldID` / `SerialIter::getFieldID`.
+
+use crate::CodecError;
+
+/// Wire marker terminating `STI_OBJECT` containers (`(14, 1)`).
+pub const OBJECT_END_MARKER: u8 = 0xE1;
+
+/// Wire marker terminating `STI_ARRAY` containers (`(15, 1)`).
+pub const ARRAY_END_MARKER: u8 = 0xF1;
+
+/// The canonical `rippled` sort key `(type_code << 16) | field_code`.
+#[total]
+pub fn sort_key(type_code: u16, field_code: u16) -> u32
+    ensures { result ≡ specs.field.sort_key type_code field_code }
+{
+    ((type_code as u32) << 16) | (field_code as u32)
+}
+
+/// Appends the canonical 1, 2 or 3-byte header of `(type_code, field_code)` to `out`.
+/// Both codes must be in `1..=255`; a zero code is refused and writes nothing.
+#[total]
+pub fn encode_field_id(type_code: u8, field_code: u8, out: &mut Vec<u8>) -> Result<(), CodecError>
+    ensures bytes { out.new ≡ out.old ++ specs.field.encode type_code field_code }
+    ensures status { result ≡ specs.field.encode_status type_code field_code }
+{
+    if type_code == 0 || field_code == 0 {
+        return Err(CodecError::InvalidFieldHeader);
+    }
+    if type_code < 16 {
+        if field_code < 16 {
+            out.push((type_code << 4) | field_code);
+        } else {
+            out.push(type_code << 4);
+            out.push(field_code);
+        }
+    } else if field_code < 16 {
+        out.push(field_code);
+        out.push(type_code);
+    } else {
+        out.push(0x00);
+        out.push(type_code);
+        out.push(field_code);
+    }
+    Ok(())
+}
+
+/// Decodes a field ID header at `buf[pos..]`. Returns `(type_code, field_code, header_len)`.
+///
+/// Rejects truncated headers and non-canonical `< 16` values in the uncommon slots, for any
+/// `buf` and `pos`.
+#[total]
+pub fn decode_field_id(buf: &[u8], pos: usize) -> Result<(u16, u16, usize), CodecError>
+    ensures { result ≡ specs.field.decode (drop pos buf.now) }
+    ensures bounds {
+        (t f n : ℕ) → result ≡ Ok (t, f, n)
+        → (1 ≤ t) × (t ≤ 255) × (1 ≤ f) × (f ≤ 255) × (1 ≤ n) × (n ≤ 3) × (pos + n ≤ length buf.now)
+    }
+{
+    if pos >= buf.len() {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let b0 = buf[pos];
+    let mut type_code = b0 >> 4;
+    let mut field_code = b0 & 0x0F;
+    let mut used: usize = 1;
+
+    if type_code == 0 {
+        if buf.len() - pos <= used {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let next = buf[pos + used];
+        used += 1;
+        if next < 16 {
+            return Err(CodecError::InvalidFieldHeader);
+        }
+        type_code = next;
+    }
+
+    if field_code == 0 {
+        if buf.len() - pos <= used {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let next = buf[pos + used];
+        used += 1;
+        if next < 16 {
+            return Err(CodecError::InvalidFieldHeader);
+        }
+        field_code = next;
+    }
+
+    Ok((type_code as u16, field_code as u16, used))
+}

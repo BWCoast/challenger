@@ -1,0 +1,163 @@
+//! Open-ledger fee levels and escalation (`rippled::TxQ`, `FeeMetrics`).
+
+use crate::Admission;
+
+ghost { from native.List use get_elem? as item_at };
+
+/// Fee level of a transaction that pays exactly the base fee (`TxQ::baseLevel`).
+pub const BASE_LEVEL: u64 = 256;
+
+/// Lowest escalation multiplier (`minimum_escalation_multiplier = baseLevel * 500`).
+pub const MIN_MULTIPLIER: u64 = 128_000;
+
+const U64_MAX: u64 = 18_446_744_073_709_551_615;
+
+/// Narrows a wide intermediate, saturating at `u64::MAX` (`mulDiv(..).value_or(max)`).
+#[total]
+fn saturate(wide: u128) -> u64
+    ensures { result ≡ min wide specs.u64_max }
+{
+    if wide > 18_446_744_073_709_551_615u128 {
+        U64_MAX
+    } else {
+        wide as u64
+    }
+}
+
+/// `toFeeLevel` / `getFeeLevelPaid`: `fee_drops * 256 / base_fee`, saturating.
+///
+/// A zero base fee is shifted by one drop on both sides, as `rippled` does, so nothing divides
+/// by zero and a free transaction still has a non-zero level.
+#[total]
+pub fn to_fee_level(fee_drops: u64, base_fee: u64) -> u64
+    ensures normal { 0 < base_fee → result ≡ min (specs.fee_level fee_drops base_fee) specs.u64_max }
+    ensures free { base_fee ≡ 0 → result ≡ min ((fee_drops + 1) * 256) specs.u64_max }
+    ensures pays_base { base_fee ≤ fee_drops → 256 ≤ result }
+    ensures underpays { 0 < base_fee → fee_drops < base_fee → result < 256 }
+{
+    if base_fee == 0 {
+        saturate(((fee_drops as u128) + 1) * 256)
+    } else {
+        saturate((fee_drops as u128) * 256 / (base_fee as u128))
+    }
+}
+
+/// `toDrops`: the fee in drops that a fee level asks for, `level * base_fee / 256`, saturating.
+#[total]
+pub fn fee_for_level(level: u64, base_fee: u64) -> u64
+    ensures value { result ≡ min (level * base_fee / 256) specs.u64_max }
+    ensures base { level ≡ 256 → result ≡ base_fee }
+{
+    saturate((level as u128) * (base_fee as u128) / 256)
+}
+
+/// `FeeMetrics::scaleFeeLevel`: the fee level needed to enter the open ledger.
+///
+/// Up to `txns_expected` transactions pay the base level. Beyond it the level is
+/// `multiplier * tx_in_ledger^2 / txns_expected^2`, saturating.
+#[total]
+pub fn escalated_fee_level(multiplier: u64, tx_in_ledger: u32, txns_expected: u32) -> u64
+    ensures calm { tx_in_ledger ≤ txns_expected → result ≡ 256 }
+    ensures surge {
+        txns_expected < tx_in_ledger → 0 < txns_expected →
+        result ≡ min (specs.escalated multiplier tx_in_ledger txns_expected) specs.u64_max
+    }
+    ensures never_below_multiplier { txns_expected < tx_in_ledger → multiplier ≤ result }
+    ensures no_target { txns_expected < tx_in_ledger → txns_expected ≡ 0 → result ≡ specs.u64_max }
+{
+    if tx_in_ledger <= txns_expected {
+        BASE_LEVEL
+    } else if txns_expected == 0 {
+        U64_MAX
+    } else {
+        let current = tx_in_ledger as u128;
+        let target = txns_expected as u128;
+        let current_sq = current * current;
+        let target_sq = target * target;
+        prove! { current_sq ≤ 18446744065119617025 };
+        prove! { 0 < target_sq };
+        saturate((multiplier as u128) * current_sq / target_sq)
+    }
+}
+
+/// Median fee level of the last closed ledger, whose levels are sorted (`FeeMetrics::update`):
+/// the middle one, or the mean of the middle two rounded up. Zero for an empty ledger.
+#[total]
+pub fn median_fee_level(sorted: &[u64]) -> u64
+    ensures empty { length sorted.now ≡ 0 → result ≡ 0 }
+    ensures middle {
+        (low high : ℕ) →
+        item_at sorted.now ((length sorted.now - 1) / 2) ≡ Some low →
+        item_at sorted.now (length sorted.now / 2) ≡ Some high →
+        0 < length sorted.now →
+        (result ≡ (low + high + 1) / 2) × (min low high ≤ result) × (result ≤ max low high)
+    }
+{
+    let size = sorted.len();
+    if size == 0 {
+        return 0;
+    }
+    let low = sorted[(size - 1) / 2];
+    let high = sorted[size / 2];
+    (((low as u128) + (high as u128) + 1) / 2) as u64
+}
+
+/// `FeeMetrics::update`: the next ledger's escalation multiplier, `max(median, MIN_MULTIPLIER)`.
+#[total]
+pub fn escalation_multiplier(sorted: &[u64]) -> u64
+    ensures floor { 128000 ≤ result }
+    ensures empty { length sorted.now ≡ 0 → result ≡ 128000 }
+    ensures middle {
+        (low high : ℕ) →
+        item_at sorted.now ((length sorted.now - 1) / 2) ≡ Some low →
+        item_at sorted.now (length sorted.now / 2) ≡ Some high →
+        0 < length sorted.now →
+        result ≡ max ((low + high + 1) / 2) 128000
+    }
+{
+    let median = median_fee_level(sorted);
+    if median < MIN_MULTIPLIER {
+        MIN_MULTIPLIER
+    } else {
+        median
+    }
+}
+
+/// The fee level that replaces a queued transaction: 25% above it
+/// (`retrySequencePercent`), saturating.
+#[total]
+pub fn required_retry_level(queued_level: u64) -> u64
+    ensures value { result ≡ min (queued_level * 125 / 100) specs.u64_max }
+    ensures raises { queued_level ≤ result }
+{
+    saturate((queued_level as u128) * 125 / 100)
+}
+
+/// `TxQ::apply`'s fee decision for a transaction that pays `paid`.
+///
+/// It enters the open ledger if it meets the escalated `required` level. Otherwise it is queued
+/// if it pays at least the base level and, when the queue is full, beats the cheapest entry.
+#[total]
+pub fn admit(paid: u64, required: u64, queue_len: usize, queue_cap: usize, lowest_queued: u64) -> Admission
+    ensures open { required ≤ paid → result ≡ types.OpenLedger }
+    ensures queued {
+        paid < required → 256 ≤ paid → (queue_len < queue_cap) ⊎ (lowest_queued < paid) →
+        result ≡ types.Queued
+    }
+    ensures too_cheap { paid < required → paid < 256 → result ≡ types.Rejected }
+    ensures full {
+        paid < required → queue_cap ≤ queue_len → paid ≤ lowest_queued → result ≡ types.Rejected
+    }
+{
+    if paid >= required {
+        Admission::OpenLedger
+    } else if paid < BASE_LEVEL {
+        Admission::Rejected
+    } else if queue_len < queue_cap {
+        Admission::Queued
+    } else if paid > lowest_queued {
+        Admission::Queued
+    } else {
+        Admission::Rejected
+    }
+}

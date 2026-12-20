@@ -1,0 +1,120 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Bits
+pub mod Lists
+pub mod NibbleTheorems
+pub mod InnerTheorems
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_powers
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
+from Rattle.xrpl_shamap.crate.proofs.Bits use mask4, rank_le, rank_mono, rank_next
+from Rattle.xrpl_shamap.crate.proofs.InnerTheorems use compress_unpack, compress_valid, unpack_compress
+from Rattle.xrpl_shamap.crate.proofs.NibbleTheorems use same_nibbles_same_key, slot_in_range, slot_injective
+from Rattle.xrpl_shamap.specs use compress
+from Rattle.xrpl_shamap.crate.needs use
+    theorems-same_key-returns-clause-same-goal, theorems-slot_round_trip-returns-goal,
+    theorems-sparse_recompress-returns-goal, theorems-sparse_round_trip-returns-goal,
+    inner-impl-InnerSpec-for-InnerNodes-decompress_inner-loop-i-preserved-goal,
+    inner-impl-InnerSpec-for-InnerNodes-decompress_inner-returns-goal
+from Rattle.xrpl_shamap.specs use Valid, all_zero, bit, rank, slot, unpack, unpack_upto, wire_mask, zeros
+from Rattle.xrpl_shamap.crate.proofs.Lists use
+    all_zero_snoc, mask_next, packed_next, unpack_next, window_next, window_nonzero, zeros_next
+
+pub ruleset default_tactic = (auto, with_elements, with_powers, append-nil, append_assoc, mask4, rank_next, rank_le,
+  take_next, written_next, all_zero_snoc, mask_next, packed_next, unpack_next, window_next, window_nonzero, zeros_next)
+
+pub inner-impl-InnerSpec-for-InnerNodes-decompress_inner-loop-i-preserved {𝓁} : inner-impl-InnerSpec-for-InnerNodes-decompress_inner-loop-i-preserved-goal {𝓁}
+inner-impl-InnerSpec-for-InnerNodes-decompress_inner-loop-i-preserved known =
+  let next : known.loop-i.i + 1 ≤ 16 = omega known.loop-i-test.is in
+  let grows : rank known.mask.result (known.loop-i.i + 1) ≤ rank known.mask.result 16 =
+    rank_mono known.mask.result (known.loop-i.i + 1) 16 next in
+  elim known.if-has_branch.branch
+    [ inl way ↦ grind (default_tactic, lengths, grows)
+    | inr way ↦ grind (default_tactic, lengths, grows)
+    ]
+
+pub inner-impl-InnerSpec-for-InnerNodes-decompress_inner-returns {𝓁} : inner-impl-InnerSpec-for-InnerNodes-decompress_inner-returns-goal {𝓁}
+inner-impl-InnerSpec-for-InnerNodes-decompress_inner-returns known =
+  let i16 : known.loop-i.i ≡ 16 = omega (known.loop-i-test.is, known.loop-i.invariant.0) in
+  let m : wire_mask known.args.bytes.now ≡ known.mask.result =
+    grind only (with_elements, at_bound, known.element-bytes.is, known.element-bytes-2.is, known.mask.is) in
+  let body16 : known.to_body.result ≡ unpack_upto known.mask.result known.args.bytes.now 16 =
+    grind only (i16, known.loop-i.invariant.2, known.loop-i.invariant.3, known.deref.ensures.value, known.to_body.ensures.value) in
+  let v1 : 2 ≤ length known.args.bytes.now = omega (known.if-len-lt2.is, known.len.ensures.value) in
+  let v2 : length known.args.bytes.now ≡ 2 + 32 * rank known.mask.result 16 =
+    omega (known.if-len-add.is, known.len-2.ensures.value, known.count.is, known.popcount.ensures.value) in
+  let v3 : (j : ℕ) → j < 16 → bit known.mask.result j ≡ 1 → all_zero (slot known.mask.result known.args.bytes.now j) ≡ false =
+    subst (λ n. (j : ℕ) → j < n → bit known.mask.result j ≡ 1 → all_zero (slot known.mask.result known.args.bytes.now j) ≡ false)
+      i16 known.loop-i.invariant.4 in
+  grind only (m, body16, v1, v2, v3)
+
+pub option_cases : (o : Option (List ℕ)) → ((c : List ℕ) × (o ≡ Some c)) ⊎ (o ≡ None)
+option_cases (Some c) = inl (c, refl)
+option_cases None = inr refl
+
+-- A set branch's slot is below the count, so `nth_branch` finds a branch; that branch is set and
+-- has the same slot, so by injectivity it is the branch we started from.
+pub theorems-slot_round_trip-returns {𝓁} : theorems-slot_round_trip-returns-goal {𝓁}
+theorems-slot_round_trip-returns known =
+  let inside : rank known.args.mask known.args.branch < rank known.args.mask 16 =
+    slot_in_range known.args.mask known.args.branch known.requires.0 known.requires.1 in
+  let one : (b : ℕ) → bit known.args.mask b ≡ 1 → rank known.args.mask b ≡ rank known.args.mask known.args.branch
+      → b ≡ known.args.branch =
+    λ b set same. slot_injective known.args.mask b known.args.branch set known.requires.1 same in
+  grind (default_tactic, inside, one)
+
+pub theorems-same_key-returns-clause-same {𝓁} : theorems-same_key-returns-clause-same-goal {𝓁}
+theorems-same_key-returns-clause-same known = λ is_true.
+  let full : known.shared_prefix_len.result ≡ 64 = grind only (is_true) in
+  same_nibbles_same_key known.args.a.now known.args.b.now known.ranges.a-length known.ranges.b-length
+    (λ d lt. let below : d < known.shared_prefix_len.result = omega (lt, full) in
+      known.shared_prefix_len.ensures.agree d below)
+
+-- `compress_valid` and `unpack_compress`: the decoder can't refuse, and what it gives is the body.
+pub theorems-sparse_round_trip-returns {𝓁} : theorems-sparse_round_trip-returns-goal {𝓁}
+theorems-sparse_round_trip-returns known =
+  let c : List ℕ = known.args.children.now in
+  let wire : known.deref.result.now ≡ compress c =
+    grind only (known.deref.ensures.value, known.compress_inner-sparse.ensures.value) in
+  let valid : Valid (compress c) = compress_valid c known.ranges.children-length in
+  let back : unpack (compress c) ≡ c = unpack_compress c known.ranges.children-length in
+  elim (option_cases known.decompress_inner.result)
+    [ inl some ↦
+        let facts : Valid known.deref.result.now × (some.0 ≡ unpack known.deref.result.now) =
+          known.decompress_inner.ensures.hit some.0 some.1 in
+        some.1 ∙ ap Some (facts.1 ∙ ap unpack wire ∙ back)
+    | inr none ↦
+        let no : ⊥ = known.decompress_inner.ensures.miss none (subst Valid (sym wire) valid) in
+        absurd no
+    ]
+
+-- `compress_unpack`: an accepted node is canonical, so compressing its body gives it back.
+pub theorems-sparse_recompress-returns {𝓁} : theorems-sparse_recompress-returns-goal {𝓁}
+theorems-sparse_recompress-returns known =
+  let bs : List ℕ = known.args.bytes.now in
+  elim known.match-decompress_inner.branch
+    [ inl way ↦
+        let facts : Valid bs × (way.in-Some.field-0 ≡ unpack bs) =
+          known.decompress_inner.ensures.hit way.in-Some.field-0 way.in-Some.is in
+        let has0 : 0 < length bs = omega (facts.0.0) in
+        let has1 : 1 < length bs = omega (facts.0.0) in
+        let b0 : get_or bs 0 0 < 2 ^ 8 = known.ranges.bytes-items 0 (get_or bs 0 0) (get_elem?-eq-get_or bs 0 has0) in
+        let b1 : get_or bs 1 0 < 2 ^ 8 = known.ranges.bytes-items 1 (get_or bs 1 0) (get_elem?-eq-get_or bs 0 has1) in
+        let same : compress (unpack bs) ≡ bs = compress_unpack bs b0 b1 facts.0 in
+        grind only (same, facts.1, way.compress_inner.ensures.value, way.value-is)
+    | inr way ↦ grind only (way.value-is)
+    ]

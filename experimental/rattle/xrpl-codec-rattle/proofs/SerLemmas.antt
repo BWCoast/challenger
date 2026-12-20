@@ -1,0 +1,52 @@
+-- Lemmas about the framing predicates of `specs/Ser.antt`, and theorems about the serializer.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_codec.specs.Field use sort_key
+from Rattle.xrpl_codec.specs.Ser use Ascending, Chain, Indexed, encode, included, keys, span_keys
+from Rattle.xrpl_codec.types use ser-FieldSpan as FieldSpan, ser-WireField as WireField
+
+-- A run stays ascending when a larger key is appended.
+pub chain_snoc : (lo hi k : ℕ) (ks : List ℕ) → Chain lo ks hi → hi < k → Chain lo (ks ++ [ k ]) k
+chain_snoc lo hi k [] h lt = (omega, omega)
+chain_snoc lo hi k (x ∷ ks) h lt = (h.0, chain_snoc x hi k ks h.1 lt)
+
+pub chain_ascending : (lo hi : ℕ) (ks : List ℕ) → Chain lo ks hi → Ascending lo ks
+chain_ascending lo hi [] h = tt
+chain_ascending lo hi (x ∷ ks) h = (h.0, chain_ascending x hi ks h.1)
+
+pub span_keys_snoc : (xs : List FieldSpan) (s : FieldSpan)
+  → span_keys (xs ++ [ s ]) ≡ span_keys xs ++ [ sort_key s.type_code s.field_code ]
+span_keys_snoc [] s = refl
+span_keys_snoc (x ∷ xs) s = ap (λ t. sort_key x.type_code x.field_code ∷ t) (span_keys_snoc xs s)
+
+-- An index of `buf[from..mid]` followed by one more span is an index up to that span's end.
+pub indexed_snoc : (buf : List ℕ) (from mid : ℕ) (xs : List FieldSpan) (s : FieldSpan)
+  → Indexed buf from mid xs → Indexed buf mid s.end [ s ] → Indexed buf from s.end (xs ++ [ s ])
+indexed_snoc buf from mid [] s h one = subst (λ m. Indexed buf m s.end [ s ]) (sym h) one
+indexed_snoc buf from mid (x ∷ xs) s h one =
+  (h.0, h.1, h.2, h.3, h.4, indexed_snoc buf x.end mid xs s h.5 one)
+
+-- Signing determinism: a non-signing field contributes nothing to the signing bytes, wherever it
+-- stands, and the fields before and after it are written as if it were absent.
+pub encode_append : (s : Bool) (xs ys : List WireField) → encode s (xs ++ ys) ≡ encode s xs ++ encode s ys
+encode_append s [] ys = refl
+encode_append s (x ∷ xs) ys = grind (append_assoc, encode_append s xs ys)
+
+pub signing_skips : (xs ys : List WireField) (fld : WireField) → fld.signing ≡ false
+  → encode true (xs ++ fld ∷ ys) ≡ encode true (xs ++ ys)
+signing_skips xs ys fld off = grind (encode_append true xs (fld ∷ ys), encode_append true xs ys)
+
+-- Without the filter, every field is written.
+pub full_keeps : (fld : WireField) → included false fld ≡ true
+full_keeps fld = refl

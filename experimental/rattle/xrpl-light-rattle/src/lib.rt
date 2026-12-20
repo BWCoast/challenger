@@ -1,0 +1,71 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Experimental verified XRPL light-client proof verifier (Rattle + AnTT).
+//!
+//! The code is `kernel.rs`: plain `no_std` Rust that `rustc` compiles as well. This root marks
+//! the whole crate `#![total]`, so every function of `kernel.rs` is proved to return, without a
+//! panic, an overflow or an out-of-bounds index, on every input. The wrappers below are the
+//! crate's interface, and state what a caller may rely on.
+
+pub mod kernel;
+
+pub use kernel::{LedgerHeader, ProofError};
+
+/// Verifies an account-state Merkle proof on untrusted bytes. See `kernel::verify_state_proof`.
+#[total]
+pub fn verify_state_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>
+    ensures depth { (d : ℕ) → result ≡ Ok d → (1 ≤ d) × (d ≤ 64) }
+    ensures shape { (d : ℕ) → result ≡ Ok d → (1 ≤ length leaf.now) × (36 * d ≤ length proof_nodes.now) }
+{
+    if leaf.len() == 0 {
+        return Err(ProofError::EmptyLeaf);
+    }
+    match kernel::verify_state_proof(root, key, leaf, proof_nodes) {
+        Ok(depth) => checked_depth(depth, proof_nodes.len()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Verifies a transaction Merkle proof on untrusted bytes. See `kernel::verify_tx_proof`.
+#[total]
+pub fn verify_tx_proof(root: &[u8; 32], key: &[u8; 32], leaf: &[u8], proof_nodes: &[u8]) -> Result<usize, ProofError>
+    ensures depth { (d : ℕ) → result ≡ Ok d → (1 ≤ d) × (d ≤ 64) }
+    ensures shape { (d : ℕ) → result ≡ Ok d → (1 ≤ length leaf.now) × (36 * d ≤ length proof_nodes.now) }
+{
+    if leaf.len() == 0 {
+        return Err(ProofError::EmptyLeaf);
+    }
+    match kernel::verify_tx_proof(root, key, leaf, proof_nodes) {
+        Ok(depth) => checked_depth(depth, proof_nodes.len()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The kernel's answer is the number of inner nodes. A `.rs` file has no contract to say so, so
+/// the bound is checked here once more, which is what lets the wrappers promise it: 1 to 64
+/// nodes, each of at least 36 bytes (2 of length, a 33-byte entry, 1 of type).
+#[total]
+fn checked_depth(depth: usize, proof_len: usize) -> Result<usize, ProofError>
+    ensures { (d : ℕ) → result ≡ Ok d → (d ≡ depth) × (1 ≤ d) × (d ≤ 64) × (36 * d ≤ proof_len) }
+{
+    if depth < 1 || depth > 64 {
+        return Err(ProofError::TooDeep);
+    }
+    if depth * 36 > proof_len {
+        return Err(ProofError::MalformedFraming);
+    }
+    Ok(depth)
+}
+
+/// Decodes a ledger header and checks it against a trusted ledger hash.
+/// See `kernel::verify_ledger_header`.
+#[total]
+pub fn verify_ledger_header(bytes: &[u8], trusted_hash: &[u8; 32]) -> Result<LedgerHeader, ProofError>
+    ensures length { (h : types.kernel-LedgerHeader) → result ≡ Ok h → length bytes.now ≡ 118 }
+{
+    if bytes.len() != 118 {
+        return Err(ProofError::BadHeaderLength);
+    }
+    kernel::verify_ledger_header(bytes, trusted_hash)
+}

@@ -1,0 +1,13 @@
+# Differential harness: the Rattle-verified bodies (mirrored to plain Rust by tools/mirror.py)
+# against the production `xrpl-consensus` crate. Stand-alone on purpose: not a member of the main workspace.
+[package]
+name = "xrpl-consensus-rattle-mirror"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+xrpl-consensus = { path = "../../../../crates/xrpl-consensus" }
+xrpl-crypto = { path = "../../../../crates/xrpl-crypto" }

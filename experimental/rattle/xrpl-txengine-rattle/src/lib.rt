@@ -1,0 +1,24 @@
+#![targets("x86_64-linux")]
+
+//! Experimental verified XRPL transaction-engine arithmetic kernel (Rattle + AnTT).
+//!
+//! Mirrors the pure arithmetic of `crates/xrpl-tx-engine/src/{invariants,fees}.rs` and the
+//! XLS-30 constant-product swap. Research-only; not part of the Cargo workspace.
+
+pub mod amm;
+pub mod fees;
+pub mod invariants;
+
+/// Where `TxQ` sends a transaction (`rippled::TxQ::apply`).
+#[derive(Copy, Clone)]
+pub enum Admission {
+    /// Fee level meets the open ledger's escalated requirement: apply directly.
+    OpenLedger,
+    /// Held in the queue for a later ledger (`terQUEUED`).
+    Queued,
+    /// Refused (`telINSUF_FEE_P` / `telCAN_NOT_QUEUE_FULL`).
+    Rejected,
+}
+
+#[cfg(test)]
+mod tests;

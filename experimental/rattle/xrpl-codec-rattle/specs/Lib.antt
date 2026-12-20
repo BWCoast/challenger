@@ -1,0 +1,11 @@
+-- Specification vocabulary for xrpl-codec-rattle contracts.
+pub mod Amount
+pub mod Bytes
+pub mod Field
+pub mod Ser
+pub mod Vl
+pub use Rattle.xrpl_codec.specs.Amount as amount
+pub use Rattle.xrpl_codec.specs.Bytes as bytes
+pub use Rattle.xrpl_codec.specs.Field as field
+pub use Rattle.xrpl_codec.specs.Ser as ser
+pub use Rattle.xrpl_codec.specs.Vl as vl

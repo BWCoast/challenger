@@ -1,0 +1,445 @@
+//! Canonical `STObject` wire serializer and scanner.
+//!
+//! Mirrors the framing logic of `crates/xrpl-codec/src/ser.rs`: field headers in strictly
+//! ascending `(type_code, field_code)` order, the signing filter of `serialize_for_signing`,
+//! and the nesting rules of `deserialize_object_body` / `deserialize_array`. Values are kept in
+//! wire form: this kernel frames fields and finds their extents, it does not interpret them.
+
+use crate::CodecError;
+use crate::field::{decode_field_id, encode_field_id, sort_key};
+use crate::vl::decode_vl;
+
+/// Maximum container nesting (`xrpl_codec::value::MAX_DEPTH`).
+pub const MAX_DEPTH: usize = 10;
+
+/// `HashPrefix::TxSign` (`STX\0`).
+pub const PREFIX_TX_SIGN: [u8; 4] = [0x53, 0x54, 0x58, 0x00];
+
+pub const TYPE_OBJECT: u16 = 14;
+pub const TYPE_ARRAY: u16 = 15;
+
+/// One field of an object whose value is already in wire form.
+#[derive(Drop)]
+pub struct WireField {
+    pub type_code: u8,
+    pub field_code: u8,
+    /// `false` for the `kNotSigning` fields (`TxnSignature`, `Signers`, ...).
+    pub signing: bool,
+    pub value: Vec<u8>,
+}
+
+/// Where the scanner found one top-level field: `buf[start..value]` is its header and
+/// `buf[value..end]` its value (for a container, up to and including its end marker).
+#[derive(Copy, Clone)]
+pub struct FieldSpan {
+    pub type_code: u16,
+    pub field_code: u16,
+    pub start: usize,
+    pub value: usize,
+    pub end: usize,
+}
+
+/// Appends `header(type_code, field_code) || value` to `out`.
+#[total]
+pub fn write_field(type_code: u8, field_code: u8, value: &[u8], out: &mut Vec<u8>) -> Result<(), CodecError>
+    ensures bytes {
+        result ≡ Ok tt → out.new ≡ out.old ++ (specs.field.encode type_code field_code ++ value.now)
+    }
+    ensures status { result ≡ specs.field.encode_status type_code field_code }
+{
+    match encode_field_id(type_code, field_code, out) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+/// Serializes `fields` in the order given, refusing any order that is not strictly ascending by
+/// `(type_code, field_code)`. With `for_signing`, the non-signing fields are left out.
+///
+/// On `Ok`, what was appended is exactly `specs.ser.encode`, and the emitted headers are strictly
+/// ascending. On `Err`, `out` may hold a partial object.
+#[total]
+pub fn serialize_fields(fields: &[WireField], for_signing: bool, out: &mut Vec<u8>) -> Result<(), CodecError>
+    ensures bytes { result ≡ Ok tt → out.new ≡ out.old ++ specs.ser.encode for_signing fields.now }
+    ensures order { result ≡ Ok tt → specs.ser.Ascending 0 (specs.ser.keys for_signing fields.now) }
+{
+    let mut prev: u32 = 0;
+    for field in fields {
+        if for_signing && !field.signing {
+            continue;
+        }
+        let key = sort_key(field.type_code as u16, field.field_code as u16);
+        if key <= prev {
+            return Err(CodecError::NonCanonicalFieldOrder);
+        }
+        prev = key;
+        match write_field(field.type_code, field.field_code, &field.value, out) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Single-signing bytes: `STX\0`, then the signing fields.
+#[total]
+pub fn signing_bytes(fields: &[WireField], out: &mut Vec<u8>) -> Result<(), CodecError>
+    ensures bytes {
+        result ≡ Ok tt → out.new ≡ out.old ++ ([ 83, 84, 88, 0 ] ++ specs.ser.encode true fields.now)
+    }
+    ensures order { result ≡ Ok tt → specs.ser.Ascending 0 (specs.ser.keys true fields.now) }
+{
+    out.push(0x53);
+    out.push(0x54);
+    out.push(0x58);
+    out.push(0x00);
+    serialize_fields(fields, true, out)
+}
+
+/// Width of a fixed-size leaf type, or 0 for any other type.
+#[total]
+fn fixed_width(type_code: u16) -> usize
+    ensures { result ≤ 32 }
+{
+    if type_code == 1 {
+        2 // UInt16
+    } else if type_code == 2 {
+        4 // UInt32
+    } else if type_code == 3 {
+        8 // UInt64
+    } else if type_code == 4 {
+        16 // Hash128
+    } else if type_code == 5 {
+        32 // Hash256
+    } else if type_code == 9 {
+        12 // Number
+    } else if type_code == 10 {
+        4 // Int32
+    } else if type_code == 16 {
+        1 // UInt8
+    } else if type_code == 17 {
+        20 // Hash160
+    } else if type_code == 21 {
+        24 // UInt192
+    } else if type_code == 26 {
+        20 // Currency
+    } else {
+        0
+    }
+}
+
+/// Whether `buf[from..from + count]` is all zero.
+#[total]
+fn all_zero(buf: &[u8], from: usize, count: usize) -> bool
+    requires { from + count ≤ length buf.now }
+{
+    let mut i: usize = 0;
+    while i < count {
+        if buf[from + i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `STAmount`: 8 bytes of XRP, 48 of an IOU, or 33 of an MPT, told apart by the first byte.
+#[total]
+fn amount_len(buf: &[u8], pos: usize) -> Result<usize, CodecError>
+    requires { pos ≤ length buf.now }
+    ensures fits { (n : ℕ) → result ≡ Ok n → pos + n ≤ length buf.now }
+{
+    let avail = buf.len() - pos;
+    if avail < 8 {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let b0 = buf[pos];
+    let need: usize = if b0 >= 0x80 {
+        48
+    } else if ((b0 >> 5) & 1) != 0 {
+        33
+    } else {
+        8
+    };
+    if avail < need {
+        return Err(CodecError::UnexpectedEof);
+    }
+    Ok(need)
+}
+
+/// `STIssue`: 20 bytes of XRP, 40 of an IOU, or 44 of an MPT (issuer, `noAccount`, sequence).
+#[total]
+fn issue_len(buf: &[u8], pos: usize) -> Result<usize, CodecError>
+    requires { pos ≤ length buf.now }
+    ensures fits { (n : ℕ) → result ≡ Ok n → pos + n ≤ length buf.now }
+{
+    let avail = buf.len() - pos;
+    if avail < 20 {
+        return Err(CodecError::UnexpectedEof);
+    }
+    if all_zero(buf, pos, 20) {
+        return Ok(20);
+    }
+    if avail < 40 {
+        return Err(CodecError::UnexpectedEof);
+    }
+    if all_zero(buf, pos + 20, 19) {
+        let last = buf[pos + 39];
+        if last == 1 {
+            if avail < 44 {
+                return Err(CodecError::UnexpectedEof);
+            }
+            return Ok(44);
+        }
+        if last == 0 {
+            return Err(CodecError::InvalidAmount);
+        }
+    }
+    Ok(40)
+}
+
+/// `STPathSet`: path elements up to the `0x00` end byte, with `0xFF` between paths.
+#[total]
+fn pathset_len(buf: &[u8], pos: usize) -> Result<usize, CodecError>
+    requires { pos ≤ length buf.now }
+    ensures fits { (n : ℕ) → result ≡ Ok n → pos + n ≤ length buf.now }
+{
+    let mut p = pos;
+    let mut current_empty = true;
+    let mut have_paths = false;
+    'elements: while p < buf.len() {
+        let kind = buf[p];
+        p += 1;
+        if kind == 0x00 {
+            if current_empty && have_paths {
+                return Err(CodecError::InvalidPathSet);
+            }
+            return Ok(p - pos);
+        }
+        if kind == 0xFF {
+            if current_empty {
+                return Err(CodecError::InvalidPathSet);
+            }
+            have_paths = true;
+            current_empty = true;
+        } else {
+            if (kind & 0x8E) != 0 {
+                return Err(CodecError::InvalidPathSet);
+            }
+            let has_account = (kind & 0x01) != 0;
+            let has_currency = (kind & 0x10) != 0;
+            let has_issuer = (kind & 0x20) != 0;
+            let has_mpt = (kind & 0x40) != 0;
+            if has_currency && has_mpt {
+                return Err(CodecError::InvalidPathSet);
+            }
+            let mut step: usize = 0;
+            if has_account {
+                step += 20;
+            }
+            if has_mpt {
+                step += 24;
+            }
+            if has_currency {
+                step += 20;
+            }
+            if has_issuer {
+                step += 20;
+            }
+            if buf.len() - p < step {
+                return Err(CodecError::UnexpectedEof);
+            }
+            p += step;
+            current_empty = false;
+        }
+    }
+    Err(CodecError::UnexpectedEof)
+}
+
+/// A VL-prefixed value (`Blob`, `AccountID`, `Vector256`): prefix plus payload.
+#[total]
+fn vl_value_len(type_code: u16, buf: &[u8], pos: usize) -> Result<usize, CodecError>
+    requires { pos ≤ length buf.now }
+    ensures fits { (n : ℕ) → result ≡ Ok n → pos + n ≤ length buf.now }
+{
+    match decode_vl(buf, pos) {
+        Err(e) => Err(e),
+        Ok((len, used)) => {
+            if buf.len() - pos - used < len {
+                return Err(CodecError::UnexpectedEof);
+            }
+            if type_code == 8 && len != 0 && len != 20 {
+                return Err(CodecError::InvalidValueLength);
+            }
+            if type_code == 19 && len % 32 != 0 {
+                return Err(CodecError::InvalidValueLength);
+            }
+            Ok(used + len)
+        }
+    }
+}
+
+/// Byte length of the non-container value of type `type_code` at `buf[pos..]`, bounds-checked.
+#[total]
+pub fn leaf_len(type_code: u16, buf: &[u8], pos: usize) -> Result<usize, CodecError>
+    ensures fits { (n : ℕ) → result ≡ Ok n → pos + n ≤ length buf.now }
+{
+    if pos > buf.len() {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let width = fixed_width(type_code);
+    if width != 0 {
+        if buf.len() - pos < width {
+            return Err(CodecError::UnexpectedEof);
+        }
+        return Ok(width);
+    }
+    if type_code == 6 {
+        amount_len(buf, pos)
+    } else if type_code == 7 || type_code == 8 || type_code == 19 {
+        vl_value_len(type_code, buf, pos)
+    } else if type_code == 18 {
+        pathset_len(buf, pos)
+    } else if type_code == 24 {
+        issue_len(buf, pos)
+    } else {
+        Err(CodecError::UnknownType)
+    }
+}
+
+/// Finds the end of the container whose first item starts at `buf[pos..]`: an object (ended by
+/// `0xE1`) or, with `is_array`, an array (ended by `0xF1`). Returns the offset just past its
+/// end marker.
+///
+/// Inside, it enforces what `deserialize_object_body` / `deserialize_array` enforce on framing:
+/// matching end markers, strictly ascending fields in each object, arrays that hold only
+/// objects, and at most `MAX_DEPTH` levels.
+#[total]
+pub fn skip_container(buf: &[u8], pos: usize, is_array: bool) -> Result<usize, CodecError>
+    requires { pos ≤ length buf.now }
+    ensures within { (end : ℕ) → result ≡ Ok end → (pos < end) × (end ≤ length buf.now) }
+{
+    // One entry for each open container: whether it is an array, and its last field's sort key.
+    let mut kinds: [bool; 10] = [false; 10];
+    let mut prevs: [u32; 10] = [0; 10];
+    kinds[0] = is_array;
+    let mut depth: usize = 1;
+    let mut p = pos;
+    'items: while p < buf.len() {
+        let (t, f, used) = match decode_field_id(buf, p) {
+            Ok(header) => header,
+            Err(e) => return Err(e),
+        };
+        p += used;
+        let top = depth - 1;
+        if kinds[top] {
+            if t == TYPE_ARRAY && f == 1 {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(p);
+                }
+            } else if t == TYPE_OBJECT && f == 1 {
+                return Err(CodecError::UnexpectedTerminator);
+            } else if t != TYPE_OBJECT {
+                return Err(CodecError::TypeMismatch);
+            } else if depth >= MAX_DEPTH {
+                return Err(CodecError::MaxDepthExceeded);
+            } else {
+                kinds[depth] = false;
+                prevs[depth] = 0;
+                depth += 1;
+            }
+        } else if t == TYPE_OBJECT && f == 1 {
+            depth -= 1;
+            if depth == 0 {
+                return Ok(p);
+            }
+        } else if t == TYPE_ARRAY && f == 1 {
+            return Err(CodecError::UnexpectedTerminator);
+        } else {
+            let key = sort_key(t, f);
+            if key <= prevs[top] {
+                return Err(CodecError::NonCanonicalFieldOrder);
+            }
+            prevs[top] = key;
+            if depth >= MAX_DEPTH {
+                return Err(CodecError::MaxDepthExceeded);
+            }
+            if t == TYPE_OBJECT {
+                kinds[depth] = false;
+                prevs[depth] = 0;
+                depth += 1;
+            } else if t == TYPE_ARRAY {
+                kinds[depth] = true;
+                depth += 1;
+            } else {
+                match leaf_len(t, buf, p) {
+                    Ok(n) => p += n,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Err(CodecError::MissingTerminator)
+}
+
+/// Scans a top-level `STObject` and returns where each of its fields lies.
+///
+/// On `Ok`, the spans tile `buf` exactly (no gap, no overlap, no trailing byte), each span starts
+/// with the canonical header of its `(type_code, field_code)`, and the fields are in strictly
+/// ascending canonical order, so none repeats.
+#[total]
+pub fn scan_object(buf: &[u8]) -> Result<Vec<FieldSpan>, CodecError>
+    ensures index {
+        (spans : List types.ser-FieldSpan) → result ≡ Ok spans
+        → specs.ser.Indexed buf.now 0 (length buf.now) spans
+    }
+    ensures order {
+        (spans : List types.ser-FieldSpan) → result ≡ Ok spans
+        → specs.ser.Ascending 0 (specs.ser.span_keys spans)
+    }
+{
+    let mut spans: Vec<FieldSpan> = Vec::new();
+    let mut pos: usize = 0;
+    let mut prev: u32 = 0;
+    'fields: while pos < buf.len() {
+        let start = pos;
+        let (t, f, used) = match decode_field_id(buf, pos) {
+            Ok(header) => header,
+            Err(e) => return Err(e),
+        };
+        if (t == TYPE_OBJECT || t == TYPE_ARRAY) && f == 1 {
+            return Err(CodecError::UnexpectedTerminator);
+        }
+        let key = sort_key(t, f);
+        if key <= prev {
+            return Err(CodecError::NonCanonicalFieldOrder);
+        }
+        prev = key;
+        let value = pos + used;
+        let end = if t == TYPE_OBJECT {
+            match skip_container(buf, value, false) {
+                Ok(end) => end,
+                Err(e) => return Err(e),
+            }
+        } else if t == TYPE_ARRAY {
+            match skip_container(buf, value, true) {
+                Ok(end) => end,
+                Err(e) => return Err(e),
+            }
+        } else {
+            match leaf_len(t, buf, value) {
+                Ok(n) => value + n,
+                Err(e) => return Err(e),
+            }
+        };
+        prove! { (value ≤ end) × (end ≤ length buf.now) };
+        prove! { start < value };
+        prove! { specs.field.decode (drop start buf.now) ≡ Ok (t, f, value - start) };
+        spans.push(FieldSpan { type_code: t, field_code: f, start, value, end });
+        pos = end;
+    }
+    Ok(spans)
+}

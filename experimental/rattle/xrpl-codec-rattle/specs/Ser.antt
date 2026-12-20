@@ -1,0 +1,57 @@
+-- The canonical object framing that `src/ser.rt` is proved against.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_codec.specs.Field use decode as decode_header, encode as encode_header, sort_key
+from Rattle.xrpl_codec.types use ser-FieldSpan as FieldSpan, ser-WireField as WireField
+
+-- Strictly ascending, and above `lo`.
+abbrev pub Ascending : ℕ → List ℕ → Type 0
+Ascending lo [] = ⊤
+Ascending lo (k ∷ rest) = (lo < k) × Ascending k rest
+
+-- Whether a field is written: all of them, or only the signing ones.
+abbrev pub included : Bool → WireField → Bool
+included for_signing fld = not for_signing || fld.signing
+
+-- The bytes of an object: each included field's header and value, in the order given.
+abbrev pub encode : Bool → List WireField → List ℕ
+encode for_signing [] = []
+encode for_signing (fld ∷ rest) =
+  cond (included for_signing fld) (encode_header fld.type_code fld.field_code ++ fld.value) []
+    ++ encode for_signing rest
+
+-- The sort keys of the included fields, in the order given.
+abbrev pub keys : Bool → List WireField → List ℕ
+keys for_signing [] = []
+keys for_signing (fld ∷ rest) =
+  cond (included for_signing fld) [ sort_key fld.type_code fld.field_code ] [] ++ keys for_signing rest
+
+-- The scanner's index: spans that tile `buf[from..to]` in order, each starting with the header
+-- of its own field.
+abbrev pub Indexed : List ℕ → ℕ → ℕ → List FieldSpan → Type 0
+Indexed buf from to [] = from ≡ to
+Indexed buf from to (s ∷ rest) =
+  (s.start ≡ from)
+  × (decode_header (drop s.start buf) ≡ Ok (s.type_code, s.field_code, s.value - s.start))
+  × (s.start < s.value) × (s.value ≤ s.end) × (s.end ≤ length buf)
+  × Indexed buf s.end to rest
+
+abbrev pub span_keys : List FieldSpan → List ℕ
+span_keys [] = []
+span_keys (s ∷ rest) = sort_key s.type_code s.field_code ∷ span_keys rest
+
+-- An ascending run above `lo` whose last key is at most `hi`: the loop's view of `Ascending`.
+abbrev pub Chain : ℕ → List ℕ → ℕ → Type 0
+Chain lo [] hi = lo ≤ hi
+Chain lo (k ∷ rest) hi = (lo < k) × Chain k rest hi

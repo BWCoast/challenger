@@ -1,0 +1,137 @@
+//! XRP supply conservation and account-reserve arithmetic.
+//!
+//! Mirrors `XRPNotCreated` / `XRPBalanceChecks` in `invariants.rs` and
+//! `FeeSettings::account_reserve` / `xrp_liquid` in `fees.rs`.
+
+/// Total XRP that can ever exist, in drops (`kInitialXrp = 10^17`).
+pub const MAX_DROPS: u64 = 100_000_000_000_000_000;
+
+/// Sums XRP balances, refusing any total above `MAX_DROPS`. Never overflows.
+#[total]
+pub fn total_drops(balances: &[u64]) -> Option<u64>
+    ensures some { (s : ℕ) → result ≡ Some s → (s ≡ specs.sum balances.now) × (s ≤ specs.max_drops) }
+    ensures none { result ≡ None → specs.max_drops < specs.sum balances.now }
+{
+    let mut acc: u64 = 0;
+    for &x in balances {
+        if x > MAX_DROPS - acc {
+            return None;
+        }
+        acc += x;
+    }
+    Some(acc)
+}
+
+/// `XRPNotCreated`: the XRP held after a transaction plus the fee it burned is exactly the XRP
+/// held before, and the supply is within `MAX_DROPS`.
+#[total]
+pub fn xrp_conserved(before: &[u64], after: &[u64], fee_burned: u64) -> bool
+    ensures sound {
+        result ≡ true →
+        (specs.sum after.now + fee_burned ≡ specs.sum before.now) × (specs.sum before.now ≤ specs.max_drops)
+    }
+    ensures complete {
+        specs.sum after.now + fee_burned ≡ specs.sum before.now →
+        specs.sum before.now ≤ specs.max_drops →
+        result ≡ true
+    }
+{
+    match total_drops(before) {
+        None => false,
+        Some(b) => match total_drops(after) {
+            None => false,
+            Some(a) => {
+                if fee_burned > b {
+                    false
+                } else {
+                    b - fee_burned == a
+                }
+            }
+        },
+    }
+}
+
+/// Burns a fee from the ledger's `total_drops` header field.
+#[total]
+pub fn burn_fee(total_before: u64, fee_burned: u64) -> Option<u64>
+    requires supply { total_before ≤ specs.max_drops }
+    ensures some {
+        (t : ℕ) → result ≡ Some t → (t + fee_burned ≡ total_before) × (t ≤ specs.max_drops)
+    }
+    ensures none { result ≡ None → total_before < fee_burned }
+    ensures enough { fee_burned ≤ total_before → result ≡ Some (total_before - fee_burned) }
+{
+    if fee_burned > total_before {
+        None
+    } else {
+        Some(total_before - fee_burned)
+    }
+}
+
+/// `Fees::accountReserve`: `base_reserve + owner_count * inc_reserve`, saturating at `u64::MAX`.
+#[total]
+pub fn account_reserve(base_reserve: u64, inc_reserve: u64, owner_count: u32) -> u64
+    ensures value { result ≡ min (specs.reserve base_reserve inc_reserve owner_count) specs.u64_max }
+    ensures exact {
+        specs.reserve base_reserve inc_reserve owner_count ≤ specs.u64_max →
+        result ≡ base_reserve + owner_count * inc_reserve
+    }
+    ensures at_least_base { base_reserve ≤ result }
+{
+    let wide: u128 = (base_reserve as u128) + (owner_count as u128) * (inc_reserve as u128);
+    if wide > 18_446_744_073_709_551_615u128 {
+        18_446_744_073_709_551_615u64
+    } else {
+        wide as u64
+    }
+}
+
+/// `xrp_liquid`: drops above the reserve, `max(0, balance - reserve)`.
+#[total]
+pub fn spendable(balance: u64, reserve: u64) -> u64
+    ensures value { result ≡ balance - reserve }
+    ensures bounded { result ≤ balance }
+    ensures split { reserve ≤ balance → result + reserve ≡ balance }
+    ensures locked { balance ≤ reserve → result ≡ 0 }
+{
+    if balance > reserve {
+        balance - reserve
+    } else {
+        0
+    }
+}
+
+/// Spendable balance of an account that owns `owner_count` ledger objects.
+#[total]
+pub fn spendable_balance(balance: u64, base_reserve: u64, inc_reserve: u64, owner_count: u32) -> u64
+    ensures value { result ≡ balance - specs.reserve base_reserve inc_reserve owner_count }
+    ensures bounded { result ≤ balance }
+    ensures covered {
+        0 < result → result + specs.reserve base_reserve inc_reserve owner_count ≡ balance
+    }
+{
+    spendable(balance, account_reserve(base_reserve, inc_reserve, owner_count))
+}
+
+/// Whether an account can send `amount` and pay `fee` without dipping below its reserve.
+#[total]
+pub fn can_spend(
+    balance: u64,
+    base_reserve: u64,
+    inc_reserve: u64,
+    owner_count: u32,
+    amount: u64,
+    fee: u64,
+) -> bool
+    ensures sound {
+        result ≡ true → amount + fee + specs.reserve base_reserve inc_reserve owner_count ≤ balance
+    }
+    ensures complete {
+        amount + fee + specs.reserve base_reserve inc_reserve owner_count ≤ balance → result ≡ true
+    }
+{
+    // Everything is widened, so neither the reserve nor the sum can saturate or wrap.
+    let reserve: u128 = (base_reserve as u128) + (owner_count as u128) * (inc_reserve as u128);
+    let need: u128 = (amount as u128) + (fee as u128) + reserve;
+    need <= (balance as u128)
+}

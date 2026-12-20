@@ -1,0 +1,22 @@
+# Differential-test oracle for the experimental Rattle crates. A workspace of its own:
+# it reads crates/xrpl-codec and crates/xrpl-light-core by path and changes nothing there.
+[package]
+name = "xrpl-rattle-diff"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+xrpl-codec = { path = "../../../crates/xrpl-codec" }
+xrpl-crypto = { path = "../../../crates/xrpl-crypto" }
+xrpl-shamap = { path = "../../../crates/xrpl-shamap" }
+xrpl-light-core = { path = "../../../crates/xrpl-light-core" }
+# The rustc build of the kernel that Rattle proves (../xrpl-light-rattle/src/kernel.rs).
+xrpl-light-kernel = { path = "../xrpl-light-rattle" }
+serde_json = "1"
+hex = "0.4"
+
+[profile.dev]
+opt-level = 2

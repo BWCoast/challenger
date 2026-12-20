@@ -1,0 +1,59 @@
+//! XLS-30 constant-product AMM swap (`swapAssetIn` in `rippled`'s `AMMHelpers.h`).
+//!
+//! The pool holds `x` of the asset that comes in and `y` of the asset that goes out. The trading
+//! fee is in units of 1/100,000 and is at most 1,000 (1%). The fee is taken from the input, and
+//! both divisions round down, in the pool's favor.
+
+/// One whole, in trading-fee units.
+pub const FEE_UNITS: u32 = 100_000;
+
+/// The largest trading fee, 1% (`TRADING_FEE_THRESHOLD`).
+pub const MAX_FEE: u32 = 1_000;
+
+/// The input that is left after the trading fee: `dx * (100000 - fee) / 100000`.
+#[total]
+pub fn after_fee(dx: u64, fee: u32) -> u64
+    requires fee_cap { fee ≤ 1000 }
+    ensures value { result ≡ specs.after_fee dx fee }
+    ensures bounded { result ≤ dx }
+{
+    ((dx as u128) * ((FEE_UNITS - fee) as u128) / (FEE_UNITS as u128)) as u64
+}
+
+/// The output `dy` of swapping `dx` into a pool `(x, y)`:
+/// `y * dx' / (x + dx')`, where `dx'` is `dx` after the fee.
+#[total]
+pub fn swap_out(x: u64, y: u64, dx: u64, fee: u32) -> u64
+    requires pool_in { 0 < x }
+    requires pool_out { 0 < y }
+    requires fee_cap { fee ≤ 1000 }
+    ensures value { result ≡ specs.swap_out x y dx fee }
+    ensures never_drains { result < y }
+    ensures no_value_created { x * y ≤ (x + dx) * (y - result) }
+    ensures fee_costs { result ≤ y * dx / (x + dx) }
+{
+    let paid = after_fee(dx, fee) as u128;
+    let numerator = (y as u128) * paid;
+    let denominator = (x as u128) + paid;
+    (numerator / denominator) as u64
+}
+
+/// Applies a swap to the pool, returning its new reserves. `None` if the pool can't hold `dx`.
+#[total]
+pub fn swap(x: u64, y: u64, dx: u64, fee: u32) -> Option<(u64, u64)>
+    requires pool_in { 0 < x }
+    requires pool_out { 0 < y }
+    requires fee_cap { fee ≤ 1000 }
+    ensures some {
+        (nx ny : ℕ) → result ≡ Some (nx, ny) →
+        (nx ≡ x + dx) × (ny + specs.swap_out x y dx fee ≡ y) × (0 < ny) × (x * y ≤ nx * ny)
+    }
+    ensures none { result ≡ None → specs.u64_max < x + dx }
+{
+    if dx > 18_446_744_073_709_551_615u64 - x {
+        None
+    } else {
+        let dy = swap_out(x, y, dx, fee);
+        Some((x + dx, y - dy))
+    }
+}

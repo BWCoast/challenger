@@ -1,0 +1,54 @@
+-- Word-level facts that turn the code's masks and shifts into `/` and `%`, and laws of `rank`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Bits use bit_and-two-pow-sub-one
+from Rattle.xrpl_shamap.specs use bit, rank
+
+pub mask4 : (n : ℕ) → bit_and n 15 ≡ n % 16
+mask4 n = bit_and-two-pow-sub-one 4 n
+
+-- `rank` at `i + 1`, as a loop's counter states it.
+pub rank_next : (mask i : ℕ) → rank mask (i + 1) ≡ rank mask i + mask / 2 ^ i % 2
+rank_next mask i = let next : i + 1 ≡ suc i = omega in ap (λ n. rank mask n) next
+
+pub rank_le : (mask n : ℕ) → rank mask n ≤ n
+rank_le mask zero = omega
+rank_le mask (suc n) = let below : rank mask n ≤ n = rank_le mask n in omega
+
+-- `rank` only grows with the position.
+pub rank_more : (mask a d : ℕ) → rank mask a ≤ rank mask (a + d)
+rank_more mask a zero =
+  let same : a + zero ≡ a = omega in
+  let moved : rank mask (a + zero) ≡ rank mask a = ap (λ n. rank mask n) same in
+  omega moved
+rank_more mask a (suc d) =
+  let below : rank mask a ≤ rank mask (a + d) = rank_more mask a d in
+  let step : rank mask (a + d + 1) ≡ rank mask (a + d) + mask / 2 ^ (a + d) % 2 = rank_next mask (a + d) in
+  let same : a + suc d ≡ a + d + 1 = omega in
+  let moved : rank mask (a + suc d) ≡ rank mask (a + d + 1) = ap (λ n. rank mask n) same in
+  omega
+
+pub rank_mono : (mask a b : ℕ) → a ≤ b → rank mask a ≤ rank mask b
+rank_mono mask a b le =
+  let same : a + (b - a) ≡ b = omega in
+  let more : rank mask a ≤ rank mask (a + (b - a)) = rank_more mask a (b - a) in
+  subst (λ n. rank mask a ≤ rank mask n) same more
+
+-- A set bit below `n` counts towards `rank mask n`.
+pub rank_set_lt : (mask b n : ℕ) → b < n → bit mask b ≡ 1 → rank mask b < rank mask n
+rank_set_lt mask b n lt set =
+  let step : rank mask (b + 1) ≡ rank mask b + mask / 2 ^ b % 2 = rank_next mask b in
+  let le : b + 1 ≤ n = omega (lt) in
+  let mono : rank mask (b + 1) ≤ rank mask n = rank_mono mask (b + 1) n le in
+  omega (step, mono, set)

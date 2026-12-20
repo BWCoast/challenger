@@ -1,0 +1,33 @@
+#![targets("x86_64-linux")]
+
+//! Experimental verified XRPL binary codec kernel (Rattle + AnTT).
+//!
+//! Mirrors `crates/xrpl-codec/src/{vl,field}.rs`. Research-only; see `../README.md`.
+
+pub mod amount;
+pub mod field;
+pub mod ser;
+pub mod vl;
+
+/// Decode/encode failures. Mirrors the relevant variants of `xrpl_codec::CodecError`
+/// (payload fields are dropped: contracts only need the failure class).
+#[derive(Copy, Clone)]
+pub enum CodecError {
+    UnexpectedEof,
+    VlLengthTooLarge,
+    InvalidVlLength,
+    InvalidFieldHeader,
+    NonCanonicalFieldOrder,
+    UnexpectedTerminator,
+    MissingTerminator,
+    MaxDepthExceeded,
+    TypeMismatch,
+    UnknownType,
+    InvalidValueLength,
+    InvalidPathSet,
+    InvalidAmount,
+    AmountOverflow,
+}
+
+#[cfg(test)]
+mod tests;

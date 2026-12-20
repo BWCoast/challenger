@@ -1,0 +1,248 @@
+-- Theorems about the dispute avalanche (`specs/Dispute.antt`): monotonic tightening and termination bounds.
+-- `src/dispute.rt` is proved equal to `time_pct`, `pct`, `next`, `needed`, `tick` and `position`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+from native.Nat use div-eq_of_eq-mul_left, div-le_of_le-mul, zero-div
+from Rattle.xrpl_consensus.specs.Dispute use
+    AllLate, advances, left, needed, next, pct, position, rank, run, terminal, tick, time_pct, transitions, weight
+from Rattle.xrpl_consensus.types use AvalancheState, Init, Late, Mid, Stuck
+
+-- There are four stages.
+pub rank_bound : (s : AvalancheState) → rank s ≤ 3
+rank_bound Init = omega
+rank_bound Mid = omega
+rank_bound Late = omega
+rank_bound Stuck = omega
+
+pub rank_next : (s : AvalancheState) → rank (next s) ≡ min (rank s + 1) 3
+rank_next Init = grind
+rank_next Mid = grind
+rank_next Late = grind
+rank_next Stuck = grind
+
+pub stage_cases : (s : AvalancheState) → (s ≡ Stuck) ⊎ (terminal s ≡ false)
+stage_cases Init = inr refl
+stage_cases Mid = inr refl
+stage_cases Late = inr refl
+stage_cases Stuck = inl refl
+
+-- Thresholds run from 50% to 95%.
+pub pct_bounds : (s : AvalancheState) → (50 ≤ pct s) × (pct s ≤ 95)
+pct_bounds Init = omega
+pct_bounds Mid = omega
+pct_bounds Late = omega
+pct_bounds Stuck = omega
+
+-- Monotonic tightening: a later stage never needs less agreement, nor starts earlier.
+pub pct_next : (s : AvalancheState) → pct s ≤ pct (next s)
+pct_next Init = omega
+pct_next Mid = omega
+pct_next Late = omega
+pct_next Stuck = omega
+
+pub pct_next_strict : (s : AvalancheState) → terminal s ≡ false → pct s < pct (next s)
+pct_next_strict Init live = omega
+pct_next_strict Mid live = omega
+pct_next_strict Late live = omega
+pct_next_strict Stuck live = absurd (grind only live)
+
+pub pct_monotone : (s t : AvalancheState) → rank s ≤ rank t → pct s ≤ pct t
+pct_monotone Init Init h = omega
+pct_monotone Init Mid h = omega
+pct_monotone Init Late h = omega
+pct_monotone Init Stuck h = omega
+pct_monotone Mid Init h = omega
+pct_monotone Mid Mid h = omega
+pct_monotone Mid Late h = omega
+pct_monotone Mid Stuck h = omega
+pct_monotone Late Init h = omega
+pct_monotone Late Mid h = omega
+pct_monotone Late Late h = omega
+pct_monotone Late Stuck h = omega
+pct_monotone Stuck Init h = omega
+pct_monotone Stuck Mid h = omega
+pct_monotone Stuck Late h = omega
+pct_monotone Stuck Stuck h = omega
+
+pub pct_strict : (s t : AvalancheState) → rank s < rank t → pct s < pct t
+pct_strict Init Init h = omega
+pct_strict Init Mid h = omega
+pct_strict Init Late h = omega
+pct_strict Init Stuck h = omega
+pct_strict Mid Init h = omega
+pct_strict Mid Mid h = omega
+pct_strict Mid Late h = omega
+pct_strict Mid Stuck h = omega
+pct_strict Late Init h = omega
+pct_strict Late Mid h = omega
+pct_strict Late Late h = omega
+pct_strict Late Stuck h = omega
+pct_strict Stuck Init h = omega
+pct_strict Stuck Mid h = omega
+pct_strict Stuck Late h = omega
+pct_strict Stuck Stuck h = omega
+
+pub time_monotone : (s t : AvalancheState) → rank s ≤ rank t → time_pct s ≤ time_pct t
+time_monotone Init Init h = omega
+time_monotone Init Mid h = omega
+time_monotone Init Late h = omega
+time_monotone Init Stuck h = omega
+time_monotone Mid Init h = omega
+time_monotone Mid Mid h = omega
+time_monotone Mid Late h = omega
+time_monotone Mid Stuck h = omega
+time_monotone Late Init h = omega
+time_monotone Late Mid h = omega
+time_monotone Late Late h = omega
+time_monotone Late Stuck h = omega
+time_monotone Stuck Init h = omega
+time_monotone Stuck Mid h = omega
+time_monotone Stuck Late h = omega
+time_monotone Stuck Stuck h = omega
+
+-- `get_needed_weight` never returns less than the current stage's threshold.
+pub needed_tightens : (s : AvalancheState) (pt rounds minr : ℕ) → pct s ≤ (needed s pt rounds minr).0
+needed_tightens Init pt rounds minr = grind
+needed_tightens Mid pt rounds minr = grind
+needed_tightens Late pt rounds minr = grind
+needed_tightens Stuck pt rounds minr = grind
+
+-- A transition goes to the next stage only, after the minimum rounds and past its time cutoff.
+pub needed_moves : (s : AvalancheState) (pt rounds minr : ℕ) (t : AvalancheState) → (needed s pt rounds minr).1 ≡ Some t
+    → (t ≡ next s) × (rank t ≡ rank s + 1) × (minr ≤ rounds) × (time_pct t ≤ pt) × ((needed s pt rounds minr).0 ≡ pct t)
+needed_moves Init pt rounds minr t moved = grind
+needed_moves Mid pt rounds minr t moved = grind
+needed_moves Late pt rounds minr t moved = grind
+needed_moves Stuck pt rounds minr t moved = grind
+
+pub needed_stays : (s : AvalancheState) (pt rounds minr : ℕ) → (needed s pt rounds minr).1 ≡ None → (needed s pt rounds minr).0 ≡ pct s
+needed_stays Init pt rounds minr stays = grind
+needed_stays Mid pt rounds minr stays = grind
+needed_stays Late pt rounds minr stays = grind
+needed_stays Stuck pt rounds minr stays = grind
+
+-- One round moves the stage up by at most one, and its threshold is that of the stage it ends in.
+pub tick_step : (s : AvalancheState) (c pt minr : ℕ) → rank (tick s c pt minr).0 ≡ rank s + cond (advances s pt (c + 1) minr) 1 0
+tick_step Init c pt minr = grind
+tick_step Mid c pt minr = grind
+tick_step Late c pt minr = grind
+tick_step Stuck c pt minr = grind
+
+pub tick_required : (s : AvalancheState) (c pt minr : ℕ) → (tick s c pt minr).2 ≡ pct (tick s c pt minr).0
+tick_required Init c pt minr = grind
+tick_required Mid c pt minr = grind
+tick_required Late c pt minr = grind
+tick_required Stuck c pt minr = grind
+
+pub tick_tightens : (s : AvalancheState) (c pt minr : ℕ) → pct s ≤ (tick s c pt minr).2
+tick_tightens Init c pt minr = grind
+tick_tightens Mid c pt minr = grind
+tick_tightens Late c pt minr = grind
+tick_tightens Stuck c pt minr = grind
+
+-- `Stuck` is absorbing.
+pub tick_stuck : (c pt minr : ℕ) → tick Stuck c pt minr ≡ (Stuck, c + 1, 95)
+tick_stuck c pt minr = grind
+
+pub run_stuck : (c minr : ℕ) (pts : List ℕ) → (run Stuck c minr pts).0 ≡ Stuck
+run_stuck c minr [] = refl
+run_stuck c minr (pt ∷ pts) = grind only (tick_stuck c pt minr, run_stuck (c + 1) minr pts)
+
+-- Termination bound 1: over any run, the stage rises by exactly the number of transitions,
+-- so no dispute ever makes more than three.
+pub transitions_rank : (s : AvalancheState) (c minr : ℕ) (pts : List ℕ)
+    → rank (run s c minr pts).0 ≡ rank s + transitions s c minr pts
+transitions_rank s c minr [] = omega
+transitions_rank s c minr (pt ∷ pts) =
+  omega (transitions_rank (tick s c pt minr).0 (tick s c pt minr).1 minr pts, tick_step s c pt minr)
+
+pub transitions_bound : (s : AvalancheState) (c minr : ℕ) (pts : List ℕ) → rank s + transitions s c minr pts ≤ 3
+transitions_bound s c minr pts = omega (transitions_rank s c minr pts, rank_bound (run s c minr pts).0)
+
+-- Monotonic tightening over any run: the stage and its threshold never go back.
+pub run_rank : (s : AvalancheState) (c minr : ℕ) (pts : List ℕ) → rank s ≤ rank (run s c minr pts).0
+run_rank s c minr pts = omega (transitions_rank s c minr pts)
+
+pub run_tightens : (s : AvalancheState) (c minr : ℕ) (pts : List ℕ) → pct s ≤ pct (run s c minr pts).0
+run_tightens s c minr pts = pct_monotone s (run s c minr pts).0 (run_rank s c minr pts)
+
+-- Termination bound 2: once the round is past 200% of the previous round time, every round uses up
+-- one of at most `3 * max minr 1` rounds that are left before `Stuck`.
+pub left_le : (s : AvalancheState) (c minr : ℕ) → left s c minr ≤ 3 * max minr 1
+left_le Init c minr = grind
+left_le Mid c minr = grind
+left_le Late c minr = grind
+left_le Stuck c minr = grind
+
+pub left_zero : (s : AvalancheState) (c minr : ℕ) → left s c minr ≡ 0 → s ≡ Stuck
+left_zero Init c minr none = absurd (grind only none)
+left_zero Mid c minr none = absurd (grind only none)
+left_zero Late c minr none = absurd (grind only none)
+left_zero Stuck c minr none = refl
+
+pub tick_progress : (s : AvalancheState) (c pt minr : ℕ) → 200 ≤ pt → terminal s ≡ false
+    → left (tick s c pt minr).0 (tick s c pt minr).1 minr + 1 ≤ left s c minr
+tick_progress Init c pt minr late live = grind only late
+tick_progress Mid c pt minr late live = grind only late
+tick_progress Late c pt minr late live = grind only late
+tick_progress Stuck c pt minr late live = absurd (grind only live)
+
+pub rounds_left : (s : AvalancheState) (c minr : ℕ) (pts : List ℕ) → AllLate pts
+    → ((run s c minr pts).0 ≡ Stuck)
+      ⊎ (left (run s c minr pts).0 (run s c minr pts).1 minr + length pts ≤ left s c minr)
+rounds_left s c minr [] late = inr (grind)
+rounds_left s c minr (pt ∷ pts) late =
+  elim (stage_cases s)
+    [ inl stuck ↦ inl (grind only (stuck, run_stuck c minr (pt ∷ pts)))
+    | inr live ↦
+        elim (rounds_left (tick s c pt minr).0 (tick s c pt minr).1 minr pts late.1)
+          [ inl done ↦ inl done
+          | inr more ↦ inr (grind only (more, tick_progress s c pt minr late.0 live))
+          ]
+    ]
+
+-- From any stage and counter, `3 * max minr 1` late rounds end in `Stuck` (the 95% threshold).
+pub stuck_within : (s : AvalancheState) (c minr : ℕ) (pts : List ℕ) → AllLate pts
+    → 3 * max minr 1 ≤ length pts → (run s c minr pts).0 ≡ Stuck
+stuck_within s c minr pts late enough =
+  elim (rounds_left s c minr pts late)
+    [ inl done ↦ done
+    | inr more ↦
+        left_zero (run s c minr pts).0 (run s c minr pts).1 minr (omega (more, enough, left_le s c minr))
+    ]
+
+-- The vote rule tightens with the threshold: a YES that survives a higher threshold survives a lower one.
+pub position_tightens : (ours : Bool) (yays nays low high : ℕ) → low ≤ high
+    → position ours yays nays high ≡ true → position ours yays nays low ≡ true
+position_tightens ours yays nays low high le holds = grind only (le, holds)
+
+pub position_stage : (s t : AvalancheState) (ours : Bool) (yays nays : ℕ) → rank s ≤ rank t
+    → position ours yays nays (pct t) ≡ true → position ours yays nays (pct s) ≡ true
+position_stage s t ours yays nays earlier holds =
+  position_tightens ours yays nays (pct s) (pct t) (pct_monotone s t earlier) holds
+
+-- The weight is a percentage; unanimous support passes every stage, and no support passes none.
+pub weight_le : (ours : Bool) (yays nays : ℕ) → weight ours yays nays ≤ 100
+weight_le ours yays nays = div-le_of_le-mul (nays + yays + 1) {m = yays * 100 + cond ours 100 0} {n = 100} (grind)
+
+pub unanimous_yes : (s : AvalancheState) (yays : ℕ) → position true yays 0 (pct s) ≡ true
+unanimous_yes s yays =
+  let full : (yays * 100 + 100) / (0 + yays + 1) ≡ 100 =
+    div-eq_of_eq-mul_left {n = 0 + yays + 1} {m = yays * 100 + 100} {k = 100} omega omega in
+  grind only (full, pct_bounds s)
+
+pub unanimous_no : (nays required : ℕ) → position false 0 nays required ≡ false
+unanimous_no nays required = grind only (zero-div (nays + 0 + 1))
+

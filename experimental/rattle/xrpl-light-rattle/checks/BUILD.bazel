@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Run-time tests of //xrpl-light-rattle:xrpl_light. They are a crate of their own because that
+# crate is `#![total]`, which a test (it panics when it fails) cannot be.
+rattle_library(
+    name = "xrpl_light_checks",
+    deps = [
+        "//xrpl-light-rattle:xrpl_light",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "xrpl_light_test",
+    size = "small",
+    crate = ":xrpl_light_checks",
+)

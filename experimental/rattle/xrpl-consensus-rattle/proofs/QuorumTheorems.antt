@@ -1,0 +1,129 @@
+-- Theorems about the UNL quorum and the deduplicated tally (`specs/Quorum.antt`).
+-- `src/quorum.rt` is proved equal to `quorum`, `count .. (member ..)` and `met`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.Bool use eqb-eq-false_iff, leb-eq-true_iff
+from Rattle.xrpl_consensus.crate.proofs.QuorumLemmas use count_bump, count_ext, count_le, count_mono, count_union
+from Rattle.xrpl_consensus.specs.Quorum use both, calculate, count, either, flag, member, met, quorum
+
+-- The quorum is exactly ceil(4n/5): the least q with 5q ≥ 4n.
+pub quorum_ceil : (n : ℕ) → (4 * n ≤ 5 * quorum n) × (5 * quorum n < 4 * n + 5)
+quorum_ceil n = omega
+
+pub quorum_le : (n : ℕ) → quorum n ≤ n
+quorum_le n = omega
+
+pub quorum_code : (n : ℕ) → quorum n ≡ n - n / 5
+quorum_code n = omega
+
+-- With the whole UNL effective, `calculateQuorum` is the 80% quorum.
+pub calculate_full : (n : ℕ) → 0 < n → calculate n n ≡ quorum n
+calculate_full n positive = grind
+
+-- No double counting, 1: never more votes than validators, nor than signatures.
+pub tally_le_unl : (n : ℕ) (signers : List ℕ) → count n (member signers) ≤ n
+tally_le_unl n signers = count_le n (member signers)
+
+pub count_one : (n x : ℕ) → count n (λ i. eqb i x) ≤ 1
+count_one zero x = omega
+count_one (suc k) x =
+  let cases : (x < k) ⊎ (k ≤ x) = omega in
+  elim cases
+    [ inl lower ↦
+        let off : eqb k x ≡ false = grind only lower in
+        grind only (off, count_one k x)
+    | inr upper ↦
+        let none : count k (λ i. eqb i x) ≡ count k (λ i. false) =
+          count_ext k (λ i. eqb i x) (λ i. false) (λ i below. grind only (below, upper)) in
+        grind only (none, count_none k)
+    ]
+  where
+    count_none : (k : ℕ) → count k (λ i. false) ≡ 0
+    count_none zero = refl
+    count_none (suc j) = grind only (count_none j)
+
+pub tally_le_signers : (n : ℕ) (signers : List ℕ) → count n (member signers) ≤ length signers
+tally_le_signers n [] = grind only (count_ext n (member []) (λ i. false) (λ i below. refl), count_le zero (λ i. false), nothing n)
+  where
+    nothing : (k : ℕ) → count k (λ i. false) ≡ 0
+    nothing zero = refl
+    nothing (suc j) = grind only (nothing j)
+tally_le_signers n (x ∷ rest) =
+  let split : count n (λ i. eqb i x) + count n (member rest)
+      ≡ count n (either (λ i. eqb i x) (member rest)) + count n (both (λ i. eqb i x) (member rest)) =
+    count_union n (λ i. eqb i x) (member rest) in
+  let same : count n (member (x ∷ rest)) ≡ count n (either (λ i. eqb i x) (member rest)) =
+    count_ext n (member (x ∷ rest)) (either (λ i. eqb i x) (member rest)) (λ i below. refl) in
+  grind only (split, same, count_one n x, tally_le_signers n rest)
+
+-- No double counting, 2: a repeated signature, or one from outside the UNL, changes nothing.
+pub tally_repeat : (n x : ℕ) (signers : List ℕ) → member signers x ≡ true
+    → count n (member (x ∷ signers)) ≡ count n (member signers)
+tally_repeat n x signers already =
+  count_ext n (member (x ∷ signers)) (member signers)
+    (λ i below.
+      let cases : (i ≡ x) ⊎ ((i < x) ⊎ (x < i)) = omega in
+      elim cases
+        [ inl same ↦ grind only (same, already)
+        | inr apart ↦
+            let off : eqb i x ≡ false = elim apart [ inl lo ↦ grind only lo | inr hi ↦ grind only hi ] in
+            grind only off
+        ])
+
+pub tally_outside : (n x : ℕ) (signers : List ℕ) → n ≤ x
+    → count n (member (x ∷ signers)) ≡ count n (member signers)
+tally_outside n x signers out =
+  count_ext n (member (x ∷ signers)) (member signers)
+    (λ i below.
+      let off : eqb i x ≡ false = grind only (below, out) in
+      grind only off)
+
+-- A first signature from a trusted validator counts exactly once.
+pub tally_new : (n x : ℕ) (signers : List ℕ) → x < n → member signers x ≡ false
+    → count n (member (x ∷ signers)) ≡ count n (member signers) + 1
+tally_new n x signers trusted fresh =
+  count_bump n (member signers) (member (x ∷ signers)) x trusted fresh (grind)
+    (λ i below ne.
+      let off : eqb i x ≡ false = (eqb-eq-false_iff i x).1 ne in
+      grind only off)
+
+-- Two sets of validators overlap in at least |P| + |Q| - n validators.
+pub overlap : (n : ℕ) (p q : ℕ → Bool) → count n p + count n q ≤ n + count n (both p q)
+overlap n p q = omega (count_union n p q, count_le n (either p q))
+
+-- Two quorums of the same UNL share at least 60% of it.
+pub quorum_overlap : (n : ℕ) (p q : ℕ → Bool) → quorum n ≤ count n p → quorum n ≤ count n q
+    → 3 * n ≤ 5 * count n (both p q)
+quorum_overlap n p q has_p has_q = omega (overlap n p q, has_p, has_q)
+
+-- Byzantine intersection: if every validator that signed both of two conflicting ledgers is Byzantine,
+-- and fewer than 20% of the UNL is Byzantine, the two ledgers cannot both reach quorum.
+pub no_two_quorums : (n : ℕ) (p q byzantine : ℕ → Bool)
+    → ((i : ℕ) → i < n → p i ≡ true → q i ≡ true → byzantine i ≡ true)
+    → 5 * count n byzantine < n
+    → quorum n ≤ count n p → quorum n ≤ count n q → ⊥
+no_two_quorums n p q byzantine equivocators few has_p has_q =
+  let inside : count n (both p q) ≤ count n byzantine =
+    count_mono n (both p q) byzantine (λ i below on. equivocators i below (grind only on) (grind only on)) in
+  absurd (omega (quorum_overlap n p q has_p has_q, inside, few))
+
+-- The same, for the compiled `is_quorum_met` on two lists of signers.
+pub byzantine_safety : (n : ℕ) (a b : List ℕ) (byzantine : ℕ → Bool)
+    → ((i : ℕ) → i < n → member a i ≡ true → member b i ≡ true → byzantine i ≡ true)
+    → 5 * count n byzantine < n
+    → met n a ≡ true → met n b ≡ true → ⊥
+byzantine_safety n a b byzantine equivocators few met_a met_b =
+  no_two_quorums n (member a) (member b) byzantine equivocators few
+    ((leb-eq-true_iff (quorum n) (count n (member a))).0 met_a)
+    ((leb-eq-true_iff (quorum n) (count n (member b))).0 met_b)

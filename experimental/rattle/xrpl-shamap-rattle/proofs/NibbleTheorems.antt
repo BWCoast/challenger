@@ -1,0 +1,90 @@
+-- Theorems about the nibble and branch-mask specifications (`specs/Lib.antt`). `src/nibble.rs` is
+-- proved equal to these functions, so each theorem is a theorem about the compiled code.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use ext_get_or
+from Rattle.xrpl_shamap.specs use bit, nibble_at, rank
+from Rattle.xrpl_shamap.crate.proofs.Bits use rank_le, rank_mono, rank_next, rank_set_lt
+
+-- A byte is its two nibbles: nothing of a key is lost by reading it as a nibble path.
+pub byte_of_nibbles : (key : List ℕ) (i : ℕ) → i < 32
+  → nibble_at key (2 * i) * 16 + nibble_at key (2 * i + 1) ≡ get_or key i 0
+byte_of_nibbles key i small =
+  let even : (2 * i) % 2 ≡ 0 = omega in
+  let odd : (2 * i + 1) % 2 ≡ 1 = omega in
+  let half : (2 * i) / 2 ≡ i = omega in
+  let half_odd : (2 * i + 1) / 2 ≡ i = omega in
+  let in_range : 2 * i + 1 < 64 = omega (small) in
+  grind (even, odd, half, half_odd, in_range)
+
+-- Keys with the same 64 nibbles are the same key. With `shared_prefix_len`'s `agree` clause:
+-- a shared prefix of 64 nibbles means equal keys.
+pub same_nibbles_same_key : (a b : List ℕ) → length a ≡ 32 → length b ≡ 32
+  → ((d : ℕ) → d < 64 → nibble_at a d ≡ nibble_at b d) → a ≡ b
+same_nibbles_same_key a b la lb same =
+  ext_get_or 0 a b (la ∙ sym lb) (λ i small.
+    let lt : i < 32 = omega (small, la) in
+    let hi : 2 * i < 64 = omega (lt) in
+    let lo : 2 * i + 1 < 64 = omega (lt) in
+    let e1 : nibble_at a (2 * i) ≡ nibble_at b (2 * i) = same (2 * i) hi in
+    let e2 : nibble_at a (2 * i + 1) ≡ nibble_at b (2 * i + 1) = same (2 * i + 1) lo in
+    let ba : nibble_at a (2 * i) * 16 + nibble_at a (2 * i + 1) ≡ get_or a i 0 = byte_of_nibbles a i lt in
+    let bb : nibble_at b (2 * i) * 16 + nibble_at b (2 * i + 1) ≡ get_or b i 0 = byte_of_nibbles b i lt in
+    omega (e1, e2, ba, bb))
+
+-- A mask has at most 16 set branches.
+pub popcount_le : (mask : ℕ) → rank mask 16 ≤ 16
+popcount_le mask = rank_le mask 16
+
+-- The bitmask bijection, between the set branches of a mask and the slots `0 .. popcount`.
+-- 1. A set branch's slot is in range.
+pub slot_in_range : (mask b : ℕ) → b < 16 → bit mask b ≡ 1 → rank mask b < rank mask 16
+slot_in_range mask b lt set = rank_set_lt mask b 16 lt set
+
+-- 2. Injective: two set branches with the same slot are the same branch.
+pub slot_injective : (mask a b : ℕ) → bit mask a ≡ 1 → bit mask b ≡ 1 → rank mask a ≡ rank mask b → a ≡ b
+slot_injective mask a b sa sb same =
+  let cases : (a < b) ⊎ ((b < a) ⊎ (a ≡ b)) = omega in
+  elim cases
+    [ inl lt ↦
+        let more : rank mask a < rank mask b = rank_set_lt mask a b lt sa in
+        let no : ⊥ = omega (more, same) in
+        absurd no
+    | inr rest ↦
+        elim rest
+          [ inl gt ↦
+              let more : rank mask b < rank mask a = rank_set_lt mask b a gt sb in
+              let no : ⊥ = omega (more, same) in
+              absurd no
+          | inr eq ↦ eq
+          ]
+    ]
+
+-- 3. Surjective: every slot below the count belongs to a set branch.
+pub slot_onto : (mask s n : ℕ) → s < rank mask n → (b : ℕ) × (b < n) × (bit mask b ≡ 1) × (rank mask b ≡ s)
+slot_onto mask s zero h = let no : ⊥ = omega (h) in absurd no
+slot_onto mask s (suc n) h =
+  let step : rank mask (suc n) ≡ rank mask n + mask / 2 ^ n % 2 = refl in
+  let cases : (s < rank mask n) ⊎ (rank mask n ≤ s) = omega in
+  elim cases
+    [ inl below ↦
+        let found : (b : ℕ) × (b < n) × (bit mask b ≡ 1) × (rank mask b ≡ s) = slot_onto mask s n below in
+        let lt : found.0 < suc n = omega (found.1) in
+        (found.0, lt, found.2, found.3)
+    | inr above ↦
+        let lt : n < suc n = omega in
+        let set : bit mask n ≡ 1 = omega (h, step, above) in
+        let eq : rank mask n ≡ s = omega (h, step, above) in
+        (n, lt, set, eq)
+    ]

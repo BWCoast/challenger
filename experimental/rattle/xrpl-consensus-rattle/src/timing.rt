@@ -1,0 +1,38 @@
+//! Close-time rounding. Mirrors `crates/xrpl-consensus/src/timing.rs`
+//! (`round_close_time` / `eff_close_time`, i.e. `rippled::roundCloseTime` / `effCloseTime`).
+
+/// Rounds `close_time` to the nearest multiple of `resolution` seconds, midpoints up.
+/// `0` (close-time disagreement sentinel) is preserved; results above `u32::MAX` saturate.
+#[total]
+pub fn round_close_time(close_time: u32, resolution: u8) -> u32
+    ensures { result ≡ specs.timing.round close_time resolution }
+{
+    if close_time == 0 {
+        return 0;
+    }
+    let res: u64 = if resolution == 0 { 1 } else { resolution as u64 };
+    let t: u64 = close_time as u64 + res / 2;
+    let rounded: u64 = t - t % res;
+    if rounded > 4_294_967_295 {
+        4_294_967_295
+    } else {
+        rounded as u32
+    }
+}
+
+/// Effective close time: rounded, then clamped to at least `parent_close_time + 1` (saturating).
+#[total]
+pub fn eff_close_time(close_time: u32, resolution: u8, parent_close_time: u32) -> u32
+    ensures { result ≡ specs.timing.eff close_time resolution parent_close_time }
+{
+    if close_time == 0 {
+        return 0;
+    }
+    let rounded = round_close_time(close_time, resolution);
+    let floor: u32 = if parent_close_time == 4_294_967_295 {
+        parent_close_time
+    } else {
+        parent_close_time + 1
+    };
+    if rounded > floor { rounded } else { floor }
+}

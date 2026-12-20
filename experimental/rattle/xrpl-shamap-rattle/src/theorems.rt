@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+
+//! The proof wrapper: round trips of the compiled code, as contracts.
+//!
+//! Each function here composes functions of `nibble.rs` and `inner.rs`, and its `ensures` is the
+//! round-trip law. Rattle proves it from those functions' contracts and the theorems in
+//! `proofs/NibbleTheorems.antt` and `proofs/InnerTheorems.antt`. `rustc` never reads this file.
+
+use crate::inner::InnerNodes;
+use crate::nibble::Nibbles;
+use crate::{InnerSpec, NibbleSpec};
+
+/// Bitmask bijection, branch to slot and back: the slot of a set branch leads back to that branch.
+pub fn slot_round_trip(mask: u16, branch: u8) -> Option<u8>
+    requires { (branch < 16) × (specs.bit mask branch ≡ 1) }
+    ensures { result ≡ Some branch }
+{
+    Nibbles::nth_branch(mask, Nibbles::slot_index(mask, branch))
+}
+
+/// Bitmask bijection, slot to branch and back: every slot below the count belongs to a set branch,
+/// whose slot it is.
+pub fn branch_round_trip(mask: u16, slot: u8) -> Option<u8>
+    requires { slot < specs.rank mask 16 }
+    ensures { result ≡ Some slot }
+{
+    match Nibbles::nth_branch(mask, slot) {
+        Some(branch) => Some(Nibbles::slot_index(mask, branch)),
+        None => None,
+    }
+}
+
+/// Keys are equal exactly when they share all 64 nibbles.
+pub fn same_key(a: &[u8; 32], b: &[u8; 32]) -> bool
+    ensures same { result ≡ true → a.now ≡ b.now }
+    ensures other { result ≡ false → a.now ≢ b.now }
+{
+    Nibbles::shared_prefix_len(a, b) == 64
+}
+
+/// Parsing the 516 bytes of a node gives its body back.
+pub fn inner_round_trip(children: &[u8; 512]) -> Option<[u8; 512]>
+    ensures { result ≡ Some children.now }
+{
+    let wire = InnerNodes::serialize_inner(children);
+    InnerNodes::parse_inner(&wire)
+}
+
+/// Serializing what `parse_inner` accepted gives the same bytes back.
+pub fn inner_reserialize(bytes: &[u8]) -> Option<[u8; 516]>
+    ensures { (again : List ℕ) → result ≡ Some again → again ≡ bytes.now }
+{
+    match InnerNodes::parse_inner(bytes) {
+        Some(body) => Some(InnerNodes::serialize_inner(&body)),
+        None => None,
+    }
+}
+
+/// Expanding the sparse form of a body gives the body back, for every body.
+pub fn sparse_round_trip(children: &[u8; 512]) -> Option<[u8; 512]>
+    ensures { result ≡ Some children.now }
+{
+    let sparse = InnerNodes::compress_inner(children);
+    InnerNodes::decompress_inner(&sparse)
+}
+
+/// Compressing what `decompress_inner` accepted gives the same bytes back: it accepts only
+/// canonical sparse nodes, so no two inputs expand to the same body.
+pub fn sparse_recompress(bytes: &[u8]) -> Option<Vec<u8>>
+    ensures { (again : List ℕ) → result ≡ Some again → again ≡ bytes.now }
+{
+    match InnerNodes::decompress_inner(bytes) {
+        Some(body) => Some(InnerNodes::compress_inner(&body)),
+        None => None,
+    }
+}

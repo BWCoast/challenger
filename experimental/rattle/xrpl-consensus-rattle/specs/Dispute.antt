@@ -1,0 +1,87 @@
+-- Dispute avalanche thresholds (`rippled::getNeededWeight`, modern `50% -> 65% -> 70% -> 95%`).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_consensus.types use AvalancheState, Init, Late, Mid, Stuck
+
+abbrev pub rank : AvalancheState → ℕ
+rank Init = 0
+rank Mid = 1
+rank Late = 2
+rank Stuck = 3
+
+abbrev pub time_pct : AvalancheState → ℕ
+time_pct Init = 0
+time_pct Mid = 50
+time_pct Late = 85
+time_pct Stuck = 200
+
+abbrev pub pct : AvalancheState → ℕ
+pct Init = 50
+pct Mid = 65
+pct Late = 70
+pct Stuck = 95
+
+abbrev pub next : AvalancheState → AvalancheState
+next Init = Mid
+next Mid = Late
+next Late = Stuck
+next Stuck = Stuck
+
+abbrev pub terminal : AvalancheState → Bool
+terminal Init = false
+terminal Mid = false
+terminal Late = false
+terminal Stuck = true
+
+-- Whether a round with `rounds` completed rounds in `s` at `pt`% of round time advances the stage.
+abbrev pub advances : AvalancheState → ℕ → ℕ → ℕ → Bool
+advances s pt rounds minr = not (terminal s) && leb minr rounds && leb (time_pct (next s)) pt
+
+abbrev pub needed : AvalancheState → ℕ → ℕ → ℕ → ℕ × Option AvalancheState
+needed s pt rounds minr = cond (advances s pt rounds minr) (pct (next s), Some (next s)) (pct s, None)
+
+-- One `update_vote` round: (new stage, new per-stage counter, required percentage).
+abbrev pub tick : AvalancheState → ℕ → ℕ → ℕ → AvalancheState × ℕ × ℕ
+tick s counter pt minr =
+  cond (advances s pt (counter + 1) minr) (next s, 0, pct (next s)) (s, counter + 1, pct s)
+
+-- Our new position while proposing.
+abbrev pub weight : Bool → ℕ → ℕ → ℕ
+weight ours yays nays = (yays * 100 + cond ours 100 0) / (nays + yays + 1)
+
+abbrev pub position : Bool → ℕ → ℕ → ℕ → Bool
+position ours yays nays required = ltb required (weight ours yays nays)
+
+-- A run of `update_vote` rounds at the given round-time percentages: final (stage, counter).
+abbrev pub run : AvalancheState → ℕ → ℕ → List ℕ → AvalancheState × ℕ
+run s c minr [] = (s, c)
+run s c minr (pt ∷ pts) = run (tick s c pt minr).0 (tick s c pt minr).1 minr pts
+
+-- How many stage transitions that run makes.
+abbrev pub transitions : AvalancheState → ℕ → ℕ → List ℕ → ℕ
+transitions s c minr [] = 0
+transitions s c minr (pt ∷ pts) =
+  cond (advances s pt (c + 1) minr) 1 0 + transitions (tick s c pt minr).0 (tick s c pt minr).1 minr pts
+
+-- Every round of the run is at or past 200% of the previous round time.
+abbrev pub AllLate : List ℕ → Type 0
+AllLate [] = ⊤
+AllLate (pt ∷ pts) = (200 ≤ pt) × AllLate pts
+
+-- An upper bound on the late rounds still needed to reach `Stuck`.
+abbrev pub left : AvalancheState → ℕ → ℕ → ℕ
+left Init c minr = 3 * max minr 1 - min c (max minr 1 - 1)
+left Mid c minr = 2 * max minr 1 - min c (max minr 1 - 1)
+left Late c minr = max minr 1 - min c (max minr 1 - 1)
+left Stuck c minr = 0

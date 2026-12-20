@@ -1,0 +1,29 @@
+-- Lemmas about the salted-key specification that the loops of `src/canonical.rt` need.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.xrpl_consensus.specs.Canonical use less, lex_lt, xor_bytes
+
+pub xor_take_suc : (a s : List ℕ) (i x y : ℕ) → get_elem? a i ≡ Some x → get_elem? s i ≡ Some y
+    → xor_bytes (take (suc i) a) (take (suc i) s) ≡ xor_bytes (take i a) (take i s) ++ [ bit_xor x y ]
+xor_take_suc [] s i x y ha hs = absurd (grind only ha)
+xor_take_suc (a0 ∷ ar) [] i x y ha hs = absurd (grind only hs)
+xor_take_suc (a0 ∷ ar) (s0 ∷ sr) zero x y ha hs = grind only (ha, hs)
+xor_take_suc (a0 ∷ ar) (s0 ∷ sr) (suc i) x y ha hs = ap (λ r. bit_xor a0 s0 ∷ r) (xor_take_suc ar sr i x y ha hs)
+
+-- One more byte of both inputs appends one more byte of the key.
+pub xor_take_next : (a s : List ℕ) (i : ℕ) {x y : ℕ} → get_elem? a i ≡ Some x → get_elem? s i ≡ Some y
+    → xor_bytes (take (i + 1) a) (take (i + 1) s) ≡ xor_bytes (take i a) (take i s) ++ [ bit_xor x y ]
+xor_take_next a s i {x} {y} ha hs =
+  let next : i + 1 ≡ suc i = omega in
+  ap (λ n. xor_bytes (take n a) (take n s)) next ∙ xor_take_suc a s i x y ha hs
